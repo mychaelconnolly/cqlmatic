@@ -1880,7 +1880,7 @@ impl Checker<'_> {
                         ordered = false;
                         has_input = true;
                     } else {
-                        self.scalar_value(value, tables);
+                        self.assigned_value(field, value, tables);
                         self.projected_reads(
                             previous,
                             projected.as_ref(),
@@ -3886,6 +3886,26 @@ impl Checker<'_> {
             _ => false,
         }
     }
+    /// The value of `name := value` or of one entry of eval().
+    fn assigned_value(&mut self, name: &str, value: &Value, tables: &mut BTreeSet<String>) {
+        let Value::Array(items) = value else {
+            return self.scalar_value(value, tables);
+        };
+        let array = Value::String(format!("{name}[]")).render();
+        let form = format!("array:append(array={array}, values={})", value.render());
+        let plain = !items.is_empty() && !name.contains('[');
+        let form = if self.advises && plain && advice::passes(&form) {
+            form
+        } else {
+            "array:append(array=\"name[]\", values=[...])".into()
+        };
+        self.emit(
+            "CQL_ARGUMENT_TYPE",
+            format!("A field holds one value, not a list. To write a list, use {form}."),
+            None,
+            false,
+        );
+    }
     fn scalar_value(&mut self, v: &Value, tables: &mut BTreeSet<String>) {
         self.scalar_operand(v, tables, false);
     }
@@ -4014,9 +4034,15 @@ impl Checker<'_> {
                 self.scalar_operand(right, tables, sum);
             }
             Value::Unary { value, .. } => self.scalar_value(value, tables),
-            Value::Array(_) | Value::Query { .. } => self.unsupported(
-                "CQL_UNSUPPORTED_SCALAR_VALUE",
-                "Array and subquery values require a typed function argument in this profile.",
+            Value::Array(_) => self.emit(
+                "CQL_ARGUMENT_TYPE",
+                "An expression takes one value, not a list. To compare a field with several values, use in(field=..., values=[...]).",
+                None,
+                false,
+            ),
+            Value::Query { .. } => self.emit(
+                "CQL_ARGUMENT_TYPE",
+                "An expression takes one value, not a query in braces.",
                 None,
                 false,
             ),
@@ -5461,7 +5487,7 @@ impl Checker<'_> {
                     .lookup_input
                     .as_mut()
                     .map(|input| std::mem::take(&mut input.keys));
-                self.scalar_value(value, tables);
+                self.assigned_value(name, value, tables);
                 if self.track_times {
                     self.assign_time(name, value);
                 }
@@ -5605,6 +5631,9 @@ impl Checker<'_> {
                     .or_else(|| (self.advises && spec.name == "sort" && name == "field")
                     .then(|| advice::sort_order(value))
                     .flatten())
+                    .or_else(|| (self.advises && kind == "g")
+                        .then(|| advice::bare_aggregate(name, value))
+                        .flatten())
                     .or_else(|| {
                         if !self.advises || !matches!(spec.name, "sum" | "count") || name != "field"
                         {
@@ -7318,12 +7347,19 @@ impl Checker<'_> {
                         );
                     }
                 } else {
-                    self.emit(
-                        "CQL_LINK_TARGET",
-                        "Link target must include a mandatory query label and field.",
-                        Some(call),
-                        false,
-                    );
+                    let mut other = names
+                        .iter()
+                        .copied()
+                        .filter(|other| other != &name.as_str());
+                    let message = match (other.next(), other.next()) {
+                        (Some(other), None) if super::plan::query_label(other)
+                            && super::ast::bare_field(field) && super::ast::bare_field(target) =>
+                        {
+                            format!("A link needs the name of the other query. Write `{field} <=> {other}.{target}`.")
+                        }
+                        _ => "A link needs the name of another mandatory query before the target field. Choose the query to link to and put its name and a dot before the field.".into(),
+                    };
+                    self.emit("CQL_LINK_TARGET", message, Some(call), false);
                 }
             }
             let bindings = std::mem::take(&mut self.bindings);
@@ -13555,7 +13591,9 @@ fn regex_analysis_with_case(
                             continue;
                         }
                         '*' | '+' | '?' => {
-                            return self.err(false, "Regex quantifier has no atom.");
+                            return self.err(false, format!(
+                                "`{ch}` has nothing to repeat. Use `.*` for any text, or leave it out when the regex already finds the text anywhere."
+                            ));
                         }
                         _ => self.literal(ch.into(), ignore_case),
                     }

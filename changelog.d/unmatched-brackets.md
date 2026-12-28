@@ -1,0 +1,7 @@
+- Report extra or unclosed brackets and text after a finished query step as syntax errors. Point to the bracket to fix and show the repaired form when possible.
+- Mark empty arguments or list items at the comma to remove.
+- Show when to quote an array path, remove empty brackets, or use a numeric index. Show `as=name` for aliases inside calls.
+- Suggest parentheses and field arguments for bare aggregate names, and `order=` for sort directions.
+- Show how to write bare correlation query names and qualify link targets.
+- Report a list or a query in braces as the value of an assignment or an expression as an error. Show `array:append()` for a list and `in()` for a comparison with several values.
+- Explain what regex repetition needs and show how to count by a key outside a self-join filter.

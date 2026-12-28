@@ -75,7 +75,7 @@ pub(in crate::language) fn comment_text(
     ))
 }
 
-pub(super) fn comment_failure(input: &str, stop: &Stop) -> Option<Failure> {
+pub(in crate::language) fn comment_failure(input: &str, stop: &Stop) -> Option<Failure> {
     let after_call =
         !stop.call.is_empty() && stop.call.start >= stop.stage && stop.end == stop.call.end;
     let (range, message) = stop
@@ -83,7 +83,14 @@ pub(super) fn comment_failure(input: &str, stop: &Stop) -> Option<Failure> {
         .iter()
         .copied()
         .chain([stop.stage])
-        .chain((after_call || stop.failure.diagnostic.message == UNREAD).then_some(stop.pos))
+        .chain(
+            (after_call
+                || matches!(
+                    stop.failure.diagnostic.message.as_str(),
+                    UNREAD | parser::TRAILING
+                ))
+            .then_some(stop.pos),
+        )
         .find_map(|at| comment_text(input, at, stop.stage))?;
     let mut diagnostic = Diagnostic::error(COMMENT, message);
     diagnostic.span = Some(Box::new(span(input, range.start, range.end)));

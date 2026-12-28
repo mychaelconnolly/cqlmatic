@@ -21,6 +21,15 @@ type Result<T> = std::result::Result<T, Failure>;
 const FILTER_END: [char; 5] = ['|', '}', ')', ';', ','];
 pub(crate) const COLON_TEXT: &str = "CQL_COLON_TEXT";
 
+pub(super) fn syntax_failure(input: &str, range: Range<usize>, message: String) -> Failure {
+    let mut diagnostic = Diagnostic::error("CQL_SYNTAX", message);
+    diagnostic.span = Some(Box::new(span(input, range.start, range.end)));
+    Failure {
+        diagnostic,
+        unsupported: false,
+    }
+}
+
 /// Where the parser gave up, and what it had read of the unfinished stage.
 #[derive(Debug)]
 pub(super) struct Stop {
@@ -35,9 +44,14 @@ pub(super) struct Stop {
     pub terms: Vec<usize>,
     /// The last function call that was complete.
     pub call: Range<usize>,
+    pub comments: Vec<Range<usize>>,
+    pub regexes: Vec<Range<usize>>,
 }
 
 pub(super) const UNREAD: &str = "The checker cannot read the query from here on.";
+pub(super) const TRAILING: &str = "Write a pipe before the next step, or remove the extra text.";
+const SAVED_QUERY: &str =
+    "Saved-query and resource invocations require resolution outside this profile.";
 pub(super) const NO_VALUE: &str = "Expected a filter value.";
 pub(super) const AGGREGATE_ALIAS_LIST: &str = "Use ':=' aliases inside an aggregate function list.";
 pub(super) const NO_NAME: &str = "Expected an identifier.";
@@ -471,7 +485,13 @@ fn parse_all<'a>(
         Ok(parsed) => return Ok(parsed),
         Err(stop) => stop,
     };
-    if let Some(failure) = super::advice::slip_failure(input, &stop) {
+    if let Some(failure) = slips::comment_failure(input, &stop) {
+        return Err(failure);
+    }
+    let bracket = super::advice::bracket_failure(input, &stop);
+    if bracket.is_none()
+        && let Some(failure) = super::advice::slip_failure(input, &stop)
+    {
         return Err(failure);
     }
     // Recognize function composition only when the complete query can be parsed.
@@ -479,15 +499,23 @@ fn parse_all<'a>(
         match parse_pipeline(input, true, true, parameters) {
             Ok(parsed) => return Ok(parsed),
             Err(alternative)
-                if matches!(
-                    alternative.failure.diagnostic.code.as_str(),
-                    "CQL_QUOTE" | "CQL_FIELD_NAME_COLON"
-                ) =>
+                if bracket.is_none()
+                    && matches!(
+                        alternative.failure.diagnostic.code.as_str(),
+                        "CQL_QUOTE" | "CQL_FIELD_NAME_COLON"
+                    ) =>
+            {
+                return Err(alternative.failure);
+            }
+            Err(alternative)
+                if bracket.is_none() && alternative.failure.diagnostic.message == SAVED_QUERY =>
             {
                 return Err(alternative.failure);
             }
             Err(alternative) => {
-                if let Some(failure) = super::advice::explain(input, &alternative) {
+                if bracket.is_none()
+                    && let Some(failure) = super::advice::explain(input, &alternative)
+                {
                     return Err(super::advice::amend_step_failure(
                         input,
                         alternative.stage,
@@ -497,10 +525,20 @@ fn parse_all<'a>(
             }
         }
     }
-    let failure = super::advice::explain(input, &stop).unwrap_or(stop.failure);
-    Err(super::advice::amend_step_failure(
-        input, stop.stage, failure,
-    ))
+    if let Some(failure) = bracket {
+        return Err(failure);
+    }
+    let stage = stop.stage;
+    let failure = super::advice::explain(input, &stop).unwrap_or_else(|| {
+        let mut failure = stop.failure;
+        if failure.diagnostic.message == TRAILING {
+            failure.diagnostic.code = "CQL_SYNTAX".into();
+            failure.diagnostic.class = crate::contracts::DiagnosticClass::Rule;
+            failure.unsupported = false;
+        }
+        failure
+    });
+    Err(super::advice::amend_step_failure(input, stage, failure))
 }
 
 /// Reads a complete query without advice, so that advice can try what it is about to suggest.
@@ -568,6 +606,8 @@ fn parse_pipeline<'a>(
                 stage: p.stage,
                 terms: p.terms,
                 call: p.last_call,
+                comments: p.comments,
+                regexes: p.regexes,
             }));
         }
     };
@@ -599,6 +639,7 @@ struct Parser<'a> {
     mixed_groups: precedence::MixedGroups,
     /// Byte ranges of skipped comments along the committed parse.
     comments: Vec<std::ops::Range<usize>>,
+    regexes: Vec<Range<usize>>,
     comparisons: Vec<(usize, Option<BareComparison>)>,
     /// Quoted strings of the stage being parsed, along the committed parse.
     strings: Vec<QuotedString>,
@@ -697,6 +738,7 @@ impl<'a> Parser<'a> {
             or_starts: vec![],
             mixed_groups: precedence::MixedGroups::new(),
             comments: Vec::new(),
+            regexes: Vec::new(),
             comparisons: Vec::new(),
             strings: Vec::new(),
             parameter_starts: Vec::new(),
@@ -719,10 +761,28 @@ impl<'a> Parser<'a> {
         }
         self.space();
         if self.pos != self.input.len() {
-            return self.fail(UNREAD, true);
+            let unread = match result.steps.last() {
+                Some(Step::Call(call)) => {
+                    !call.is_saved_query() && catalog::function(&call.name).is_none()
+                }
+                Some(Step::Assign { .. }) => self.unread_field_suffix(),
+                _ => false,
+            };
+            return self.fail(if unread { UNREAD } else { TRAILING }, true);
         }
         Ok(result)
     }
+    fn unread_field_suffix(&self) -> bool {
+        let field_character = |c: char| c.is_alphanumeric() || "_@#.".contains(c);
+        // These characters can occur inside a bare field name when written without spaces.
+        self.input[..self.pos].ends_with(|c| field_character(c) || c == ']')
+            && self
+                .rest()
+                .strip_prefix(r"\\")
+                .or_else(|| self.rest().strip_prefix(['&', '~', '\\']))
+                .is_some_and(|tail| tail.starts_with(field_character))
+    }
+
     fn fail<T>(&self, message: &str, unsupported: bool) -> Result<T> {
         let end = self.input[self.pos..]
             .chars()
@@ -781,6 +841,9 @@ impl<'a> Parser<'a> {
     fn rewind(&mut self, pos: usize) {
         self.pos = pos;
         self.comments.retain(|range| range.start < pos);
+        while self.regexes.last().is_some_and(|range| range.start >= pos) {
+            self.regexes.pop();
+        }
         self.comparisons.retain(|(start, _)| *start < pos);
         self.strings.retain(|string| string.range.start < pos);
         self.parameter_starts.retain(|start| *start < pos);
@@ -791,6 +854,7 @@ impl<'a> Parser<'a> {
     fn probe<T>(&mut self, pos: usize, f: impl FnOnce(&mut Self) -> T) -> T {
         let saved_pos = self.pos;
         let saved_comments = self.comments.len();
+        let saved_regexes = self.regexes.len();
         let saved_comparisons = self.comparisons.len();
         let saved_strings = self.strings.len();
         let saved_parameters = self.parameter_starts.len();
@@ -799,6 +863,7 @@ impl<'a> Parser<'a> {
         let out = f(self);
         self.pos = saved_pos;
         self.comments.truncate(saved_comments);
+        self.regexes.truncate(saved_regexes);
         self.comparisons.truncate(saved_comparisons);
         self.strings.truncate(saved_strings);
         self.parameter_starts.truncate(saved_parameters);
@@ -1316,9 +1381,7 @@ impl<'a> Parser<'a> {
             let name = &self.input[start..end];
             if !name[1..].trim_start_matches('"').starts_with("parser://") {
                 self.pos = parenthesis;
-                if let Ok(call) = self.call(name.into(), start)
-                    && self.ending()
-                {
+                if let Ok(call) = self.call(name.into(), start) {
                     return Ok(Some(Step::Call(call)));
                 }
                 self.rewind(start);
@@ -1350,8 +1413,11 @@ impl<'a> Parser<'a> {
             let adjacent_call = self.rest().starts_with('(') && !name.contains('%');
             if self.eat(":=") {
                 self.check_assignment_target(start, &name)?;
+                self.space();
+                let value_start = self.pos;
                 let (value, word_negation) =
                     self.expression_with_word_negation(0, ExpressionContext::Field)?;
+                self.reject_array_suffix(value_start, &value, None)?;
                 if word_negation {
                     return self.fail(
                         "Use ! to negate a direct assignment value, as in !(a > 1).",
@@ -1474,11 +1540,12 @@ impl<'a> Parser<'a> {
             let mut args = Vec::new();
             if !self.eat("]") {
                 loop {
+                    self.reject_comma()?;
                     args.push(self.aggregate_list_item()?);
                     if self.eat("]") {
                         break;
                     }
-                    self.expect(",")?;
+                    self.list_separator(']')?;
                 }
             }
             return Ok(Some(Step::Call(Call {
@@ -2640,6 +2707,7 @@ impl<'a> Parser<'a> {
             while self.rest().starts_with(|x: char| x.is_ascii_alphabetic()) {
                 self.pos += 1;
             }
+            self.regexes.push(start - 1..self.pos);
             return Ok(Pattern::Regex {
                 pattern: self.input[start..end].into(),
                 flags: self.input[flags..self.pos].into(),
@@ -2831,10 +2899,7 @@ impl<'a> Parser<'a> {
     fn saved_call(&mut self) -> Result<()> {
         self.space();
         if self.saved_call_header().is_some() {
-            self.fail(
-                "Saved-query and resource invocations require resolution outside this profile.",
-                true,
-            )
+            self.fail(SAVED_QUERY, true)
         } else {
             Ok(())
         }
@@ -2881,7 +2946,7 @@ impl<'a> Parser<'a> {
             let mut plain_fields = None;
             if !p.eat(")") {
                 loop {
-                    p.space();
+                    p.reject_comma()?;
                     let before = p.pos;
                     let mut argname = None;
                     // Parentheses around a whole named argument change nothing.
@@ -2935,6 +3000,13 @@ impl<'a> Parser<'a> {
                     });
                     p.space();
                     let value_start = p.pos;
+                    if argname.is_none()
+                        && let Some(spec) = spec.filter(|spec| {
+                            spec.argument_kind("as").is_some() || spec.name == "bucket"
+                        })
+                    {
+                        p.reject_space_alias(spec)?;
+                    }
                     let unnamed = argname.is_none();
                     if unnamed
                         && parentheses == 0
@@ -2968,6 +3040,7 @@ impl<'a> Parser<'a> {
                         p.named_query_kind = enclosing;
                         value?
                     };
+                    p.reject_array_suffix(value_start, &value, spec.zip(parameter))?;
                     if matches!(spec.map(|spec| spec.name), Some("defineTable" | "remoteTable"))
                         && parameter == Some("include")
                         && matches!(&value, Value::Array(items) if matches!(items.as_slice(), [item] if crate::catalog::all_columns(item)))
@@ -3069,7 +3142,7 @@ impl<'a> Parser<'a> {
                     if p.eat(")") {
                         break;
                     }
-                    p.expect(",")?;
+                    p.list_separator(')')?;
                 }
             }
             if positional > 1
@@ -3105,6 +3178,114 @@ impl<'a> Parser<'a> {
             })
         })
     }
+    fn reject_comma(&mut self) -> Result<()> {
+        self.space();
+        if self.rest().starts_with(',') {
+            return Err(self.empty_item(self.pos));
+        }
+        Ok(())
+    }
+
+    fn list_separator(&mut self, close: char) -> Result<()> {
+        self.expect(",")?;
+        let comma = self.pos - 1;
+        self.space();
+        if self.rest().starts_with(close) {
+            return Err(self.empty_item(comma));
+        }
+        Ok(())
+    }
+
+    fn empty_item(&self, comma: usize) -> Failure {
+        syntax_failure(
+            self.input,
+            comma..comma + 1,
+            "Remove the comma. There is no value for it to separate.".into(),
+        )
+    }
+
+    fn reject_array_suffix(
+        &self,
+        start: usize,
+        value: &Value,
+        argument: Option<(&catalog::Function, &str)>,
+    ) -> Result<()> {
+        let Value::Word(name) = value else {
+            return Ok(());
+        };
+        let at = start + name.len();
+        if !self
+            .input
+            .get(start..)
+            .and_then(|text| text.strip_prefix(name))
+            .is_some_and(|tail| tail.starts_with("[]"))
+        {
+            return Ok(());
+        }
+        let (reason, form) = match argument {
+            Some((spec, "field")) if matches!(spec.name, "concatArray" | "split") => (
+                "This argument takes the field name without empty brackets.",
+                field(name),
+            ),
+            Some((spec, parameter)) if spec.array_path_argument(parameter) => (
+                "This argument takes a quoted array name.",
+                quote(&format!("{name}[]")),
+            ),
+            _ => (
+                "Empty brackets do not select an array element.",
+                field(&format!("{name}[0]")),
+            ),
+        };
+        Err(syntax_failure(
+            self.input,
+            at..at + 2,
+            format!("{reason} Write `{form}`."),
+        ))
+    }
+
+    fn reject_space_alias(&mut self, spec: &catalog::Function) -> Result<()> {
+        let start = self.pos;
+        if !self.rest().starts_with("as") || !self.rest()[2..].starts_with(query_space) {
+            return Ok(());
+        }
+        if let Some((alias, end)) = self.probe(start + 2, |p| {
+            let alias = p.identifier().ok()?;
+            let end = p.pos;
+            (p.eat(")") || p.eat(",")).then_some((alias, end))
+        }) {
+            let alias = field(&alias);
+            let message = if spec.name == "bucket" {
+                format!(
+                    "Put `as={alias}` inside the aggregate call. For the default count, write `function=count(as={alias})`."
+                )
+            } else {
+                format!("Name the result with `as=`. Write `as={alias}`.")
+            };
+            return Err(syntax_failure(self.input, start..end, message));
+        }
+        Ok(())
+    }
+
+    fn reject_quoted_query_name(&mut self) -> Result<()> {
+        if !self.rest().starts_with('"') {
+            return Ok(());
+        }
+        let start = self.pos;
+        if let Some((name, end)) = self.probe(start, |p| {
+            let name = p.string().ok()?;
+            let end = p.pos;
+            (p.eat(":") && p.eat("{")).then_some((name, end))
+        }) {
+            let message = if super::plan::query_label(&name) {
+                format!("A query name in correlate() has no quotes. Write `{name}`.")
+            } else {
+                "A query name in correlate() starts with a letter and uses only ASCII letters, digits and underscores. Change the name and its uses.".into()
+            };
+            return Err(syntax_failure(self.input, start..end, message));
+        }
+        Ok(())
+    }
+
     fn bare_format(&mut self) -> Option<String> {
         self.space();
         let start = self.pos;
@@ -3238,6 +3419,7 @@ impl<'a> Parser<'a> {
                 let mut fields = Vec::new();
                 if !self.eat("]") {
                     loop {
+                        self.reject_comma()?;
                         fields.push(if self.eat("*") {
                             Value::Word("*".into())
                         } else {
@@ -3246,7 +3428,7 @@ impl<'a> Parser<'a> {
                         if self.eat("]") {
                             break;
                         }
-                        self.expect(",")?;
+                        self.list_separator(']')?;
                     }
                 }
                 Value::Array(fields)
@@ -3528,6 +3710,7 @@ impl<'a> Parser<'a> {
                 let mut xs = Vec::new();
                 if !p.eat("]") {
                     loop {
+                        p.reject_comma()?;
                         let start = p.pos;
                         let mut item = if matches!(context, ExpressionContext::Aggregate) {
                             p.aggregate_list_item()?
@@ -3538,11 +3721,12 @@ impl<'a> Parser<'a> {
                             p.join_signed_field_number(start, &mut item);
                             normalize_list_field(&mut item);
                         }
+                        p.reject_array_suffix(start, &item, None)?;
                         xs.push(item);
                         if p.eat("]") {
                             break;
                         }
-                        p.expect(",")?;
+                        p.list_separator(']')?;
                     }
                 }
                 Value::Array(xs)
@@ -3555,6 +3739,9 @@ impl<'a> Parser<'a> {
                     attributes: p.query_attributes()?,
                 }
             } else if p.rest().starts_with('"') {
+                if matches!(p.named_query_kind, PipelineKind::MandatoryCorrelation | PipelineKind::AggregationCorrelation) {
+                    p.reject_quoted_query_name()?;
+                }
                 let usage = if matches!(context, ExpressionContext::Compared) {
                     StringUse::Compared
                 } else {

@@ -975,17 +975,17 @@ fn a_semicolon_at_the_end_is_named() {
 }
 
 #[test]
-fn text_that_could_mean_something_else_gets_no_advice() {
+fn messages_for_unread_text_depend_on_the_form() {
     for (query, outcome, message) in [
         (
             "a=1 ) b=2",
-            Outcome::Unsupported,
-            "The checker cannot read the query from here on.",
+            Outcome::Invalid,
+            "Closing bracket `)` has nothing to close. Remove it.",
         ),
         (
             "This is a sentence, not a query",
-            Outcome::Unsupported,
-            "The checker cannot read the query from here on.",
+            Outcome::Invalid,
+            "Write a pipe before the next step, or remove the extra text.",
         ),
         // The platform reads all of these.
         (
@@ -1022,8 +1022,8 @@ fn text_that_could_mean_something_else_gets_no_advice() {
         ),
         (
             "groupBy(user) | count() / sum(bytes) > 5",
-            Outcome::Unsupported,
-            "The checker cannot read the query from here on.",
+            Outcome::Invalid,
+            "Write a pipe before the next step, or remove the extra text.",
         ),
     ] {
         assert_eq!(check(query).outcome, outcome, "{query}");
@@ -1098,5 +1098,272 @@ fn a_long_wrong_query_is_answered_quickly() {
         assert!(refused(&check(&query)));
         let elapsed = began.elapsed();
         assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    }
+}
+
+#[test]
+fn surplus_brackets_and_text_after_a_step_are_invalid() {
+    for (query, marked_text, message) in [
+        ("count())", ")", "Remove"),
+        ("groupBy([dock]])", "]", "Remove"),
+        ("dock=west /[)]/ | count())", ")", "has nothing to close"),
+        (
+            "dock=west /* ]} */ | count()) // [",
+            ")",
+            "has nothing to close",
+        ),
+        ("$saved() extra", "e", "pipe"),
+        ("(dock=west)) | count()", ")", "has nothing to close"),
+        ("depth := west + east]", "]", "has nothing to close"),
+        ("case { dock=west; *; } }", "}", "has nothing to close"),
+        ("head(7).", ".", "pipe"),
+        ("head(7),", ",", "pipe"),
+        ("count() label", "l", "pipe"),
+    ] {
+        let analysis = check(query);
+        assert_eq!(analysis.outcome, Outcome::Invalid, "{query}: {analysis:?}");
+        let error = first_error(query);
+        assert_eq!(error.code, "CQL_SYNTAX", "{query}: {error:?}");
+        assert_eq!(
+            &query[marked(query, &error)],
+            marked_text,
+            "{query}: {error:?}"
+        );
+        assert!(error.message.contains(message), "{query}: {error:?}");
+    }
+    for query in ["$saved()", "futureFunction()"] {
+        assert_eq!(check(query).outcome, Outcome::Unsupported, "{query}");
+    }
+}
+
+#[test]
+fn an_unread_field_spelling_stays_unsupported() {
+    for query in [
+        "depth := west&east",
+        "depth := west~7",
+        r"depth := west\east",
+        r"depth := west\\east",
+        r"depth := west\\7",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Unsupported, "{query}: {result:?}");
+    }
+    for query in ["count()&", "count()~", r"count()\"] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+    }
+}
+
+#[test]
+fn bracket_messages_mark_the_bracket_and_show_checked_repairs() {
+    for (query, bracket, form) in [
+        ("groupBy([dock, reef]", "(", "groupBy([dock, reef])"),
+        (
+            "groupBy([dock, reef) | count()",
+            ")",
+            "groupBy([dock, reef])",
+        ),
+        ("groupBy([dock, reef))", ")", "groupBy([dock, reef])"),
+        ("in(dock, values=[2, 3)", ")", "in(dock, values=[2, 3])"),
+        ("count(", "(", "count()"),
+        ("depth := (west + east", "(", "depth := (west + east)"),
+        (
+            "case { dock=west | depth := 2",
+            "{",
+            "case { dock=west | depth := 2}",
+        ),
+        (
+            "groupBy([dock, reef] | count()",
+            "(",
+            "groupBy([dock, reef])",
+        ),
+        (
+            r#"format("%s %s"), field=[dock, reef])"#,
+            ",",
+            r#"format("%s %s", field=[dock, reef])"#,
+        ),
+    ] {
+        let error = first_error(query);
+        assert_eq!(error.code, "CQL_SYNTAX", "{query}: {error:?}");
+        assert_eq!(&query[marked(query, &error)], bracket, "{query}: {error:?}");
+        assert!(error.message.contains(form), "{query}: {error:?}");
+        assert_eq!(check(form).outcome, Outcome::Ready, "{form}");
+    }
+}
+
+#[test]
+fn empty_argument_and_list_entries_mark_the_comma() {
+    for (query, fixed) in [
+        ("table([reef, dock,])", "table([reef, dock])"),
+        ("groupBy(reef, limit=7,)", "groupBy(reef, limit=7)"),
+        ("table([reef,, dock])", "table([reef, dock])"),
+        ("table([, reef])", "table([ reef])"),
+        ("head(,7)", "head(7)"),
+    ] {
+        let error = first_error(query);
+        assert_eq!(error.code, "CQL_SYNTAX", "{query}: {error:?}");
+        assert!(
+            error.message.contains("Remove the comma"),
+            "{query}: {error:?}"
+        );
+        let mut repaired = query.to_owned();
+        repaired.replace_range(marked(query, &error), "");
+        assert_eq!(repaired, fixed, "{query}: {error:?}");
+        assert_eq!(check(&repaired).outcome, Outcome::Ready, "{repaired}");
+    }
+    assert_eq!(check("case { dock=west; *; }").outcome, Outcome::Ready);
+}
+
+#[test]
+fn copied_forms_suggest_checked_replacements() {
+    for (query, original, form) in [
+        ("array:length(berths[])", "berths[]", "\"berths[]\""),
+        (
+            r#"objectArray:eval(array=berths[], asArray="next[]", function={next := berths.id})"#,
+            "berths[]",
+            "\"berths[]\"",
+        ),
+        ("concatArray(berths[], as=joined)", "berths[]", "berths"),
+        ("split(berths[])", "berths[]", "berths"),
+        ("table([berths[]])", "berths[]", "berths[0]"),
+        ("depth := berths[]", "berths[]", "berths[0]"),
+        ("groupBy(dock, function=count)", "count", "count()"),
+        ("stats(sum)", "sum", "sum(FIELD)"),
+        (
+            "timeChart(function=[count, sum(depth)])",
+            "count",
+            "count()",
+        ),
+        ("count(as total)", "as total", "as=total"),
+        (
+            "bucket(span=1h, as hour)",
+            "as hour",
+            "function=count(as=hour)",
+        ),
+        (
+            "groupBy(dock, function=sum(depth, as total))",
+            "as total",
+            "as=total",
+        ),
+        (
+            r#"tiers := ["gold", "iron"]"#,
+            r#"tiers := ["gold", "iron"]"#,
+            r#"array:append(array="tiers[]", values=["gold", "iron"])"#,
+        ),
+        (
+            "dock=west | eval(pair=[reef, pier])",
+            "eval(pair=[reef, pier])",
+            r#"array:append(array="pair[]", values=[reef, pier])"#,
+        ),
+        ("sort(dock, sort=desc)", "sort=desc", "order=desc"),
+        (
+            "sort([dock, reef], direction=[asc, desc])",
+            "direction=[asc, desc]",
+            "order=[asc, desc]",
+        ),
+        (
+            r#"correlate("East": {dock=west}, West: {dock=east | pier <=> East.dock}, within=2m)"#,
+            "\"East\"",
+            "East",
+        ),
+        (
+            "correlate(East: {dock=west}, West: {dock=east | pier <=> dock}, within=2m)",
+            "pier <=> dock",
+            "pier <=> East.dock",
+        ),
+        (
+            r#"correlate(query=["East": {dock=west}, West: {dock=east | pier <=> East.dock}], within=2m)"#,
+            "\"East\"",
+            "East",
+        ),
+    ] {
+        let error = first_error(query);
+        assert!(error.message.contains(form), "{query}: {error:?}");
+        let start = query.rfind(original).unwrap();
+        let mut fixed = query.to_owned();
+        fixed.replace_range(start..start + original.len(), form);
+        assert_eq!(
+            check(&fixed).outcome,
+            Outcome::Ready,
+            "{fixed}: {:?}",
+            check(&fixed).diagnostics
+        );
+    }
+}
+
+#[test]
+fn an_expression_takes_neither_a_list_nor_a_query() {
+    let values = r#"["west", "east"]"#;
+    for (query, fact) in [
+        ("tiers := []".to_owned(), r#"array="name[]""#),
+        (format!("tiers[0] := {values}"), r#"array="name[]""#),
+        (format!("test(dock == {values})"), "in(field=..., values="),
+        (
+            format!("side := if({values} != dock, then=1, else=2)"),
+            "in(field=..., values=",
+        ),
+        (format!("tiers := {values} + 1"), "one value, not a list"),
+        ("side := {dock=west}".to_owned(), "not a query in braces"),
+        (
+            "eval(side=depth + {dock=west})".to_owned(),
+            "not a query in braces",
+        ),
+    ] {
+        let error = first_error(&query);
+        assert_eq!(error.code, "CQL_ARGUMENT_TYPE", "{query}: {error:?}");
+        assert!(error.message.contains(fact), "{query}: {error:?}");
+        assert_eq!(check(&query).outcome, Outcome::Invalid, "{query}");
+    }
+    for query in [
+        format!("test(in(field=dock, values={values}))"),
+        format!("side := if(in(field=dock, values={values}), then=1, else=2)"),
+    ] {
+        assert_eq!(check(&query).outcome, Outcome::Ready, "{query}");
+    }
+}
+
+#[test]
+fn a_quoted_correlation_name_still_has_to_be_a_plain_word() {
+    let query = r#"correlate("East-Dock": {dock=west}, West: {dock=east}, within=2m)"#;
+    let error = first_error(query);
+    assert!(
+        error
+            .message
+            .contains("ASCII letters, digits and underscores")
+    );
+    assert_eq!(&query[marked(query, &error)], r#""East-Dock""#);
+}
+
+#[test]
+fn regex_and_self_join_messages_name_a_usable_form() {
+    for (query, fixed) in [
+        ("dock=/*reef/", "dock=/.*reef/"),
+        ("dock=/+reef/", "dock=/.*reef/"),
+        (
+            r#"regex("?reef", field=dock)"#,
+            r#"regex(".*reef", field=dock)"#,
+        ),
+        ("dock=/(*reef)/", "dock=/(.*reef)/"),
+    ] {
+        let error = first_error(query);
+        assert!(
+            error.message.contains("nothing to repeat") && error.message.contains(".*"),
+            "{query}: {error:?}"
+        );
+        assert_eq!(check(fixed).outcome, Outcome::Ready, "{fixed}");
+    }
+    for (query, form) in [
+        (
+            "selfJoinFilter(field=dock, where={count() > 7})",
+            "groupBy(dock, limit=max) | _count>7",
+        ),
+        (
+            "selfJoin(where=[{count() >= 7}], field=[dock, reef])",
+            "groupBy([dock, reef], limit=max) | _count>=7",
+        ),
+    ] {
+        let error = first_error(query);
+        assert!(error.message.contains(form), "{query}: {error:?}");
+        assert_eq!(check(form).outcome, Outcome::Ready);
     }
 }
