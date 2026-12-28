@@ -858,24 +858,11 @@ fn lower_at(plan: &Plan, depth: usize) -> Result<Pipeline> {
                     for f in fields {
                         checked_field(f)?;
                     }
-                    let mut limit = *limit;
-                    if limit.is_none_or(|limit| row_limit_in_range("sort", limit)) {
-                        // Taking the first rows commutes with stages that keep every row.
-                        for (later, stage) in plan.steps.iter().enumerate().skip(i + 1) {
-                            match stage {
-                                Stage::Head { limit: head }
-                                    if row_limit_in_range("head", *head) =>
-                                {
-                                    limit = Some(limit.map_or(*head, |limit| limit.min(*head)));
-                                    folded_heads.insert(later);
-                                }
-                                Stage::Select { .. } => {}
-                                Stage::Assign { expression, .. }
-                                    if !assigns_aggregate(expression) => {}
-                                _ => break,
-                            }
-                        }
-                    }
+                    let limit = if limit.is_none_or(|limit| row_limit_in_range("sort", limit)) {
+                        fold_heads(&plan.steps, i, *limit, &mut folded_heads)
+                    } else {
+                        *limit
+                    };
                     q.steps.push(call(
                         "sort",
                         vec![
@@ -932,8 +919,28 @@ fn lower_at(plan: &Plan, depth: usize) -> Result<Pipeline> {
                     });
                 }
                 Stage::Call { function, args } => {
-                    q.steps
-                        .push(Step::Call(function_call(function, args, depth + 1)?))
+                    let mut call = function_call(function, args, depth + 1)?;
+                    if let Some(limit) = foldable_top_limit(&call) {
+                        let written_limit = call
+                            .args
+                            .iter_mut()
+                            .find(|arg| arg.name.as_deref() == Some("limit"));
+                        let mut heads = BTreeSet::new();
+                        if let Some(folded) = fold_heads(&plan.steps, i, None, &mut heads)
+                            && (written_limit.is_some() || folded <= limit)
+                        {
+                            folded_heads.extend(heads);
+                            if folded < limit {
+                                let value = Value::Number(folded.to_string());
+                                if let Some(arg) = written_limit {
+                                    arg.value = value;
+                                } else {
+                                    call.args.push(named("limit", value));
+                                }
+                            }
+                        }
+                    }
+                    q.steps.push(Step::Call(call));
                 }
                 Stage::Join {
                     query,
@@ -1116,6 +1123,47 @@ fn assigns_aggregate(expression: &Expression) -> bool {
         Expression::Call { function, .. }
             if catalog::function(function).is_some_and(|f| f.effect == catalog::Effect::Aggregate)
     )
+}
+
+fn fold_heads(
+    steps: &[Stage],
+    producer: usize,
+    mut limit: Option<u32>,
+    folded: &mut BTreeSet<usize>,
+) -> Option<u32> {
+    // The first rows can be selected across projections and row-preserving assignments.
+    for (index, stage) in steps.iter().enumerate().skip(producer + 1) {
+        match stage {
+            Stage::Head { limit: head } if row_limit_in_range("head", *head) => {
+                limit = Some(limit.map_or(*head, |limit| limit.min(*head)));
+                folded.insert(index);
+            }
+            Stage::Select { .. } => {}
+            Stage::Assign { expression, .. } if !assigns_aggregate(expression) => {}
+            _ => break,
+        }
+    }
+    limit
+}
+
+fn foldable_top_limit(call: &Call) -> Option<u32> {
+    if call.name != "top" {
+        return None;
+    }
+    let resolved = catalog::resolve(call)?;
+    if !resolved.diagnostics.is_empty()
+        || resolved
+            .arguments
+            .get("rest")
+            .is_some_and(|rest| rest.boolean() != Some(false))
+    {
+        return None;
+    }
+    let limit = match resolved.arguments.get("limit") {
+        Some(value) => u32::try_from(value.unsigned_integer()?).ok()?,
+        None => super::validate::DEFAULT_TOP_LIMIT,
+    };
+    row_limit_in_range("top", limit).then_some(limit)
 }
 
 fn row_limit_in_range(function: &str, limit: u32) -> bool {
