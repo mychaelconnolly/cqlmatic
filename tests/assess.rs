@@ -1,7 +1,7 @@
 use cqlmatic::{
     app,
     assess::{self, AssessOutcome, AssessRequest, AssessResult, ColumnStats},
-    contracts::{Acceptance, CheckRequest, Cloud, Context, EnvironmentId, Severity},
+    contracts::{Acceptance, CheckRequest, Cloud, Context, EnvironmentId, Outcome, Severity},
     environment::{Pack, PackData},
 };
 use serde_json::{Value, json};
@@ -4247,24 +4247,49 @@ fn grouping_keys_and_selector_children_carry_separate_collected_fields() {
 
 #[test]
 fn hosted_result_errors_are_inconclusive_without_rows() {
+    let guide = include_str!("../docs/MCP-COMPANION.md");
+    let (_, section) = guide
+        .split_once("### Read why a search was refused or failed\n")
+        .unwrap();
+    let (_, block) = section.split_once("```cql\n").unwrap();
+    let lookup = block.split_once("\n```").unwrap().0.replace('\n', " ");
+    let checked = app::check(
+        CheckRequest {
+            schema_version: 1,
+            id: None,
+            query: lookup.clone(),
+            context: Context::default(),
+            parameters: Default::default(),
+        },
+        None,
+    );
+    assert_eq!(checked.outcome, Outcome::Ready, "{:?}", checked.diagnostics);
+    let reason = format!(
+        " Falcon logs the reason. With permission to read audit logs, search `audit_view` around that time with `{lookup}`."
+    );
     let cases = [
         (
             include_str!("fixtures/mcp/hosted-timeout.json"),
             "RESULT_TIMEOUT",
-            "The MCP search tool timed out. Narrow the search or time range and run it again.",
+            "The MCP search tool timed out. Narrow the search or time range and run it again."
+                .into(),
         ),
         (
             include_str!("fixtures/mcp/hosted-rejected.json"),
             "RESULT_ERROR",
-            "The hosted search was rejected at start and did not run. Check the CQL, the sign-in, the permission and the selected search target before resubmitting.",
+            format!(
+                "The hosted search was rejected at start and did not run. Check the CQL, the sign-in, the permission and the selected search target before resubmitting.{reason}"
+            ),
         ),
         (
             include_str!("fixtures/mcp/hosted-poll-failed.json"),
             "RESULT_ERROR",
-            "The hosted search started, then polling failed. Check required lookup files, resources, and permissions in the selected target.",
+            format!(
+                "The hosted search started, then polling failed. Check required lookup files, resources, and permissions in the selected target.{reason}"
+            ),
         ),
     ];
-    let messages = cases.map(|(raw, code, _)| {
+    let messages = cases.each_ref().map(|(raw, code, _)| {
         let body: Value = serde_json::from_str(raw).unwrap();
         [
             body,
@@ -4279,13 +4304,16 @@ fn hosted_result_errors_are_inconclusive_without_rows() {
             let diagnostic = result
                 .findings
                 .into_iter()
-                .find(|diagnostic| diagnostic.code == code)
+                .find(|diagnostic| diagnostic.code == *code)
                 .unwrap_or_else(|| panic!("missing {code}"));
             assert_eq!(diagnostic.severity, Severity::Warning);
             diagnostic.message
         })
     });
-    assert_eq!(messages, cases.map(|(_, _, message)| [message; 4]));
+    assert_eq!(
+        messages,
+        cases.map(|(_, _, message)| [(); 4].map(|_| message.clone()))
+    );
 }
 
 #[test]

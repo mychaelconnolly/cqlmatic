@@ -15,8 +15,8 @@ The hosted search tool returns these shapes, either bare or inside a text envelo
 | Completed with data | `[{...}]` | Inspect the returned rows. |
 | Completed with zero results | `[]` or `[{"_count":"0"}]` | Run a positive control before concluding no matches. |
 | Timed out | `{"error":"NGSIEM search timed out after N seconds..."}` | Accepted and cut off before completion, with no partial rows. Narrow the query or time range and run it again; the job cannot be checked later. For discovery, start a new run over a shorter window. A larger budget does not help. |
-| Rejected at start | `{"error":"Failed to start..."}` | Rejected and never ran. Check the query, the time window, the target, the sign-in and the permission. |
-| Started, then failed | `{"error":"Failed to poll...","details":{...}}` | The search started and failed at run time. Check lookup files, other named resources and the inputs of the functions in the query. |
+| Rejected at start | `{"error":"Failed to start..."}` | Rejected and never ran. [Read the reason](#read-why-a-search-was-refused-or-failed). Check the query, the time window, the target, the sign-in and the permission. |
+| Started, then failed | `{"error":"Failed to poll...","details":{...}}` | The search started and failed at run time. [Read the reason](#read-why-a-search-was-refused-or-failed). Check lookup files, other named resources and the inputs of the functions in the query. |
 | Any other error | `{"error":"..."}` | It does not show whether a search started. Correct the cause, for example an expired sign-in or a rate limit. For discovery, [settle the search](INVENTORY.md#settle-a-search-without-an-answer) before it runs again. |
 
 A list-valued `result` means the search completed; an object-valued `result` with an `error` string means it did not. This rule applies whether `isError` is true, false or absent. Completeness flags still prevent accepting incomplete evidence. A hosted timeout reports the cutoff; it does not establish that the remote job has stopped. The cutoff duration depends on the MCP connection and tool configuration, such as a 20-second server cutoff on some connections versus a 300-second tool timeout default.
@@ -30,6 +30,18 @@ Both endpoints of a Falcon event search are inclusive. An event at a shared boun
 For refresh and capability settlement, use `not-started` for a recognized start rejection and `timed-out` for a hosted cutoff. Keep lost responses, client waits without a tool answer, transport errors and unrecognized errors `unresolved`. A recognized poll failure from the hosted search tool shows the search had started by the time the answer arrived. Use that arrival time for `search_started_at` and submit the exact bound `lifetime-expired` settlement with `recorded_at` at least the retained provider lifetime later. Record the saved answer's SHA-256 and trace ID in `evidence`. For capability, also supply the saved answer as `result_file`. The refresh imports no rows and the capability case stays `unknown`.
 
 Recognized final answers from the hosted search tool end a format-3 MCP attempt as `timed-out`, `not-started` or `failed-after-start`; a completed list that cannot supply the required measurement ends it as `completed-unusable`. Exact terminal bytes and their hash are retained separately from accepted evidence. The run pauses, the attempt stays charged, and an explicit resume is required before another dispatch. Resume emits the same unaccepted probe. `MCP_RESULT_REUSED` refuses a new submission when an earlier attempt accepted, ended with, or rejected the same result and the result carries a non-empty trace or job identifier, including a recognized cutoff job identifier. Changing wrappers or reserializing an equivalent JSON body does not make it a fresh result. Identifier-free answers may repeat for separate attempts. A cutoff does not prove the remote job stopped: at most one leftover job per cut-off attempt may overlap later searches. A missing answer or client wait without a tool answer keeps the attempt unresolved and blocks further dispatch. An unrecognized error shape or wording, malformed or incomplete response leaves it in `cleanup-pending`. Do not run the search again for the same reservation. Submit its original result if it can still be had. If the error shows that the search never started, such as an expired sign-in or a rate limit, correct the cause and submit a bound `not-started` report. Otherwise submit another exact bound host report. Then resume; the search is ready again and counts as a new attempt. Under the retained-run rules, a format-3 MCP checkpoint from 0.1.6 or 0.1.7 with exhausted active time and one distinct final answer can stop blocking other inventory searches, while lifecycle actions require its producing release.
+
+### Read why a search was refused or failed
+
+The hosted tool reports a refused or failed search without the reason. Falcon logs the reason and keeps it for 30 days. With permission to read Next-Gen SIEM audit logs, search the repository `audit_view` over the hour of the failed search. Between the asterisks, put a distinctive part of one line of your query, spelled exactly as in the query and without quotes, backslashes or asterisks:
+
+```cql
+#repo="humio-activity" error!="none" queryInput="*PART OF THE QUERY*"
+| tail(1)
+| table([message, exceptionMessage, error])
+```
+
+`exceptionMessage` gives the reason for a refusal, `error` the reason for a later failure. Both quote the place in the query. If no row returns, compare the part with your query and check that your role can read the audit logs. The log leaves out searches by API clients. For those, native discovery shows the reason itself.
 
 <a id="1-build-an-observed-environment-pack"></a>
 
