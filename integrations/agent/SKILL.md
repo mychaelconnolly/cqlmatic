@@ -61,6 +61,8 @@ For a client that needs `member_cid`, use an existing protected file. After **Us
 
 For a fresh map, read [inventory](../../docs/INVENTORY.md) and the [mapping checklist](../../docs/MCP-COMPANION.md#agent-mapping-checklist). Confirm the CID, cloud and view with the user. Initialize once, save their mode, then `prepare-scout` → search/import via `import-scout` → `confirm-target` → discovery. A Full scout uses `search-all`: explain that scope and obtain authorization before its search. Quick uses the explicitly chosen view or explicitly authorized `search-all`; confirm sources, absolute UTC window and finite host/query/time budgets. Bind the target before capture. Quick completion covers only the selected scope and depth.
 
+A Falcon MCP user sign-in is tied to one CID and lasts about 12 hours. On reauthentication, have the user choose the map's original CID and confirm it before resuming searches or capture. A different CID can put another customer's results in the current map.
+
 Review [setup effects](../../docs/SETUP.md#actions-and-resumable-state), [manual refresh/Settings](../../docs/INVENTORY.md#continuing-inventory-and-settings) and [capture/guard installation](../../docs/SETUP.md#check-each-search-before-it-runs) before those actions. Setup can change host configuration/open sign-in; refresh can spend searches. Hook installation changes client settings: Codex/Claude default to capture plus a guard that can block `needs-fix` searches; `--hooks capture` installs capture alone. Trust/reload may be needed. Follow saved recovery actions; never replace another environment's state or infer authorization from status.
 
 ## Write a query

@@ -8,8 +8,7 @@
       "server_name": "cs-mcp",
       "registration": {
         "mode": "cimd",
-        "metadata_url": "https://claude.ai/oauth/claude-code-client-metadata",
-        "allowlist_confirmed": true
+        "metadata_url": "https://claude.ai/oauth/claude-code-client-metadata"
       }
     }
   }

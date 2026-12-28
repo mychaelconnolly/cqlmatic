@@ -592,6 +592,81 @@ fn copilot_adoption_inspects_disabled_and_search_excluding_entries() {
     }
 }
 
+#[test]
+fn vscode_local_finds_a_workspace_server_from_a_nested_directory() {
+    let temp = Temp::new();
+    let config = temp.0.join(".vscode/mcp.json");
+    fs::create_dir(config.parent().unwrap()).unwrap();
+    let project = br#"{
+        // Shared workspace connection
+        "servers": {
+            "synthetic-mcp": {"type":"http","url":"https://mcp.crowdstrike.com/v1",},
+        },
+    }"#;
+    fs::write(&config, project).unwrap();
+    let nested = temp.0.join("src");
+    fs::create_dir(&nested).unwrap();
+    let request = temp.0.join("request.json");
+    fs::write(
+        &request,
+        json!({"schema_version":1,"action":{"type":"select","selection":{
+            "client":"vs-code","cloud":"us1","server_name":"synthetic-mcp",
+            "registration":{"mode":"host-managed"}
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let output = cli_support::command_in(&temp.0)
+        .env("APPDATA", temp.0.join("synthetic-appdata"))
+        .current_dir(nested)
+        .args(["setup", "--json", "--state"])
+        .arg(temp.state())
+        .arg("--request")
+        .arg(request)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let notice = response["state"]["last_notice"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        notice.contains("'synthetic-mcp' already points"),
+        "{response}"
+    );
+    assert_eq!(fs::read(&config).unwrap(), project);
+}
+
+#[test]
+fn setup_points_to_its_guide_and_describes_service_search_permission() {
+    let temp = Temp::new();
+    let output = temp.run(Some(
+        json!({"schema_version":1,"action":{"type":"select","selection":{
+            "client":"codex","cloud":"us1","server_name":"synthetic-mcp",
+            "registration":{"mode":"api-client","credentials_file":temp.0.join("service.json")}
+        }}}),
+    ));
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        response["next_actions"]
+            .to_string()
+            .contains("a role or scope that may start searches")
+    );
+    let sources = response["sources"].as_array().unwrap();
+    assert!(
+        sources
+            .iter()
+            .any(|source| source["url"] == "https://docs.cqlmatic.dev/setup/")
+    );
+    assert!(sources.iter().all(|source| {
+        !source["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://falcon.")
+    }));
+}
+
 #[cfg(unix)]
 impl Temp {
     /// Drive `cqlmatic setup` in a real PTY, feeding one line per `> ` prompt and
@@ -703,6 +778,189 @@ sys.stdout.write(json.dumps({'rc': rc, 'chunks': chunks}))
             .map(|v| v.as_str().unwrap().replace("\r\n", "\n"))
             .collect();
         (rc, chunks)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn interactive_vscode_cimd_needs_no_admin_confirmation() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = Temp::new();
+    let code = temp.0.join("code");
+    fs::write(&code, "#!/bin/sh\ncase \"$1\" in --version) echo 1.106.0;; --help) echo --add-mcp;; *) exit 1;; esac\n").unwrap();
+    fs::set_permissions(&code, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = cli_support::command_in(&temp.0);
+    command
+        .args(["setup", "--state"])
+        .arg(temp.state())
+        .env("PATH", &temp.0)
+        .env("TERM", "xterm-256color");
+    let (rc, text) = terminal_input::play(
+        &command,
+        &[
+            ("\n> ", "2\n"),
+            ("Agent [", "vs-code\n"),
+            ("Falcon cloud [US-1/US-2/EU-1]: ", "us1\n"),
+            ("Registration: ", "cimd\n"),
+            ("Server name [cs-mcp]: ", "\n"),
+            ("\n> ", "q\n"),
+        ],
+    );
+    assert_eq!(rc, 1, "{text}");
+    assert!(text.contains("recommended for a new connection"), "{text}");
+    assert!(!text.contains("Type allowlisted"), "{text}");
+    let result: Value = serde_json::from_slice(&temp.run(None).stdout).unwrap();
+    assert_eq!(
+        result["state"]["selection"]["registration"]["metadata_url"],
+        "https://vscode.dev/oauth/client-metadata.json"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn vscode_workspace_defaults_to_the_nearest_project() {
+    let temp = Temp::new();
+    let project = temp.0.join("example");
+    let outer = temp.0.join(".vscode/mcp.json");
+    let inner = project.join(".vscode/mcp.json");
+    #[cfg(target_os = "macos")]
+    let profile = temp
+        .0
+        .join("Library/Application Support/Code/User/mcp.json");
+    #[cfg(not(target_os = "macos"))]
+    let profile = temp.0.join("Code/User/mcp.json");
+    for (path, names) in [
+        (&outer, &["a-parent", "cs-mcp"][..]),
+        (&inner, &["z-project", "shared"][..]),
+        (&profile, &["b-profile"][..]),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let servers: serde_json::Map<_, _> = names
+            .iter()
+            .map(|name| {
+                (
+                    (*name).to_owned(),
+                    json!({"type":"http","url":"https://mcp.crowdstrike.com/v1"}),
+                )
+            })
+            .collect();
+        fs::write(path, json!({"servers":servers}).to_string()).unwrap();
+    }
+    let mut user_config: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
+    user_config["servers"]["shared"] = json!({"type":"http","url":"https://other.example/mcp"});
+    fs::write(&profile, user_config.to_string()).unwrap();
+    let mut command = cli_support::command_in(&temp.0);
+    command
+        .current_dir(project)
+        .args(["setup", "--state"])
+        .arg(temp.state());
+    let run = |name| {
+        terminal_input::play(
+            &command,
+            &[
+                ("> ", "2\n"),
+                ("Agent [", "vs-code\n"),
+                ("Falcon cloud [", "us1\n"),
+                ("Registration: ", "host-managed\n"),
+                ("Server name", name),
+                ("> ", "q\n"),
+            ],
+        )
+    };
+    for (name, selected, adopts) in [("\n", "shared", true), ("a-parent\n", "a-parent", false)] {
+        let (rc, text) = run(name);
+        assert_eq!(rc, 1, "{text}");
+        assert!(text.contains("Server name [shared]"), "{text}");
+        assert!(text.contains(&outer.display().to_string()), "{text}");
+        let state: Value = serde_json::from_slice(&temp.run(None).stdout).unwrap();
+        assert_eq!(state["state"]["selection"]["server_name"], selected);
+        let notice = state["state"]["last_notice"].as_str().unwrap();
+        assert_eq!(notice.contains("the selection uses it"), adopts, "{notice}");
+    }
+    fs::write(&inner, br#"{"servers":{}}"#).unwrap();
+    fs::remove_file(profile).unwrap();
+    let (rc, text) = run("a-parent\n");
+    assert_eq!(rc, 1, "{text}");
+    assert!(text.contains("Server name: "), "{text}");
+    assert!(!text.contains("Server name [cs-mcp]"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_cimd_can_start_in_codex_without_a_metadata_url() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = Temp::new();
+    let codex = temp.0.join("codex");
+    fs::write(
+        &codex,
+        r#"#!/bin/sh
+case "$*" in
+    --version) echo 'codex 1.0';;
+    --help|'mcp add --help'|'mcp login --help') echo '--url --oauth-client-registration cimd';;
+    *) /usr/bin/touch "$0.unexpected"; exit 1;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = cli_support::command_in(&temp.0);
+    command
+        .current_dir(&temp.0)
+        .args(["setup", "--state"])
+        .arg(temp.state())
+        .env("PATH", &temp.0);
+    let (rc, text) = terminal_input::play(
+        &command,
+        &[
+            ("> ", "2\n"),
+            ("Agent [", "codex\n"),
+            ("Falcon cloud [", "eu1\n"),
+            ("Registration: ", "cimd\n"),
+            ("Server name", "synthetic-mcp\n"),
+            ("Codex metadata URL", "\n"),
+            ("> ", "q\n"),
+        ],
+    );
+    assert_eq!(rc, 1, "{text}");
+    assert!(text.contains("codex mcp add synthetic-mcp --url https://mcp.eu-1.crowdstrike.com/v1 --oauth-client-registration cimd"), "{text}");
+    assert!(text.contains("host-managed"), "{text}");
+    assert!(!text.contains("SETUP_CIMD_IDENTITY"), "{text}");
+    assert!(!temp.0.join("codex.unexpected").exists(), "{text}");
+    let state: Value = serde_json::from_slice(&temp.run(None).stdout).unwrap();
+    assert!(state["state"]["selection"].is_null(), "{state}");
+}
+
+#[cfg(unix)]
+#[test]
+fn interactive_search_recovery_and_failed_sign_in_name_the_map_cid() {
+    let temp = Temp::new();
+    let select = json!({"schema_version":1,"action":{"type":"select","selection":{
+        "client":"external","host_id":"synthetic-host","cloud":"us1","server_name":"cs-mcp",
+        "registration":{"mode":"host-managed"}
+    }}});
+    assert_eq!(temp.run(Some(select)).status.code(), Some(1));
+    let report_path = temp.0.join("report.json");
+    let request =
+        json!({"schema_version":1,"action":{"type":"import-discovery","file":report_path}});
+    let mut report = json!({
+        "schema_version":1,"client":"external","host_id":"synthetic-host","server_name":"cs-mcp",
+        "endpoint":"https://mcp.crowdstrike.com/v1","authenticated":false,
+        "tools":[{"name":"falcon_search_ngsiem","available":false}]
+    });
+    fs::write(&report_path, report.to_string()).unwrap();
+    let failed = temp.run(Some(request.clone()));
+    assert_eq!(failed.status.code(), Some(2));
+    let failure: Value = serde_json::from_slice(&failed.stderr).unwrap();
+    report["authenticated"] = json!(true);
+    fs::write(&report_path, report.to_string()).unwrap();
+    let limited = temp.run(Some(request));
+    assert_eq!(limited.status.code(), Some(1));
+    let (rc, fragments) = temp.run_pty(&["q"]);
+    assert_eq!(rc, 1);
+    let text = fragments.join("\n");
+    for output in [failure["message"].as_str().unwrap(), &text] {
+        assert!(output.contains("CID already used by the map"), "{output}");
+        assert!(output.contains("another customer's results"), "{output}");
     }
 }
 

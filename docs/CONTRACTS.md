@@ -115,7 +115,7 @@ Span `start`/`end` are zero-based **UTF-8 byte** offsets, end exclusive. `line`/
 
 ## Setup request, result, and state
 
-Send `{schema_version:1, id?, action:{type:...}}`. The [setup action table](SETUP.md) describes each payload and transition. Actions are `status`, `detect`, `select`, `preview`, `apply`, `confirm-authentication`, `import-discovery`, `acknowledge-pending`, and `cancel`. The optional setup ID is at most 256 bytes without control characters.
+Send `{schema_version:1, id?, action:{type:...}}`. The [setup action table](SETUP.md) describes each payload and transition. Actions are `status`, `detect`, `select`, `preview`, `apply`, `confirm-authentication`, `import-discovery`, `acknowledge-pending`, and `cancel`. The optional setup ID is at most 256 bytes without control characters. A `cimd` selection requires the exact native-client `metadata_url`. The legacy boolean `allowlist_confirmed` is optional in requests, defaults to `true`, and remains in saved state and previews so existing confirmation hashes still match. Setup validates the metadata URL. CrowdStrike decides which identities can sign in.
 
 `SetupResult` contains `schema_version`, `id`, complete `state`, `next_actions` strings, optional `handoff` text, dated `sources`, and `diagnostics`. Each source supplies `reviewed_on`, `title`, `url`, and `uncertainty`. Guidance describes the adapter and dated references, not discovered tenant permissions. Interpret any example target in handoff guidance against the actual confirmed environment.
 

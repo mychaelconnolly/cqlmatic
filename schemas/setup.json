@@ -283,7 +283,9 @@
           "type": "object",
           "properties": {
             "allowlist_confirmed": {
-              "type": "boolean"
+              "description": "Legacy field retained for saved selections and reviewed plan hashes.",
+              "type": "boolean",
+              "default": true
             },
             "metadata_url": {
               "type": "string"
@@ -296,8 +298,7 @@
           "additionalProperties": false,
           "required": [
             "mode",
-            "metadata_url",
-            "allowlist_confirmed"
+            "metadata_url"
           ]
         },
         {
