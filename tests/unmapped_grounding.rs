@@ -584,20 +584,34 @@ fn a_literal_selector_is_checked_when_the_other_selector_is_not_literal() {
 
 #[test]
 fn tag_and_data_namespaces_and_member_paths_stay_distinct() {
-    for (query, field) in [
-        ("#repo=alpha_repo | Vendor=* | count()", "Vendor"),
-        ("#repo=alpha_repo | #src.ip=* | count()", "#src.ip"),
+    for (query, field, other_form) in [
+        (
+            "#repo=alpha_repo | Vendor=* | count()",
+            "Vendor",
+            Some("#Vendor"),
+        ),
+        (
+            "#repo=alpha_repo | #src.ip=* | count()",
+            "#src.ip",
+            Some("src.ip"),
+        ),
         (
             "#repo=alpha_repo | src.ip.octet=* | count()",
             "src.ip.octet",
+            None,
         ),
         // The map lists event.category[0]; this reads element 0 of an `event` array.
         (
             "#repo=alpha_repo | event[0].category=* | count()",
             "event[0].category",
+            None,
         ),
         // Only a documented object or array parent covers an unlisted member.
-        ("#repo=alpha_repo | seen.inner=* | count()", "seen.inner"),
+        (
+            "#repo=alpha_repo | seen.inner=* | count()",
+            "seen.inner",
+            None,
+        ),
     ] {
         let mut fields = fields();
         fields.push(json!({
@@ -613,6 +627,12 @@ fn tag_and_data_namespaces_and_member_paths_stay_distinct() {
         let pack = pack_from(sources(), fields, "synthetic-view");
         let message = one_warning(&check(query, Some(&pack), false), "CQL_UNMAPPED_FIELD");
         assert!(message.starts_with(&format!("{field} ")), "{message}");
+        if let Some(other_form) = other_form {
+            assert!(
+                message.contains(&format!("form `{other_form}`")),
+                "{message}"
+            );
+        }
     }
     let mut fields = fields();
     fields.push(json!({
@@ -658,7 +678,9 @@ fn recorded_datasets_and_record_kind_fields_count_as_mapped() {
         "datasets": ["audit", "auth"],
         "record_kinds": [{"field": "#event.kind", "values": ["login", "logout"], "truncated": false}]
     });
-    let pack = pack_from(sources, fields(), "synthetic-view");
+    let mut fields = fields();
+    fields.push(field("env:repo:alpha", "event.kind", true));
+    let pack = pack_from(sources, fields, "synthetic-view");
     for query in [
         "#repo=alpha_repo | #event.dataset=auth | count()",
         "#repo=alpha_repo | #event.kind=login | count()",

@@ -342,6 +342,8 @@ Review related flagged lines together when they share an interpretation and supp
 
 Pass groups in `bind-parser.semantic_groups` or add them to an existing binding with `review-parser-lines.groups`. Use the exact parser hash and check the flagged line numbers first. Overlapping reviews in a request are rejected. Covering fewer than all flagged lines leaves parser review open. A bound parser can explain a field missing from the listing. Ordinary checks label declarations from a pending review with `CQL_PARSER_UNREVIEWED` and reviewed declarations with `CQL_PARSER_DECLARATION`. Neither proves the field occurs in events or overrides a negative measurement.
 
+When the map lists only the tag or only the plain field for a selected source, the check names that form and its evidence. If a bound parser declares the requested form, only a currently observed other form takes precedence over that declaration. Otherwise the parser notice names both forms.
+
 Bindings and exclusions name the exact snapshot hash they were reviewed against. An import or fetch never deletes them; it settles each against the new capture:
 
 - The capture saves the same bytes: the binding or exclusion stays active.

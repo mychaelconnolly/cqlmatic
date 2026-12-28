@@ -70,7 +70,7 @@ Keep state, packs, parser definitions, raw results, receipts and credentials pro
 | `CQL_ANSWER_REQUIRED` | The outcome is `needs-fix`: a [blocking warning](QUERY-REFERENCE.md#blocking-warnings) remains. Fix each one, or accept it with `// cqlmatic accept CODE: why the query is right` only when the query is right as written. |
 | `CQL_UNUSED_ACCEPT` | The comment is valid but the warning no longer applies. Remove the comment. This advisory allows the search and still counts for `--fail-on-warning`. |
 | `CQL_INVALID_ACCEPT` | Remove or correct malformed or duplicate comments. Name a blocking warning and explain the decision in at least eight non-space characters. |
-| `CQL_INCOMPLETE_MAP` | Check spelling and inspect the source's listing coverage. Measure the field using `population_fields`. An incomplete list cannot establish absence. |
+| `CQL_INCOMPLETE_MAP` | Check spelling and the sources' listing coverage. If the warning names a tag or plain field form, look for the sources that list it and the sources where the requested form is still unknown. Use the suggested `population_fields` selection when present. An incomplete list cannot establish absence. |
 | `CQL_PARSER_UNREVIEWED`, `CQL_PARSER_DECLARATION` | Inspect the parser binding and measure the field before relying on population. |
 | `CQL_CAPTURE_FIELD_SAMPLE` | Compare the populated count to the returned rows. An empty sample is inconclusive about other events. |
 | Other `CQL_UNSUPPORTED_*` / capability findings | Read the referenced catalog record and [query reference](QUERY-REFERENCE.md). Some forms are intentionally outside the static profile. |
@@ -82,7 +82,7 @@ Generation emits CQL only when ready. Checking always returns `query:null`; reta
 | Symptom | Safe next action |
 | --- | --- |
 | `CQL_CONTEXT_REQUIRED` | Inspect `grounding.missing`, `conflicting`, `stale`, and especially `basis`. Identify the source/field/shape/provenance requirement rather than inferring it from the outcome word. |
-| `CQL_UNMAPPED_FIELD` | Check the matching source selectors and the field's spelling. If a map measurement found no observed values, use the reported window to judge its relevance. When a comparison is skipped, inspect `grounding.basis` for the applicable reason, such as a selected source without field records or coverage by a documented parent. |
+| `CQL_UNMAPPED_FIELD` | Check the matching source selectors and the field's spelling. If the warning names the tag or plain field form, check that form and its evidence. If a map measurement found no observed values, use the reported window to judge its relevance. When a comparison is skipped, inspect `grounding.basis` for the applicable reason, such as a selected source without field records or coverage by a documented parent. |
 | `CQL_VALUE_CASE` | A case-sensitive equality, inequality or `in()` literal differs in ASCII letter case from matching string samples. Check the intended spelling or use case-insensitive matching if it fits the query. The advisory omits sampled values. |
 | `CQL_RECORD_KIND_NOTICE` | Ordinary mixed/incompletely sampled kinds are informational. Continue query writing while reviewing whether the intended result needs separate kinds; the notice alone does not trigger `--fail-on-warning`. |
 | `CQL_RECORD_KIND_AMBIGUOUS` | Strict observed mode requires one measured exact kind value, the applicable event selector, or grouping by kind before field-changing/aggregating stages. Explicitly accepted strict mixing retains a warning and still triggers `--fail-on-warning`. |
