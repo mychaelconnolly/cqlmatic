@@ -717,3 +717,31 @@ fn bundled_parameter_names_match_the_compiled_signature() {
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+#[test]
+fn first_argument_annotations_match_the_compiled_positions() {
+    use cqlmatic::catalog;
+
+    for (name, argument) in [
+        ("bitfield:extractFlags", "field"),
+        ("bitfield:extractFlagsAsArray", "field"),
+        ("bitfield:extractFlagsAsString", "field"),
+        ("setField", "target"),
+        ("text:editDistance", "target"),
+        ("text:editDistanceAsArray", "target"),
+    ] {
+        let function = catalog::function(name).unwrap();
+        let expected = serde_json::json!([argument]);
+        assert_eq!(
+            serde_json::to_value(function).unwrap()["positional"],
+            expected,
+            "{name}"
+        );
+        let omittable = catalog::parameter_rules(name)
+            .iter()
+            .filter(|rule| rule.omittable_name)
+            .map(|rule| rule.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(omittable, function.positional, "{name}");
+    }
+}

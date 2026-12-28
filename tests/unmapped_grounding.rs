@@ -3130,3 +3130,104 @@ fn events_after_a_self_join_still_belong_to_the_source_of_the_query() {
         }
     }
 }
+
+#[test]
+fn unnamed_first_arguments_keep_named_field_grounding_and_outputs() {
+    use cqlmatic::language::{parser, validate};
+
+    let mapped = pack();
+    for (name, argument, value, options, output) in [
+        (
+            "bitfield:extractFlags",
+            "field",
+            "src.ip",
+            "output=[[2, allowed]]",
+            Some("allowed"),
+        ),
+        (
+            "bitfield:extractFlagsAsArray",
+            "field",
+            "src.ip",
+            r#"flagNames=[[2, "allowed"]], asArray="marks[]""#,
+            Some("marks[0]"),
+        ),
+        (
+            "bitfield:extractFlagsAsString",
+            "field",
+            "src.ip",
+            r#"flagNames=[[2, "allowed"]], as=marks"#,
+            Some("marks"),
+        ),
+        (
+            "setField",
+            "target",
+            r#""label""#,
+            "value=src.ip",
+            Some("label"),
+        ),
+        ("setField", "target", "src.ip", "value=1", None),
+        (
+            "text:editDistance",
+            "target",
+            "src.ip",
+            r#"reference="needle", maxDistance=7, as=length"#,
+            Some("length"),
+        ),
+        (
+            "text:editDistanceAsArray",
+            "target",
+            "src.ip",
+            r#"references=["needle"], maxDistance=7, asArray="lengths[]""#,
+            Some("lengths[0].distance"),
+        ),
+    ] {
+        let named = format!("{name}({argument}={value}, {options})");
+        let unnamed = format!("{name}({value}, {options})");
+        let reads = |query: &str| validate::validate(&parser::parse(query).unwrap(), query).fields;
+        assert_eq!(
+            check(&unnamed, None, false).outcome,
+            Outcome::Ready,
+            "{unnamed}"
+        );
+        assert_eq!(reads(&unnamed), reads(&named), "{unnamed}");
+        assert!(reads(&unnamed).contains("src.ip"), "{unnamed}");
+        let suffix = output.map_or_else(String::new, |field| format!(" | {field}=*"));
+        let checked = check(&format!("{ALPHA} | {unnamed}{suffix}"), Some(&mapped), true);
+        let control = check(&format!("{ALPHA} | {named}{suffix}"), Some(&mapped), true);
+        assert_eq!(
+            checked.outcome,
+            Outcome::Ready,
+            "{unnamed}: {:?}",
+            checked.diagnostics
+        );
+        assert_eq!(
+            checked.grounding.basis, control.grounding.basis,
+            "{unnamed}"
+        );
+        assert!(checked.grounding.basis["alpha_repo:alpha-json:src.ip"].starts_with("observed"));
+        let unknown = check(
+            &format!("{ALPHA} | {}", unnamed.replace("src.ip", "unseen")),
+            Some(&mapped),
+            true,
+        );
+        assert!(
+            unknown
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_UNMAPPED_FIELD" && d.message.contains("unseen")),
+            "{unnamed}: {:?}",
+            unknown.diagnostics
+        );
+        let duplicate = format!("{name}({value}, {argument}={value}, {options})");
+        let result = check(&duplicate, None, false);
+        assert_eq!(result.outcome, Outcome::Invalid, "{duplicate}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_DUPLICATE_ARGUMENT" && d.message.contains(argument)),
+            "{duplicate}: {:?}",
+            result.diagnostics
+        );
+    }
+}
