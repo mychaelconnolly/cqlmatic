@@ -914,3 +914,125 @@ fn vendors_are_source_hints_and_do_not_mix_record_kinds() {
             .all(|d| d.code != "CQL_RECORD_KIND_NOTICE")
     );
 }
+
+#[test]
+fn selected_sources_keep_authoritative_array_shapes() {
+    for index in [0, 1] {
+        for shape in ["scalar", "array", "members", "unobserved", "missing"] {
+            for reverse in [false, true] {
+                let mut pack = map(None);
+                pack.data.sources[1]["relationship"]["record_kinds"][0]["values"] =
+                    json!(["birch"]);
+                for source in 0..2 {
+                    let mut member = json!({
+                        "id":format!("env:field:s{source}:member"),
+                        "source_id":format!("env:repo:s{source}"),
+                        "path":"items[0]","data_type":"unknown","evidence_kind":"observed",
+                        "coverage":{"observed":true},"provenance_ids":["prov:map"]
+                    });
+                    if source != index || shape != "missing" {
+                        pack.data.fields.push(member.clone());
+                    }
+                    member["id"] = json!(format!("env:field:s{source}:array"));
+                    if source != index {
+                        continue;
+                    }
+                    if shape == "array" {
+                        member["path"] = json!("items[]");
+                        member["is_array"] = json!(true);
+                    } else if shape == "members" {
+                        member["path"] = json!("items[1]");
+                    } else if shape == "scalar" {
+                        member["path"] = json!("items[]");
+                        member["is_array"] = json!(false);
+                    } else if shape == "unobserved" {
+                        member["path"] = json!("items[]");
+                        member["coverage"]["observed"] = json!(false);
+                    } else {
+                        continue;
+                    }
+                    pack.data.fields.push(member);
+                }
+                if reverse {
+                    pack.data.fields.reverse();
+                }
+                let pack = Pack::new(pack.environment, pack.created_at, pack.data).unwrap();
+                for filter in ["#Vendor=birch", "(#repo=east or #repo=west)"] {
+                    let result = check(&pack, &format!("{filter} | split(items)"), true);
+                    assert_eq!(
+                        result.outcome,
+                        if matches!(shape, "array" | "members") {
+                            Outcome::Ready
+                        } else {
+                            Outcome::NeedsContext
+                        },
+                        "{filter} {index} {shape} {reverse}: {:?}",
+                        result.grounding
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn source_alternatives_apply_the_strict_record_kind_policy() {
+    let mut pack = map(None);
+    pack.data.sources[1]["relationship"] = pack.data.sources[0]["relationship"].clone();
+    pack.data.sources[1]["selectors"]["type"] = json!("pine");
+    pack.data.sources[0]["relationship"]["record_kinds"][2]["values"] = json!(["sent", "received"]);
+    let pack = Pack::new(pack.environment, pack.created_at, pack.data).unwrap();
+    for filter in [
+        "#repo=east",
+        "(#repo=east or #repo=west)",
+        "in(#repo, values=[east,west])",
+        "(#repo=east or #repo=west) #repo!=east",
+    ] {
+        for (tail, grouped) in [("count()", false), ("groupBy([#event.dataset])", true)] {
+            for accept_mixed in [false, true] {
+                let result = app::check(
+                    CheckRequest {
+                        schema_version: 1,
+                        id: None,
+                        query: format!("{filter} | shared=* | {tail}"),
+                        context: Context {
+                            require_observed: true,
+                            accept_mixed_record_kinds: accept_mixed,
+                            ..Context::default()
+                        },
+                        parameters: Default::default(),
+                    },
+                    Some(&pack),
+                );
+                let ambiguous = result
+                    .diagnostics
+                    .iter()
+                    .find(|d| d.code == "CQL_RECORD_KIND_AMBIGUOUS");
+                if grouped || filter.contains("!=east") {
+                    assert!(ambiguous.is_none(), "{filter} {tail}: {result:?}");
+                } else {
+                    let diagnostic =
+                        ambiguous.unwrap_or_else(|| panic!("{filter} {tail}: {result:?}"));
+                    assert!(
+                        diagnostic.message.contains("received, sent"),
+                        "{diagnostic:?}"
+                    );
+                    if accept_mixed {
+                        assert_eq!(diagnostic.severity, Severity::Warning, "{result:?}");
+                        assert_eq!(result.outcome, Outcome::Ready);
+                    } else {
+                        assert_eq!(diagnostic.severity, Severity::Error, "{result:?}");
+                        assert!(
+                            result
+                                .grounding
+                                .missing
+                                .iter()
+                                .any(|m| m.contains("env:repo:s0"))
+                        );
+                        assert_eq!(result.outcome, Outcome::NeedsContext);
+                    }
+                }
+            }
+        }
+    }
+}
