@@ -47,7 +47,11 @@
       "enum": [
         "us1",
         "us2",
-        "eu1"
+        "us3",
+        "eu1",
+        "sa1",
+        "usgov1",
+        "usgov2"
       ]
     },
     "Coverage": {

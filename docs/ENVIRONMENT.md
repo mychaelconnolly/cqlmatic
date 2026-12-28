@@ -35,7 +35,7 @@ Packs remain scoped, sampled evidence. Parser declarations, documented standard 
 
 ## Bind an account
 
-Environment identity consists of `cloud`, `tenant`, and `view`. Supported clouds are `us1`, `us2`, and `eu1`. `view` is the explicit searchable API target. Supply a confirmed 32-digit hexadecimal CID in either case, with or without its two-digit hexadecimal checksum suffix (`-XX`). CQLmatic matches CIDs in lowercase and discards the suffix without verifying the checksum. You can also derive an API-client fingerprint locally:
+Environment identity consists of `cloud`, `tenant`, and `view`. Supported clouds are `us1`, `us2`, `us3`, `eu1`, `sa1`, `usgov1`, and `usgov2`. At a prompt or with `--cloud`, you can enter names in any case and use hyphens, such as `US-GOV-2`. Use the lowercase names shown here in JSON. `view` is the explicit searchable API target. Supply a confirmed 32-digit hexadecimal CID in either case, with or without its two-digit hexadecimal checksum suffix (`-XX`). CQLmatic matches CIDs in lowercase and discards the suffix without verifying the checksum. You can also derive an API-client fingerprint locally:
 
 ```sh
 ./target/release/cqlmatic env identity --cloud us2 --view CONFIRMED_VIEW --credentials-file PATH_TO_PROTECTED_CREDENTIALS
@@ -173,7 +173,7 @@ Read the hints before choosing a grouping or join key. For example, a synthetic 
 
 ## MCP discovery
 
-If an authorized agent has the read-only `falcon_search_ngsiem` MCP tool, it can relay discovery probes without supplying Falcon API credentials to CQLmatic. Keep the request, resumable state, pack, receipt and **raw** MCP responses in protected, untracked storage. Start with an explicitly bound request, authorized absolute UTC window, selected sources or census and finite budgets:
+An authorized client with the `falcon_search_ngsiem` tool can relay discovery probes without supplying Falcon API credentials to CQLmatic. For a server you run, configure its connection and authentication in your MCP client, then use the server's search tool for the steps below. Keep the request, resumable state, pack, receipt and **raw** MCP responses in protected, untracked storage. Start with an explicitly bound request, authorized absolute UTC window, selected sources or census and finite budgets:
 
 Discovery inventories whole repository, type-only or repository/type sources; it does not accept event-scoped sources (a single `#event_simpleName` inside a repository). Very large multi-event repositories can list thousands of fields in the sample window, requiring about 200 population probes in uncapped mode. Use bounded stratified discovery (`max_population_fields_per_source`) or listing-omitted `population_fields` (`partial_listing: true`), narrow by type, or consult the bundled standard field catalog (`cqlmatic catalog --standard cps|ecs`; predictions, not tenant observations). `scout_only: true` is native-only and is refused by `--mcp` with `DISCOVERY_TRANSPORT`.
 

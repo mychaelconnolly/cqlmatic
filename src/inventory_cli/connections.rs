@@ -3,17 +3,9 @@ use super::{InventoryState, ParserRun, default_inventory, load, selected_state};
 use crate::setup_cli;
 use cqlmatic::{
     contracts::Cloud,
-    setup::{self, AuthenticationEvidence, SetupPhase, SetupState},
+    setup::{AuthenticationEvidence, SetupPhase, SetupState},
 };
 use std::path::PathBuf;
-
-fn region(cloud: Cloud) -> &'static str {
-    match cloud {
-        Cloud::Us1 => "US-1",
-        Cloud::Us2 => "US-2",
-        Cloud::Eu1 => "EU-1",
-    }
-}
 
 pub(crate) struct ParserAccess {
     cloud: Option<Cloud>,
@@ -61,13 +53,13 @@ impl ParserAccess {
                 };
                 format!(
                     "   CrowdStrike API          Last parser read {outcome} ({})",
-                    region(cloud)
+                    cloud.label()
                 )
             }
             (Some(cloud), Some(run)) if run.pages_completed > 0 => {
                 format!(
                     "✅ CrowdStrike API          Last parser read succeeded ({})",
-                    region(cloud)
+                    cloud.label()
                 )
             }
             _ => {
@@ -96,15 +88,11 @@ impl ParserAccess {
         let Some(selected) = &state.selection else {
             return "   CrowdStrike MCP server   Start discovery with Quick or Full".into();
         };
-        let cloud = match selected.cloud {
-            setup::Cloud::Us1 => Cloud::Us1,
-            setup::Cloud::Us2 => Cloud::Us2,
-            setup::Cloud::Eu1 => Cloud::Eu1,
-        };
+        let cloud = selected.cloud.falcon_cloud();
         if self.cloud.is_some_and(|expected| expected != cloud) {
             return format!(
                 "   CrowdStrike MCP server   Setup uses a different cloud ({})",
-                region(cloud)
+                cloud.label()
             );
         }
         let verified = state.phase == SetupPhase::ToolDiscoveryVerified
@@ -118,7 +106,7 @@ impl ParserAccess {
             format!(
                 "✅ CrowdStrike MCP server   Search tool verified ({}, {})",
                 selected.client.label(),
-                region(cloud)
+                cloud.label()
             )
         } else {
             "   CrowdStrike MCP server   Finish setup for search".into()

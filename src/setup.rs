@@ -2,7 +2,10 @@
 //!
 //! Native clients own OAuth, tokens, MCP transport, and consent. These types never
 //! perform I/O or promote a successful configuration command into authentication.
-use crate::{contracts::Diagnostic, sha256_hex};
+use crate::{
+    contracts::{Cloud as FalconCloud, Diagnostic},
+    sha256_hex,
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -88,6 +91,20 @@ pub enum Cloud {
     Eu1,
 }
 impl Cloud {
+    pub const ALL: [Self; 3] = [Self::Us1, Self::Us2, Self::Eu1];
+
+    pub fn falcon_cloud(self) -> FalconCloud {
+        match self {
+            Self::Us1 => FalconCloud::Us1,
+            Self::Us2 => FalconCloud::Us2,
+            Self::Eu1 => FalconCloud::Eu1,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.falcon_cloud().label()
+    }
+
     pub fn endpoint(self) -> &'static str {
         match self {
             Self::Us1 => "https://mcp.crowdstrike.com/v1",
@@ -1169,7 +1186,8 @@ pub fn result_with_connections(
     match state.phase {
         SetupPhase::New => {
             next_actions.push("Installing for a user? Install the skill first. See https://docs.cqlmatic.dev/setup/#install-with-an-agent".into());
-            next_actions.push("Connect to CrowdStrike's MCP server for Quick or Full discovery. Choose your client and cloud (us1, us2 or eu1). Codex, VS Code Local and Claude Code need a local executable. Copilot can use its shared settings.".into());
+            let hosted = Cloud::ALL.map(Cloud::label).join(", ");
+            next_actions.push(format!("Connect to CrowdStrike's hosted MCP server for Quick or Full discovery in {hosted}. Codex, VS Code Local and Claude Code need a local executable. Copilot can use its shared settings."));
             next_actions.push("Optional CrowdStrike API for Full discovery. Use cqlmatic env inventory --setup-key in your own terminal or use saved parser files.".into());
         }
         SetupPhase::InstallationRequired => {

@@ -237,11 +237,7 @@ impl Credentials {
     }
 }
 pub fn api_base_url(cloud: Cloud) -> &'static str {
-    match cloud {
-        Cloud::Us1 => "https://api.crowdstrike.com",
-        Cloud::Us2 => "https://api.us-2.crowdstrike.com",
-        Cloud::Eu1 => "https://api.eu-1.crowdstrike.com",
-    }
+    cloud.api_base_url()
 }
 
 pub fn cloud_for_url(s: &str) -> Option<Cloud> {
@@ -256,12 +252,11 @@ pub fn cloud_for_url(s: &str) -> Option<Cloud> {
     {
         return None;
     }
-    match u.host_str()? {
-        "api.crowdstrike.com" => Some(Cloud::Us1),
-        "api.us-2.crowdstrike.com" => Some(Cloud::Us2),
-        "api.eu-1.crowdstrike.com" => Some(Cloud::Eu1),
-        _ => None,
-    }
+    let host = u.host_str()?;
+    Cloud::ALL
+        .iter()
+        .copied()
+        .find(|cloud| api_base_url(*cloud).strip_prefix("https://") == Some(host))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -3139,6 +3134,51 @@ mod tests {
         let native = crate::mcp::Transport::Native;
         crate::mcp::init_resumable(request, &state, &pack, &receipt, native).unwrap();
         (folder, state)
+    }
+
+    #[test]
+    fn us3_native_discovery_finishes_with_a_cloud_bound_pack() {
+        let folder =
+            std::env::temp_dir().join(format!("cqlmatic-us3-native-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let request: crate::discovery::DiscoverRequest = serde_json::from_value(json!({
+            "schema_version":1, "depth":"sources-only", "max_queries":1, "max_seconds":60,
+            "environment":{"cloud":"us3", "tenant":"0".repeat(32), "view":"search-all"},
+            "start":"2026-01-01T00:00:00Z", "end":"2026-01-01T01:00:00Z",
+            "sources":[{"repo":"synthetic-logs"}]
+        }))
+        .unwrap();
+        let credentials = Credentials::parser_key(
+            "synthetic-id".into(),
+            "synthetic-secret".into(),
+            request.environment.cloud,
+        )
+        .unwrap();
+        let client = FalconClient::new(&request.environment, credentials).unwrap();
+        assert_eq!(client.base.as_str(), "https://api.us-3.crowdstrike.com/");
+
+        let environment = request.environment.clone();
+        let [state, pack, receipt] = ["state", "pack", "receipt"].map(|name| folder.join(name));
+        crate::mcp::init_resumable(
+            request,
+            &state,
+            &pack,
+            &receipt,
+            crate::mcp::Transport::Native,
+        )
+        .unwrap();
+        let (base, requests, server) = run_loopback_mock(one_search());
+        let mut client =
+            FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(5));
+        let step = crate::mcp::run_native(&state, &mut client).unwrap();
+        assert_eq!((step.status, step.answered), ("complete", 1), "{step:?}");
+        assert_eq!(
+            crate::storage::read_pack(&pack).unwrap().environment,
+            environment
+        );
+        server.join().unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 4);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

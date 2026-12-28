@@ -396,7 +396,7 @@ fn scout_retries_individual_answers_before_asking_permission() {
     let terminal = Terminal::new();
     let cid = "0".repeat(32);
     let (code, text) = terminal.run(&format!(
-        "scout\n4\nUS-1\nbad-cid\n{cid}\nteam\nyesterday\n2026-01-01T00:00:00Z\n2025-12-31T00:00:00Z\n2026-01-01T01:00:00Z\n601\n60\nyes\n"
+        "scout\n8\nUS-1\nbad-cid\n{cid}\nteam\nyesterday\n2026-01-01T00:00:00Z\n2025-12-31T00:00:00Z\n2026-01-01T01:00:00Z\n601\n60\nyes\n"
     ));
     assert_eq!(code, 0, "{text}");
     for label in [

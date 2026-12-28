@@ -575,13 +575,56 @@ pub(crate) fn same_account(a: &str, b: &str) -> bool {
         || matches!((falcon_cid(a), falcon_cid(b)), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(rename_all = "kebab-case")]
-pub enum Cloud {
-    Us1,
-    Us2,
-    Eu1,
+macro_rules! falcon_clouds {
+    ($($variant:ident => ($name:literal, $label:literal, $url:literal)),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+        #[cfg_attr(test, derive(schemars::JsonSchema))]
+        pub enum Cloud {
+            $(#[serde(rename = $name)] $variant),+
+        }
+
+        impl Cloud {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            pub fn name(self) -> &'static str {
+                match self { $(Self::$variant => $name),+ }
+            }
+
+            pub fn label(self) -> &'static str {
+                match self { $(Self::$variant => $label),+ }
+            }
+
+            pub fn api_base_url(self) -> &'static str {
+                match self { $(Self::$variant => $url),+ }
+            }
+        }
+    };
+}
+
+falcon_clouds! {
+    Us1 => ("us1", "US-1", "https://api.crowdstrike.com"),
+    Us2 => ("us2", "US-2", "https://api.us-2.crowdstrike.com"),
+    Us3 => ("us3", "US-3", "https://api.us-3.crowdstrike.com"),
+    Eu1 => ("eu1", "EU-1", "https://api.eu-1.crowdstrike.com"),
+    Sa1 => ("sa1", "SA-1", "https://api.sa-1.crowdstrike.com"),
+    UsGov1 => ("usgov1", "US-GOV-1", "https://api.laggar.gcw.crowdstrike.com"),
+    UsGov2 => ("usgov2", "US-GOV-2", "https://api.us-gov-2.crowdstrike.mil"),
+}
+
+impl Cloud {
+    pub fn parse_name(value: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|cloud| {
+            value.eq_ignore_ascii_case(cloud.name()) || value.eq_ignore_ascii_case(cloud.label())
+        })
+    }
+
+    pub fn names() -> String {
+        Self::ALL
+            .iter()
+            .map(|cloud| cloud.name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

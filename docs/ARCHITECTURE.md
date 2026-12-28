@@ -75,7 +75,7 @@ In MCP mode, an agent invokes the emitted read-only `falcon_search_ngsiem` probe
 
 ## Cloud boundary
 
-Endpoints are fixed for `us1`, `us2`, and `eu1`; TLS verification stays enabled and redirects are disabled. Credentials are read from protected local files or explicit environment variables and tokens remain in memory. API-client fingerprints bind credentials, cloud, and optional member CID without pretending to be a verified CID.
+Endpoints are fixed for `us1`, `us2`, `us3`, `eu1`, `sa1`, `usgov1`, and `usgov2`; TLS verification stays enabled and redirects are disabled. Credentials are read from protected local files or explicit environment variables and tokens remain in memory. API-client fingerprints bind credentials, cloud, and optional member CID without pretending to be a verified CID.
 
 Searches are finite, use explicit absolute UTC windows, disable event skipping, and have query, poll, response-size, row, retry, and wall-clock budgets. Absolute times are sent as integer epoch milliseconds. GET retries honor `Retry-After` within their deadline. HTTP `429` replies without that header can supply a reset time in `X-RateLimit-RetryAfter` instead. Start POSTs are not repeated after ambiguous transport failures; one explicit 401 permits token renewal.
 
