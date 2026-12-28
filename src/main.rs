@@ -1685,6 +1685,47 @@ fn generate(args: GenerateArgs) -> Result<i32, Diagnostic> {
         true,
     )
 }
+fn file_name_query_error(query: &str) -> Option<Diagnostic> {
+    let bare_cql_name = query
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("cql"))
+        && !query
+            .chars()
+            .any(|c| c.is_whitespace() || "\"'=|(){}<>!*".contains(c));
+    if !(bare_cql_name || query.contains(['.', '/', '\\']) && Path::new(query).is_file()) {
+        return None;
+    }
+
+    let shell_quote = |text: &str| {
+        let escaped = if cfg!(windows) {
+            text.replace('\'', "''")
+                .replace('‘', "‘‘")
+                .replace('’', "’’")
+        } else {
+            text.replace('\'', "'\"'\"'")
+        };
+        format!("'{escaped}'")
+    };
+    let file = if query.starts_with('-') {
+        shell_quote(&format!("--file={query}"))
+    } else {
+        format!("--file {}", shell_quote(query))
+    };
+    let literal = cqlmatic::language::ast::quote(query);
+    let search = if cfg!(windows) {
+        format!(
+            "To search events for this text, save {literal} as CQL in a UTF-8 file and use --file."
+        )
+    } else {
+        format!(
+            "To search events for this text, quote it inside the query:\n  cqlmatic check {}",
+            shell_quote(&literal)
+        )
+    };
+    Some(input_error(&format!(
+        "To check the file, use --file:\n  cqlmatic check {file}\n{search}"
+    )))
+}
 fn check(args: CheckArgs) -> Result<i32, Diagnostic> {
     if args.brief && !args.common.json && !args.common.jsonl {
         return Err(input_error("--brief requires --json or --jsonl."));
@@ -1720,6 +1761,9 @@ fn check(args: CheckArgs) -> Result<i32, Diagnostic> {
                 String::from_utf8(bytes(Path::new("-"), MAX_REQUEST_BYTES)?)
                     .map_err(|_| input_error("CQL must be UTF-8."))?
             } else {
+                if let Some(error) = file_name_query_error(&s) {
+                    return Err(error);
+                }
                 s
             }
         };

@@ -17,6 +17,8 @@ cqlmatic check '#repo=example_endpoint | count()' --json
 
 `--file FILE` and `--request FILE` work the same in every shell. Windows PowerShell 5.1 and PowerShell before 7.3 remove the double quotes inside an inline query or intent, so CQLmatic judges other text than you typed.
 
+Use `check --file FILE` for saved CQL. To search events for a file name, enclose the name in double quotes inside the CQL.
+
 A full request has `schema_version: 1`, `input`, optional `id` (default absent), and optional `context` (default `{}`). Input is exactly one of:
 
 - `{"mode":"plan","plan": PLAN}`.
