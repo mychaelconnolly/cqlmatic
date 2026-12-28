@@ -506,6 +506,34 @@ fn create_events_satisfies_sequence_neighbor_and_reverse_dns_input_requirements(
 }
 
 #[test]
+fn reverse_dns_follows_an_aggregate_in_the_same_query() {
+    let codes = |query: &str| -> Vec<String> {
+        check_without_pack(query)
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| d.code)
+            .collect()
+    };
+    for query in [
+        "x=1 | groupBy(ip) | reverseDns(ip)",
+        r#"defineTable(query={x=1 | groupBy(ip) | reverseDns(ip)}, name="t", include=[ip, _hostname]) | match(table="t", field=ip)"#,
+        "x=1 | join({x=2 | groupBy(ip) | reverseDns(ip)}, field=ip, include=[_hostname])",
+    ] {
+        assert_eq!(codes(query), Vec::<String>::new(), "{query}");
+    }
+    for query in [
+        "x=1 | reverseDns(ip)",
+        r#"defineTable(query={x=1 | reverseDns(ip)}, name="t", include=[ip]) | groupBy(ip) | match(table="t", field=ip)"#,
+        "x=1 | groupBy(ip) | join({x=2 | reverseDns(ip)}, field=ip)",
+        "x=1 | groupBy(ip) | case { ip=1 | reverseDns(ip); * }",
+        "x=1 | groupBy(ip, function={count() | reverseDns(ip)})",
+    ] {
+        assert_eq!(codes(query), ["CQL_REVERSE_DNS_PLACEMENT"], "{query}");
+    }
+}
+
+#[test]
 fn filters_inside_an_aggregate_function_after_create_events_are_not_called_unparsed() {
     for query in [
         r#"createEvents(["a=1"]) | regex("a=(?<a>\\d+)") | groupBy([a], function={ a = 1 | count() })"#,

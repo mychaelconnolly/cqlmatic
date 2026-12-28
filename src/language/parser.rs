@@ -1286,6 +1286,7 @@ impl<'a> Parser<'a> {
                 ));
             }
             let enclosing_groups = std::mem::take(&mut p.mixed_groups);
+            let mut stages = 0;
             loop {
                 let enclosing = std::mem::take(&mut p.advisories);
                 let enclosing_text = std::mem::take(&mut p.bare_text_terms);
@@ -1350,6 +1351,7 @@ impl<'a> Parser<'a> {
                     steps.push(link);
                     step_ranges.push(range);
                 }
+                stages += 1;
                 p.space();
                 if !p.eat("|") {
                     break;
@@ -1359,7 +1361,12 @@ impl<'a> Parser<'a> {
                     if p.rest().starts_with('|') {
                         return p.fail(EMPTY_STAGE, false);
                     }
-                    if kind != PipelineKind::TopLevel || !p.rest().is_empty() {
+                    let optional = if kind == PipelineKind::TopLevel {
+                        p.rest().is_empty()
+                    } else {
+                        stages > 1
+                    };
+                    if !optional {
                         p.rewind(pipe);
                         return p.fail("Remove the trailing pipe from this pipeline.", false);
                     }

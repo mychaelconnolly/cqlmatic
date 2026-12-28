@@ -671,6 +671,57 @@ fn replacement_state_survives_branches_and_regex_does_not_restore_dropped_fields
 }
 
 #[test]
+fn correlation_and_profiling_need_the_top_level_of_the_main_query() {
+    const PAIR: &str = "correlate(A: {x=1} include: [user], B: {x=2 | user <=> A.user}, within=5m)";
+    let rejects = |query: &str, code: &str| {
+        let result = check(query, false);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == code),
+            "{query}: {result:?}"
+        );
+    };
+    let accepts = |query: &str| {
+        let result = check(query, false);
+        assert_eq!(
+            result.validation.status,
+            Acceptance::Accepted,
+            "{query}: {result:?}"
+        );
+    };
+    let table = |subquery: &str| {
+        format!(
+            "defineTable(query={{{subquery}}}, name=\"t\", include=[user]) | match(table=\"t\", field=user)"
+        )
+    };
+    accepts(PAIR);
+    accepts(&format!(
+        "{PAIR} | match(file=\"users.csv\", field=A.user, column=user)"
+    ));
+    rejects(&table(PAIR), "CQL_CORRELATION_PLACEMENT");
+    rejects(
+        &format!("x=3 | join({{{PAIR}}}, field=user, key=A.user)"),
+        "CQL_CORRELATION_PLACEMENT",
+    );
+    for query in [
+        "x=1 | explain:asTable()",
+        "x=1 | groupBy(user) | explain:asTable(showPrefilters=false) | timeMs>10",
+        "x=1 | join({x=2}, field=user) | explain:asTable()",
+    ] {
+        accepts(query);
+    }
+    for query in [
+        table("x=1 | explain:asTable()"),
+        "x=1 | groupBy(user, function=explain:asTable())".into(),
+        "x=1 | groupBy(user, function={explain:asTable()})".into(),
+        "x=1 | explain:asTable() | explain:asTable()".into(),
+        format!("{PAIR} | explain:asTable()"),
+    ] {
+        rejects(&query, "CQL_PROFILING_PLACEMENT");
+    }
+}
+
+#[test]
 fn removed_exports_cannot_reacquire_deployment_evidence() {
     for q in [
         "defineTable(name=\"a\", query={#repo=example | x:=user}, include=[x]) | #repo=example | match(table=\"a\", field=user, column=user)",

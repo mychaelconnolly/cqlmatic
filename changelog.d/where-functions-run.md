@@ -1,0 +1,5 @@
+- Check refuses `correlate()` in a subquery such as `defineTable()`, and `explain:asTable()` in a subquery or function argument, more than once, or together with `correlate()`. Both need the top level of the main query.
+- Check accepts `reverseDns()` behind an aggregate in a `defineTable()` or `join()` subquery.
+- Check follows the older `rdns()`: it writes `hostname`, works as an aggregate and keeps at most `limit` events. The note about the older name says what changes when you switch to `reverseDns()`.
+- Check accepts a pipe at the end of a subquery, or of a `case` or `match` branch, that has two or more stages.
+- The guide lists the functions that an aggregate alert refuses. The bundled knowledge says where `correlate`, `setTimeInterval`, `selfJoin`, `explain:asTable` and `reverseDns` can run.

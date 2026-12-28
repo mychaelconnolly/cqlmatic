@@ -89,6 +89,37 @@ fn legacy_function_names_keep_their_semantics_and_offer_current_spellings() {
             "{result:?}"
         );
     }
+    let result = ready("rdns(address) | groupBy(hostname, limit=max)");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("writes _hostname")),
+        "{result:?}"
+    );
+    for query in [
+        "groupBy(address, limit=max) | rdns(address) | select([address, hostname])",
+        "groupBy(kind, function={rdns(address) | count(hostname, distinct=true)}, limit=max)",
+        "name := rdns(address) | name=*",
+    ] {
+        ready(query);
+    }
+    let result = check("groupBy(address, limit=max) | rdns(address) | _hostname=*");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_DROPPED_FIELD"),
+        "{result:?}"
+    );
+    for query in [
+        "rdns(address) | \"free text\"",
+        "case { x=1 | rdns(address); * }",
+        "rdns(address, limit=20001)",
+        "rdns(address, server=\"resolver\")",
+    ] {
+        assert_eq!(check(query).outcome, Outcome::Invalid, "{query}");
+    }
     assert_eq!(check("result := pow(metric)").outcome, Outcome::Invalid);
     assert_eq!(check("reverseDns(address)").outcome, Outcome::Invalid);
     let request = serde_json::from_value(serde_json::json!({

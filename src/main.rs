@@ -2023,10 +2023,12 @@ fn catalog(args: CatalogArgs) -> Result<i32, Diagnostic> {
     } else if args.recipes {
         output(&app::recipe_catalog(), true)?;
     } else if args.functions {
-        let exact = catalog::function(&args.term);
+        let current = catalog::legacy_function(&args.term).map(|(_, current)| current);
+        let exact = catalog::function(current.unwrap_or(&args.term));
         let needle = args.term.to_lowercase();
         let partial = catalog::FUNCTIONS.iter().filter(|f| {
-            !f.name.eq_ignore_ascii_case(&args.term) && f.name.to_lowercase().contains(&needle)
+            exact.is_none_or(|exact| exact.name != f.name)
+                && f.name.to_lowercase().contains(&needle)
         });
         let matches = exact
             .into_iter()

@@ -402,17 +402,10 @@ fn correlation_placement_links_and_single_row_proof_follow_effects() {
         "series(user,endmatch={createEvents([\"x\"])})",
         "correlate(A:{user <=> B.user | user:=1},B:{true})",
         "correlate(A:{user <=> B.user | host=*},B:{true})",
+        "defineTable({correlate(A:{true},B:{@timestamp <=> A.@timestamp})},name=\"t\",include=*) | readFile(table=\"t\")",
     ] {
         assert_eq!(check(q, false).outcome, Outcome::Invalid, "{q}");
     }
-    assert_eq!(
-        check(
-            "defineTable({correlate(A:{true},B:{@timestamp <=> A.@timestamp})},name=\"t\",include=*) | readFile(table=\"t\")",
-            false
-        )
-        .outcome,
-        Outcome::Ready
-    );
     let orphan = json!({"source":{},"steps":[{"op":"link","field":"user","to":"A","key":"user"}]});
     for branch in [
         json!({"op":"case","branches":[orphan.clone()]}),

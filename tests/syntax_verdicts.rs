@@ -999,6 +999,47 @@ fn empty_stages_in_arms_and_at_the_end_of_subqueries_are_errors() {
 }
 
 #[test]
+fn a_pipe_can_end_a_subquery_or_branch_with_several_stages() {
+    for (query, pipes) in [
+        ("join({ x=1 | y=2 | }, field=x)", 1),
+        ("join({ | x=1 | y=2 | /* end */ }, field=x)", 2),
+        ("groupBy(x, function={ y=2 | count() | })", 1),
+        (
+            "defineTable(query={ x=1 | y=2 | }, name=\"t\", include=[x]) | match(table=\"t\", field=x)",
+            1,
+        ),
+        (
+            "correlate(A: { x=1 | y=2 | }, B: { x=1 | y <=> A.y | }, within=5m)",
+            2,
+        ),
+        ("case { x=1 | y=2 |; * | z=3 | }", 2),
+        ("x match { 1 => y=2 | z=3 |; * => * }", 1),
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.validation.status,
+            Acceptance::Accepted,
+            "{query}: {result:?}"
+        );
+        let notes = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "CQL_EMPTY_STAGE" && d.severity == Severity::Info)
+            .count();
+        assert_eq!(notes, pipes, "{query}: {result:?}");
+    }
+    // A link in the same stage as its filter is not a stage of its own.
+    rows(
+        &[],
+        &[
+            "correlate(A: { x=1 }, B: { x=1 y <=> A.y | }, within=5m)",
+            "groupBy(x, function={ y=2 | count() | | })",
+            "groupBy(x, function={ y=2 | | count() })",
+        ],
+    );
+}
+
+#[test]
 fn nested_pipelines_require_at_least_one_stage() {
     for query in [
         "case {}",

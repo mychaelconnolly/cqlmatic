@@ -261,9 +261,11 @@ fn check(
         nodes: 0,
         bindings: vec![],
         nesting: 0,
+        query_nesting: 1,
         definitions: 0,
         joins: false,
         correlation_seen: false,
+        profiling_seen: false,
         table_columns: BTreeMap::new(),
         table_queries: BTreeMap::new(),
         unused_tables: BTreeSet::new(),
@@ -808,9 +810,12 @@ struct Checker<'a> {
     nodes: usize,
     bindings: Vec<(String, bool, Option<String>)>,
     nesting: usize,
+    /// The nesting of the main query, or of the subquery with its own source that is being read.
+    query_nesting: usize,
     definitions: usize,
     joins: bool,
     correlation_seen: bool,
+    profiling_seen: bool,
     table_columns: BTreeMap<String, Option<BTreeSet<String>>>,
     table_queries: BTreeMap<String, Pipeline>,
     unused_tables: BTreeSet<String>,
@@ -2512,10 +2517,10 @@ impl Checker<'_> {
                                 ..PipelineState::default()
                             },
                         );
-                        if context != QueryContext::Plain {
+                        if self.nesting != 1 {
                             self.emit(
                                 "CQL_CORRELATION_PLACEMENT",
-                                "Correlation must be at the top level of an independent query.",
+                                "correlate() must be at the top level of the main query. It cannot be used in a subquery such as defineTable(), in a branch or in a function argument.",
                                 Some(c),
                                 false,
                             );
@@ -4366,11 +4371,11 @@ impl Checker<'_> {
         let spec = resolved.function;
         let legacy = catalog::legacy_function(&c.name);
         if let Some((old, current)) = legacy {
-            self.info(
-                "CQL_LEGACY_FUNCTION",
-                format!("{old}() is an older name. Use {current}() in new queries."),
-                Some(c),
-            );
+            let mut message = format!("{old}() is an older name. Use {current}() in new queries.");
+            if old == "rdns" {
+                message.push_str(" Put it after an aggregate. It writes _hostname and keeps every row; rdns() writes hostname and keeps at most limit rows.");
+            }
+            self.info("CQL_LEGACY_FUNCTION", message, Some(c));
         }
         let mut counted = false;
         let mut repaired_count = false;
@@ -4732,19 +4737,31 @@ impl Checker<'_> {
             );
         }
         if spec.name == "reverseDns"
-            && (self.nesting != 1
-                || (!self.unknown_rows
-                    && !self.aggregate_input
-                    && !self.synthetic_input
-                    && legacy.is_none())
+            && (self.nesting != self.query_nesting
+                || (!self.unknown_rows && !self.aggregate_input && !self.synthetic_input)
                 || !self.aggregate_parents.is_empty())
         {
             self.emit(
                 "CQL_REVERSE_DNS_PLACEMENT",
-                "reverseDns requires a preceding aggregate in the top-level result pipeline.",
+                "reverseDns() must follow an aggregate at the top level of the query, or of a subquery such as defineTable() or join().",
                 Some(c),
                 false,
             );
+        }
+        if spec.name == "explain:asTable" {
+            if self.nesting != 1
+                || !self.aggregate_parents.is_empty()
+                || self.profiling_seen
+                || self.correlation_seen
+            {
+                self.emit(
+                    "CQL_PROFILING_PLACEMENT",
+                    "Use explain:asTable() once, at the top level of the main query, and without correlate().",
+                    Some(c),
+                    false,
+                );
+            }
+            self.profiling_seen = true;
         }
         if spec.name == "parseInt"
             && let Some(value) = known_args.get("radix")
@@ -6071,6 +6088,7 @@ impl Checker<'_> {
                 let opaque_reads = self.opaque_reads;
                 let enclosed = std::mem::take(&mut self.enclosed_queries);
                 let parents = std::mem::take(&mut self.aggregate_parents);
+                let query_nesting = std::mem::replace(&mut self.query_nesting, self.nesting + 1);
                 let outer_window = self.bucket_window_ms;
                 if args.contains_key("start") || args.contains_key("end") {
                     self.bucket_window_ms = fixed_query_window(&args, false);
@@ -6095,6 +6113,7 @@ impl Checker<'_> {
                 self.opaque_reads = opaque_reads;
                 self.enclosed_queries = enclosed;
                 self.aggregate_parents = parents;
+                self.query_nesting = query_nesting;
                 self.bucket_window_ms = outer_window;
             } else {
                 self.value(value, tables);
@@ -7057,7 +7076,7 @@ impl Checker<'_> {
             "parseUri" if text("defaultBase").is_some_and(|base| !uri_base_shape(base)) => {
                 "Use // or a scheme prefix such as https:// for defaultBase."
             }
-            "reverseDns"
+            "reverseDns" | "rdns"
                 if text("server")
                     .is_some_and(|server| server.parse::<std::net::IpAddr>().is_err()) =>
             {
