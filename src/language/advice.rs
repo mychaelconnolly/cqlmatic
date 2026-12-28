@@ -6,7 +6,7 @@ use super::{
     ast::*,
     parser::{
         self, AGGREGATE_ALIAS_LIST, BRACKETS, COLON_CALL, EMPTY_STAGE, Failure, NO_NAME, NO_VALUE,
-        OPEN_REGEX, PAREN_FILTER_CALL, Stop, UNREAD,
+        OPEN_REGEX, PAREN_FILTER_CALL, REGEX_LINES, Stop, UNREAD,
     },
     plan,
 };
@@ -211,7 +211,9 @@ pub(super) fn explain(input: &str, stop: &Stop) -> Option<Failure> {
             .or_else(|| reader.array_element())
             .or_else(|| reader.value_list()),
         PAREN_FILTER_CALL => reader.parenthesized_call(),
-        OPEN_REGEX => reader.quoted_regex().or_else(|| reader.slash()),
+        OPEN_REGEX | REGEX_LINES => reader
+            .quoted_regex()
+            .or_else(|| reader.slash(diagnostic.message == REGEX_LINES)),
         NO_NAME => reader.regex_argument(),
         message if matches!(message, UNREAD | NO_VALUE) || message.starts_with("Expected '") => {
             reader
@@ -2138,7 +2140,7 @@ impl<'a> Reader<'a> {
         })
     }
     /// `bytes / 1024 > 10`, `path=/usr/bin/bash`
-    fn slash(&self) -> Option<Advice> {
+    fn slash(&self, line_break: bool) -> Option<Advice> {
         self.starts.iter().rev().find_map(|start| {
             let name = self.name(*start);
             let found = name.as_ref().map_or(*start, |name| self.skip(name.end));
@@ -2158,8 +2160,11 @@ impl<'a> Reader<'a> {
                 .into_iter()
                 .find(|sign| self.rest(found).starts_with(sign))?;
             let value = self.skip(found + sign.len());
-            let (range, message) = path(self.input, name?, literal_path_sign(sign), value)?;
             let regex = parser::read_value(self.input, value);
+            if line_break && regex.is_none() {
+                return None;
+            }
+            let (range, message) = path(self.input, name?, literal_path_sign(sign), value)?;
             let complete = regex.is_some_and(|(_, end)| end == range.end);
             (!complete).then_some((range, message))
         })
