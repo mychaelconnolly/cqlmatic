@@ -6022,7 +6022,7 @@ impl Checker<'_> {
                     .as_mut()
                     .map(|input| std::mem::take(&mut input.keys));
                 self.assigned_value(name, value, tables);
-                self.silent.assign(name, value, &self.reads);
+                self.silent.assign(name, value);
                 if self.track_times {
                     self.assign_time(name, value);
                 }

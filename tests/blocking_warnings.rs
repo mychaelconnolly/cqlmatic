@@ -1775,11 +1775,12 @@ fn silent_facts_follow_group_keys_and_columns() {
 
 #[test]
 fn silent_unused_output_and_units() {
-    silent_warning(
+    for query in [
         r#"upper(label) | label="ALPHA" | table([label])"#,
-        "CQL_UNUSED_TRANSFORM",
-        "_upper",
-    );
+        r#"upper(label) | label="ALPHA" | drop(_upper)"#,
+    ] {
+        silent_warning(query, "CQL_UNUSED_TRANSFORM", "_upper");
+    }
     for query in [
         r#"upper(label) | label="ALPHA""#,
         r#"length(label) | label="alpha""#,

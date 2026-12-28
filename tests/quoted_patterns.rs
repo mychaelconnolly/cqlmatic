@@ -234,6 +234,7 @@ fn pipes_that_belong_to_the_text_stay_quiet() {
         r#""*|owl|*""#,
         r#"in(line, values=["*|owl|*", "*|newt|*"])"#,
         r#"groupBy(bird, function=collect(tree, separator="|")) | tree="oak|elm""#,
+        r#"bitfield:extractFlagsAsString(field=mask, flagNames=[[0, FIN], [1, SYN]], separator="|", as=set) | set="FIN|SYN""#,
     ] {
         ready(query);
     }
@@ -243,9 +244,17 @@ fn pipes_that_belong_to_the_text_stay_quiet() {
         r#"!in(pair, values=["owl|oak", "newt|elm"])"#,
         r#"groupBy(pair, limit=max) | test(pair == "owl|oak")"#,
         r#"key := lower(pair) | key="owl|oak""#,
+        r#"key := if(size > 1, then=pair, else="none") | key="owl|oak""#,
+        r#"coalesce([pair, bird], as=key) | key="owl|oak""#,
+        r#"default(field=pair, value="none") | pair="owl|oak""#,
         r#"rename(pair, as=key) | key="owl|oak""#,
+        r#"rename([[pair, key], [bird, name]]) | key="owl|oak""#,
         r#"case { pair="owl|oak" | seen := true; * }"#,
         r#"groupBy(bird, function=[{pair="owl|oak" | count()}])"#,
+        r#"groupBy(bird, function=[count(), collect(pair)]) | pair="owl|oak""#,
+        r#"regex("(?<key>.+)", field=pair) | key="owl|oak""#,
+        r#"pair=/^(?<key>.+)$/ | key="owl|oak""#,
+        r#"line := concat([pair, size]) | key := splitString(line, by=" ", index=0) | key="owl|oak""#,
     ] {
         ready(&format!("{pair}{rest}"));
     }
@@ -258,21 +267,40 @@ fn pipes_that_belong_to_the_text_stay_quiet() {
             r#"eval(pair=format("%s|%s", field=[bird, tree]), {rest}"#
         ));
     }
+}
+
+#[test]
+fn a_pipe_of_the_query_counts_only_for_the_field_that_gets_it() {
+    let pair = r#"pair := format("%s|%s", field=[bird, tree]) | "#;
+    for rest in [
+        r#"bird="owl|newt""#,
+        r#"bird := lower(bird) | bird="owl|newt""#,
+        r#"bird := splitString(pair, by="\\|", index=0) | bird="owl|newt""#,
+        r#"regex("^(?<bird>[^|]+)", field=pair) | bird="owl|newt""#,
+        r#"pair=/^(?<bird>.+)\|/ | bird="owl|newt""#,
+        r#"bird := replace("\\|", with=" ", field=pair) | bird="owl|newt""#,
+        r#"parseCsv(pair, delimiter="|", columns=[bird, tree]) | bird="owl|newt""#,
+        r#"rename([[pair, key], [name, bird]]) | bird="owl|newt""#,
+        r#"groupBy(bird, function=collect(tree, separator="|")) | bird="owl|newt""#,
+        r#"groupBy(bird, function=collect(pair)) | bird="owl|newt""#,
+    ] {
+        warns(
+            &format!("{pair}{rest}"),
+            "CQL_PATTERN_AS_TEXT",
+            "bird=/^(?:owl|newt)$/",
+        );
+    }
+    warns(
+        &format!(r#"{pair}pair := lower(bird) | pair="owl|newt""#),
+        "CQL_PATTERN_AS_TEXT",
+        "pair=/^(?:owl|newt)$/",
+    );
     // Each assignment of eval() has its own text.
     warns(
         r#"eval(pair=format("%s|%s", field=[bird, tree]), key=lower(bird)) | key="owl|newt""#,
         "CQL_PATTERN_AS_TEXT",
         "key=/^(?:owl|newt)$/",
     );
-    for (rest, fixed) in [
-        (r#"bird="owl|newt""#, "bird=/^(?:owl|newt)$/"),
-        (
-            r#"pair := lower(bird) | pair="owl|newt""#,
-            "pair=/^(?:owl|newt)$/",
-        ),
-    ] {
-        warns(&format!("{pair}{rest}"), "CQL_PATTERN_AS_TEXT", fixed);
-    }
 }
 
 #[test]
