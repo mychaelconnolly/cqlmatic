@@ -40,6 +40,10 @@ fn ready(query: &str) {
     assert_eq!(result.validation.execution, "not-run");
 }
 
+fn has_code(result: &Analysis, code: &str) -> bool {
+    result.diagnostics.iter().any(|d| d.code == code)
+}
+
 fn unsupported(query: &str, code: &str) {
     let result = check(query);
     assert_eq!(result.outcome, Outcome::Unsupported, "{query}: {result:?}");
@@ -1262,9 +1266,15 @@ fn an_interval_endpoint_in_epoch_seconds_is_reported() {
 }
 
 #[test]
-fn top_rest_accepts_boolean_spellings() {
-    for value in ["true", "false", r#""true""#, r#""false""#] {
+fn top_rest_accepts_boolean_spellings_as_labels() {
+    for value in ["true", r#""true""#, "others"] {
         ready(&format!("top(user,rest={value})"));
+    }
+    for value in ["false", r#""false""#] {
+        let query = format!("top(user,rest={value})");
+        let result = check(&query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        assert!(has_code(&result, "CQL_TOP_REST_LABEL"), "{query}");
     }
     invalid("top(user,rest=[label])", "CQL_ARGUMENT_TYPE");
     invalid("lower(user,as=true)", "CQL_ARGUMENT_TYPE");
@@ -1305,12 +1315,12 @@ fn named_remote_tables_and_documented_positional_forms_keep_their_bindings() {
 
 #[test]
 fn typed_top_rest_preserves_booleans_and_labels() {
-    for value in [
-        serde_json::json!(true),
-        serde_json::json!(false),
-        serde_json::json!("true"),
-        serde_json::json!("false"),
-        serde_json::json!("remaining values"),
+    for (value, warns) in [
+        (serde_json::json!(true), false),
+        (serde_json::json!(false), true),
+        (serde_json::json!("true"), false),
+        (serde_json::json!("false"), true),
+        (serde_json::json!("remaining values"), false),
     ] {
         let request = serde_json::from_value(serde_json::json!({
             "schema_version": 1,
@@ -1323,8 +1333,12 @@ fn typed_top_rest_preserves_booleans_and_labels() {
         }))
         .unwrap();
         let result = app::generate(request, None);
-        assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
-        ready(result.query.as_deref().unwrap());
+        assert_eq!(has_code(&result, "CQL_TOP_REST_LABEL"), warns, "{result:?}");
+        assert_eq!(result.outcome, accepted_outcome(&result), "{result:?}");
+        assert_eq!(result.query.is_none(), warns, "{result:?}");
+        if let Some(query) = &result.query {
+            ready(query);
+        }
     }
 }
 
