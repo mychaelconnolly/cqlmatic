@@ -6327,3 +6327,48 @@ fn hooks_can_be_changed_after_a_first_installation_was_stopped() {
         }
     }
 }
+
+#[test]
+fn automatically_delivered_account_question_precedes_the_next_search() {
+    const OTHER_OWNER: &str = "dddddddddddddddddddddddddddd4321";
+    let home = Temp::new();
+    let first = home.probing();
+    home.capture(probe_search(
+        &first["probe"],
+        json!(body(json!([{"events":10,"#repo.cid":OTHER_OWNER}]))),
+    ));
+    assert_eq!(home.tally(), json!({"probe-answered": 1}));
+
+    let question = home.next_probe();
+    assert_eq!(
+        question["diagnostics"][0]["code"], "DISCOVERY_ACCOUNT",
+        "{question}"
+    );
+    assert!(question["next_action"].as_str().unwrap().contains("4321"));
+    assert!(!question.to_string().contains(OTHER_OWNER));
+    assert_eq!(question["dispatched"], false);
+    assert!(question.get("probe").is_none());
+    assert_eq!(question["cost"]["searches"]["used"], 1);
+
+    let second = home.next_probe();
+    assert_eq!(second["dispatched"], true, "{second}");
+    assert_ne!(second["probe"]["probe_id"], first["probe"]["probe_id"]);
+    assert!(!second.to_string().contains("DISCOVERY_ACCOUNT"));
+
+    home.capture(probe_search(
+        &second["probe"],
+        json!(body_with_trace(
+            json!([{"events":11,"#repo.cid":"eeeeeeeeeeeeeeeeeeeeeeeeeeee8765"}]),
+            "00000000-0000-0000-0000-000000000001",
+        )),
+    ));
+    assert_eq!(home.tally(), json!({"probe-answered": 2}));
+    let done = home.next_probe();
+    assert_eq!(done["state"], "complete", "{done}");
+    assert_eq!(
+        done["diagnostics"][0]["code"], "DISCOVERY_ACCOUNT",
+        "{done}"
+    );
+    assert!(done["next_action"].as_str().unwrap().contains("8765"));
+    assert!(!home.next_probe().to_string().contains("DISCOVERY_ACCOUNT"));
+}
