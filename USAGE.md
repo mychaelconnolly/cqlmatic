@@ -263,10 +263,10 @@ Supply `--from FILE_OR_DIRECTORY` with exactly one of `--out FILE` for normal im
 | Plan only | `--request FILE` | No credentials or search; prints initial probes, deferred stages, budgets. This is the default. Pack/receipt/credential flags do not make it execute. |
 | Native API execution | `--request FILE --execute --pack FILE --receipt NEW_FILE` | Add a new `--state FILE` for durable checkpoints; optional protected credentials file, otherwise Falcon environment variables. |
 | Native audit correlation | `--execute --state FILE` | Tags each new start for audit lookup, including on resume. Use `--no-audit-correlation` to send plain queries for that invocation. `--audit-correlation` explicitly selects the default. |
+| Native saved run | `--execute --state FILE --resume` | Recover a pending attempt by saved-job cleanup or start expiry before continuing within the original budgets. Optional protected credentials file. |
 | Native cleanup status | `--execute --state FILE --cleanup-status` | Redacted offline status for pending native attempts. |
 | Native lookup export | `--execute --state FILE --write-lookup NEW_FILE` | Protected offline lookup for an unknown job. Keeps the logical query and digest, with separate tagged dispatch text when present. |
 | Native settlement | `--execute --state FILE --settle-native FILE` | Imports strict exact-attempt evidence offline. Requires unique correlation and separate terminal proof. |
-| Native saved run | `--execute --state FILE --resume` | Original target/request and remaining budgets; exact known-job cleanup first when needed. Optional protected credentials file. |
 | MCP initialization | `--mcp --request FILE --state NEW_FILE --pack FILE --receipt NEW_FILE` | No `--execute`, credentials flag, or answers. Creates local relay state and emits the first five ready probes. |
 | MCP dispatch | `--mcp --state FILE --dispatch PROBE_ID` | Reserve one exact outstanding probe before its host call. |
 | MCP answer/status | `--mcp --state FILE` | Format 3 accepts one matching `--answer PROBE_ID=FILE`; omit answers to poll, to see the reserved search again or to recover activation. |
