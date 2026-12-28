@@ -1768,6 +1768,10 @@ impl Checker<'_> {
             for (_, advice) in p.advisories.iter().filter(|(stage, _)| *stage == index) {
                 if advice.code == "CQL_PATTERN_AS_TEXT"
                     && (advice.compared_pattern.is_none() && after_aggregate && !unknown_rows
+                        || advice
+                            .compared_pattern
+                            .as_ref()
+                            .is_some_and(|(field, text)| self.pipe_from_query(field, text))
                         || self.pattern_samples.is_none_or(|observed| {
                             advice.compared_pattern.as_ref().is_some_and(|(field, _)| {
                                 observed(field, TextPattern::QuotedRegex, self.nesting > 1)
@@ -3291,8 +3295,12 @@ impl Checker<'_> {
                             .filter(|_| !steps_write(&p.steps[index + 1..], name, false))
                     })
                     .collect::<Vec<_>>();
-                for message in missing {
-                    self.emit("CQL_DEFAULT_OUTPUT", message, None, true);
+                for (message, guessed) in missing {
+                    if guessed {
+                        self.emit("CQL_DEFAULT_OUTPUT", message, None, true);
+                    } else {
+                        self.info("CQL_DEFAULT_OUTPUT", message, None);
+                    }
                 }
             }
             self.silent
@@ -4393,7 +4401,7 @@ impl Checker<'_> {
                         && let Some(intent) = self.quoted_intent(Some(field), pattern)
                     {
                         let form = intent.term(Some(field), op == "!=", false);
-                        self.emit("CQL_PATTERN_AS_TEXT", quoted_patterns::message(Some(&form)), Some(call), true);
+                        self.emit("CQL_PATTERN_AS_TEXT", quoted_patterns::message(Some(&form), false), Some(call), true);
                         reported_pattern = true;
                     } else if pattern.contains('*') {
                         self.info(
@@ -7384,12 +7392,28 @@ impl Checker<'_> {
     ) -> Option<quoted_patterns::Intent<'a>> {
         let intent = quoted_patterns::intent(value, false)?;
         if name.is_some_and(|name| {
-            self.pattern_samples
-                .is_some_and(|observed| observed(name, TextPattern::QuotedRegex, self.nesting > 1))
+            self.pipe_from_query(name, value)
+                || self.pattern_samples.is_some_and(|observed| {
+                    observed(name, TextPattern::QuotedRegex, self.nesting > 1)
+                })
         }) {
             return None;
         }
         Some(intent)
+    }
+
+    /// A key such as `alice|srv1` that an earlier step joined with `format("%s|%s", …)`.
+    fn pipe_from_query(&self, name: &str, value: &str) -> bool {
+        value.contains('|') && self.local_binding(name).is_none() && self.silent.may_hold_pipe(name)
+    }
+
+    fn quoted_pattern(&mut self, form: Option<&str>, piped: bool, call: &Call) {
+        let message = quoted_patterns::message(form, piped);
+        if piped {
+            self.info("CQL_PATTERN_AS_TEXT", message, Some(call));
+        } else {
+            self.emit("CQL_PATTERN_AS_TEXT", message, Some(call), true);
+        }
     }
 
     fn quoted_call_patterns(
@@ -7406,6 +7430,7 @@ impl Checker<'_> {
             && let Some(values) = args.get("values")
         {
             let mut pattern = false;
+            let mut piped = true;
             let ignore_case = args.get("ignoreCase").and_then(|v| v.boolean()) == Some(true);
             let terms = values
                 .items()
@@ -7415,6 +7440,7 @@ impl Checker<'_> {
                         && let Some(intent) = self.quoted_intent(Some(name), text)
                     {
                         pattern = true;
+                        piped &= quoted_patterns::holds_pipe(Some(name), text);
                         Some(intent.term(Some(name), negative, ignore_case))
                     } else if ignore_case {
                         None
@@ -7430,12 +7456,7 @@ impl Checker<'_> {
                     .into_iter()
                     .collect::<Option<Vec<_>>>()
                     .map(|terms| terms.join(if negative { " " } else { " or " }));
-                self.emit(
-                    "CQL_PATTERN_AS_TEXT",
-                    quoted_patterns::message(form.as_deref()),
-                    Some(call),
-                    true,
-                );
+                self.quoted_pattern(form.as_deref(), piped, call);
             }
         }
         if function == "wildcard"
@@ -7456,12 +7477,8 @@ impl Checker<'_> {
                 // An explicit glob can use a star where a regex has no preceding atom.
                 let ignore_case = args.get("ignoreCase").and_then(|v| v.boolean()) == Some(true);
                 let form = name.map(|name| intent.term(Some(name), negative, ignore_case));
-                self.emit(
-                    "CQL_PATTERN_AS_TEXT",
-                    quoted_patterns::message(form.as_deref()),
-                    Some(call),
-                    true,
-                );
+                let piped = quoted_patterns::holds_pipe(name, pattern);
+                self.quoted_pattern(form.as_deref(), piped, call);
             }
         }
         if matches!(
@@ -7474,13 +7491,13 @@ impl Checker<'_> {
                 _ => None,
             });
             if let Some(intent) = self.quoted_intent(name, text) {
-                let form = name.map(|name| intent.term(Some(name), negative, false));
-                self.emit(
-                    "CQL_PATTERN_AS_TEXT",
-                    quoted_patterns::message(form.as_deref()),
-                    Some(call),
-                    true,
-                );
+                let ends = match function {
+                    "text:startsWith" => ("^", ""),
+                    "text:endsWith" => ("", "$"),
+                    _ => ("", ""),
+                };
+                let form = name.map(|name| intent.term_between(ends, Some(name), negative, false));
+                self.quoted_pattern(form.as_deref(), false, call);
             } else if let Some((message, blocks)) =
                 quoted_patterns::wildcard_substring(text, name, function)
             {
@@ -9145,6 +9162,34 @@ enum WrittenTexts {
     Upper,
 }
 
+/// Fields that an aggregate hands on with the values they had: group keys and listed columns.
+fn passed_on(call: &Call) -> BTreeSet<String> {
+    let Some(resolved) = catalog::resolve(call) else {
+        return BTreeSet::new();
+    };
+    let argument = match resolved.function.name {
+        "groupBy" => "field",
+        "selectLast" | "table" => "fields",
+        _ => return BTreeSet::new(),
+    };
+    let mut fields = resolved
+        .arguments
+        .get(argument)
+        .map(|value| catalog::fields(value))
+        .unwrap_or_default();
+    for value in resolved
+        .arguments
+        .get("function")
+        .into_iter()
+        .flat_map(|value| value.items())
+    {
+        if let Value::Call(call) = value {
+            fields.extend(passed_on(call));
+        }
+    }
+    fields
+}
+
 impl WrittenTexts {
     /// What the last of `steps` that writes `field` can write into it.
     fn before(steps: &[Step], field: &str) -> Option<Self> {
@@ -9153,15 +9198,16 @@ impl WrittenTexts {
             let keeps = match step {
                 Step::Filter(filter) => !filter_sets_fields(filter),
                 Step::Assign { field: output, .. } => output != field,
-                Step::Call(call) => {
-                    catalog::function(&call.name).is_some_and(|function| {
-                        matches!(function.effect, Effect::Filter | Effect::Transform)
-                    }) && catalog::output_writes(call).is_some_and(|writes| {
-                        writes.dynamic_prefix.is_none()
-                            && !writes.fields.contains(field)
-                            && !writes.required.contains(field)
-                    })
-                }
+                Step::Call(call) => match catalog::function(&call.name).map(|f| f.effect) {
+                    Some(Effect::Filter | Effect::Transform) => catalog::output_writes(call)
+                        .is_some_and(|writes| {
+                            writes.dynamic_prefix.is_none()
+                                && !writes.fields.contains(field)
+                                && !writes.required.contains(field)
+                        }),
+                    Some(Effect::Aggregate) => passed_on(call).contains(field),
+                    _ => false,
+                },
                 _ => false,
             };
             if written.is_some() || !keeps {
@@ -13649,7 +13695,7 @@ fn network_of_addresses(text: &str) -> bool {
     })
 }
 
-fn separated_field_words(name: &str) -> String {
+pub(super) fn separated_field_words(name: &str) -> String {
     let mut spaced = String::with_capacity(name.len() + 8);
     let mut previous = ' ';
     let mut chars = name.chars().peekable();

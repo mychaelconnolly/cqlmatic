@@ -1667,12 +1667,44 @@ fn silent_default_and_dynamic_outputs() {
     ] {
         silent_warning(query, "CQL_DEFAULT_OUTPUT", output);
     }
+    for name in ["_len", "_Length", "_count", "_text_length"] {
+        silent_warning(
+            &format!("length(payload) | {name}>5"),
+            "CQL_DEFAULT_OUTPUT",
+            "Read _length here.",
+        );
+    }
+    // Events hold these names, for example in exports of other tools.
+    for name in [
+        "_path",
+        "_id",
+        "_HOSTNAME",
+        "_write_ts",
+        "__REALTIME_TIMESTAMP",
+    ] {
+        let result = check(&format!("length(payload) | {name}=owl"));
+        assert_eq!(result.outcome, Outcome::Ready, "{name}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_DEFAULT_OUTPUT" && d.severity == Severity::Info),
+            "{name}: {result:?}"
+        );
+    }
     silent_warning(
         "setField(target=dest, value=payload)",
         "CQL_DYNAMIC_FIELD_TARGET",
         r#"target="dest""#,
     );
+    silent_warning(
+        "setField(target=user_name, value=payload)",
+        "CQL_DYNAMIC_FIELD_TARGET",
+        r#"target="user_name""#,
+    );
     silent_ready(&[
+        "setField(target=key, value=value)",
+        "setField(target=fieldName, value=payload)",
         "base64Decode(payload) | _base64Decode=*",
         r#"array:length("parts[]") | _length>2"#,
         "crypto:md5(payload) | _md5=*",
@@ -1704,12 +1736,65 @@ fn silent_default_and_dynamic_outputs() {
 }
 
 #[test]
+fn silent_facts_follow_group_keys_and_columns() {
+    let day = "day := time:dayOfWeekName(@timestamp) | ";
+    for rest in [
+        r#"groupBy([user, day]) | day="Sat""#,
+        r#"groupBy([user, day]) | in(day, values=["Sat", "Sunday"])"#,
+        r#"groupBy(user, function=[selectLast(day), count()]) | day="Sat""#,
+        r#"table([user, day], limit=max) | day="Sat""#,
+    ] {
+        silent_warning(
+            &format!("{day}{rest}"),
+            "CQL_TEXT_NEVER_WRITTEN",
+            "\"Saturday\"",
+        );
+    }
+    silent_warning(
+        r#"hour := formatTime("%H", field=@timestamp) | groupBy([user, hour]) | hour="9""#,
+        "CQL_TEXT_NEVER_WRITTEN",
+        "09",
+    );
+    silent_warning(
+        r#"name := lower(user) | groupBy(name) | name="ADMIN""#,
+        "CQL_TEXT_NEVER_WRITTEN",
+        "admin",
+    );
+    silent_warning(
+        "span := formatDuration(ms) | groupBy([user, span]) | avg(span)",
+        "CQL_TEXT_AGGREGATE",
+        "formatDuration()",
+    );
+    silent_ready(&[
+        r#"day := time:dayOfWeekName(@timestamp) | groupBy([user, day]) | day="Saturday""#,
+        r#"name := lower(user) | groupBy(host, function=collect(name)) | name="ADMIN""#,
+        "span := formatDuration(ms) | groupBy(user, function=sum(ms, as=span)) | avg(span)",
+        r#"hour := formatTime("%H", field=@timestamp) | groupBy(user, function=count(as=hour)) | hour=9"#,
+    ]);
+}
+
+#[test]
 fn silent_unused_output_and_units() {
     silent_warning(
-        r#"upper(label) | label="ALPHA""#,
+        r#"upper(label) | label="ALPHA" | table([label])"#,
         "CQL_UNUSED_TRANSFORM",
         "_upper",
     );
+    for query in [
+        r#"upper(label) | label="ALPHA""#,
+        r#"length(label) | label="alpha""#,
+        r#"base64Decode(payload) | payload=/^SQ/"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_UNUSED_TRANSFORM" && d.severity == Severity::Info),
+            "{query}: {result:?}"
+        );
+    }
     silent_warning(
         "text:trim(label) | groupBy(label, limit=max)",
         "CQL_UNUSED_TRANSFORM",

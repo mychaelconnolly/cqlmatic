@@ -161,6 +161,107 @@ fn regex_intent_takes_priority_over_impossible_day_name_text() {
 }
 
 #[test]
+fn alternatives_keep_their_stars_and_their_place() {
+    for (original, fixed) in [
+        (r#"label="owl*|newt*""#, "label=/^(?:owl.*|newt.*)$/"),
+        (r#"label="*owl*|*newt*""#, "label=/owl|newt/"),
+        (r#""*owl*|*newt*""#, "/owl|newt/"),
+        (r#"label like "owl|newt""#, "label=/owl|newt/"),
+        (r#"label like "owl*|newt*""#, "label=/owl.*|newt.*/"),
+        (
+            r#"text:contains(label, substring="owl|newt")"#,
+            "label=/owl|newt/",
+        ),
+        (
+            r#"text:startsWith(label, substring="owl|newt")"#,
+            "label=/^(?:owl|newt)/",
+        ),
+        (
+            r#"text:endsWith(label, substring="owl|newt")"#,
+            "label=/(?:owl|newt)$/",
+        ),
+    ] {
+        warns(original, "CQL_PATTERN_AS_TEXT", &format!("write {fixed}."));
+        ready(fixed);
+    }
+}
+
+#[test]
+fn a_pipe_in_a_command_or_in_flags_is_information() {
+    for query in [
+        r#"CommandLine="*curl*|*bash*""#,
+        r#"CommandLine!="*curl*|*bash*""#,
+        r#"process.command_line like "*curl*|*sh*""#,
+        r#"in(cmdline, values=["*curl*|*bash*", "*wget*|*sh*"])"#,
+        r#"wildcard(field=ScriptBlockText, pattern="*iwr*|*iex*", ignoreCase=true)"#,
+        r#"tcpFlags="SYN|ACK""#,
+        r#"in(process.clone_flags, values=["CLONE_NEWNS|CLONE_NEWPID"])"#,
+    ] {
+        ready(query);
+        assert!(
+            check(query)
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_PATTERN_AS_TEXT"
+                    && d.severity == Severity::Info
+                    && d.message.contains("To match any one of them, write ")),
+            "{query}"
+        );
+    }
+    for (original, fixed) in [
+        (
+            r#"CommandLine="curl|bash""#,
+            "CommandLine=/^(?:curl|bash)$/",
+        ),
+        (
+            r#"in(CommandLine, values=["*curl*|*bash*", "curl|bash"])"#,
+            "CommandLine=/curl|bash/ or CommandLine=/^(?:curl|bash)$/",
+        ),
+        (
+            r#"text:contains(CommandLine, substring="*curl*|*bash*")"#,
+            "CommandLine=/curl|bash/",
+        ),
+        (r#"description="*curl*|*bash*""#, "description=/curl|bash/"),
+    ] {
+        warns(original, "CQL_PATTERN_AS_TEXT", &format!("write {fixed}."));
+    }
+}
+
+#[test]
+fn pipes_that_belong_to_the_text_stay_quiet() {
+    for query in [
+        r#"line="*|owl|*""#,
+        r#""*|owl|*""#,
+        r#"in(line, values=["*|owl|*", "*|newt|*"])"#,
+        r#"groupBy(bird, function=collect(tree, separator="|")) | tree="oak|elm""#,
+    ] {
+        ready(query);
+    }
+    let pair = r#"pair := format("%s|%s", field=[bird, tree]) | "#;
+    for rest in [
+        r#"pair!="owl|oak""#,
+        r#"!in(pair, values=["owl|oak", "newt|elm"])"#,
+        r#"groupBy(pair, limit=max) | test(pair == "owl|oak")"#,
+        r#"key := lower(pair) | key="owl|oak""#,
+        r#"rename(pair, as=key) | key="owl|oak""#,
+        r#"case { pair="owl|oak" | seen := true; * }"#,
+        r#"groupBy(bird, function=[{pair="owl|oak" | count()}])"#,
+    ] {
+        ready(&format!("{pair}{rest}"));
+    }
+    ready(r#"eval(pair=format("%s|%s", field=[bird, tree])) | pair="owl|oak""#);
+    for (rest, fixed) in [
+        (r#"bird="owl|newt""#, "bird=/^(?:owl|newt)$/"),
+        (
+            r#"pair := lower(bird) | pair="owl|newt""#,
+            "pair=/^(?:owl|newt)$/",
+        ),
+    ] {
+        warns(&format!("{pair}{rest}"), "CQL_PATTERN_AS_TEXT", fixed);
+    }
+}
+
+#[test]
 fn globs_paths_and_other_argument_roles_stay_quiet() {
     for glob in [
         "10.*",
@@ -172,6 +273,8 @@ fn globs_paths_and_other_argument_roles_stay_quiet() {
         "admin$",
         r"*\.ssh*",
         r"C:\Users\*",
+        r"C:\Users\alex\.ssh",
+        r"*\alex\.aws*",
         "^",
         "|",
         "owl | newt",
@@ -241,8 +344,29 @@ fn exact_substring_functions_explain_stars() {
         "CQL_EXPRESSION_WILDCARD",
         r#"wildcard(field=label, pattern="*a*b")"#,
     );
+    warns(
+        r#"text:contains(label, substring="* -enc *")"#,
+        "CQL_EXPRESSION_WILDCARD",
+        r#"substring=" -enc ""#,
+    );
     ready(r#"text:contains(label, substring="*")"#);
     ready(r#"test(label == "*owl*")"#);
+    for query in [
+        r#"text:contains(label, substring="s3:*")"#,
+        r#"text:endsWith(label, substring=":*")"#,
+        r#"text:contains(label, substring="select *")"#,
+        r#"text:contains(label, substring="rm -rf /*")"#,
+        r#"text:contains(label, substring="*/5 * * * *")"#,
+    ] {
+        ready(query);
+        assert!(
+            check(query)
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_EXPRESSION_WILDCARD" && d.severity == Severity::Info),
+            "{query}"
+        );
+    }
 }
 
 #[test]

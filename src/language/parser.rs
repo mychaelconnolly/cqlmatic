@@ -2577,7 +2577,7 @@ impl<'a> Parser<'a> {
             p.advise_explicit_colon(start);
             let pattern = p.pattern(true)?;
             if quoted {
-                p.advise_quoted_pattern(None, &pattern, false, start..p.pos);
+                p.advise_quoted_pattern(None, &pattern, "", start..p.pos);
             }
             if !quoted && let Pattern::Text(word) = &pattern
                 && p.input[start..p.pos] == *word
@@ -2694,7 +2694,7 @@ impl<'a> Parser<'a> {
         let bare_start = !quoted && !regex && !self.rest().starts_with('?');
         let pattern = self.pattern(op != "like")?;
         if quoted && matches!(op, "=" | "!=" | "like") {
-            self.advise_quoted_pattern(Some(field), &pattern, op == "!=", start..self.pos);
+            self.advise_quoted_pattern(Some(field), &pattern, op, start..self.pos);
         }
         if self.rest().starts_with(']')
             && let Pattern::Regex { pattern, .. } = &pattern
@@ -2732,20 +2732,25 @@ impl<'a> Parser<'a> {
         &mut self,
         field: Option<&str>,
         pattern: &Pattern,
-        negative: bool,
+        op: &str,
         range: Range<usize>,
     ) {
         use super::advice::quoted_patterns;
         if let Pattern::Text(text) = pattern
             && let Some(intent) = quoted_patterns::intent(text, field.is_none())
         {
-            let form = self
-                .bound_rewrites
-                .then(|| intent.term(field, negative, false));
+            let form = self.bound_rewrites.then(|| {
+                if op == "like" {
+                    intent.term_between(("", ""), field, false, false)
+                } else {
+                    intent.term(field, op == "!=", false)
+                }
+            });
+            let piped = quoted_patterns::holds_pipe(field, text);
             self.advisories.push(Advisory {
                 code: "CQL_PATTERN_AS_TEXT",
-                message: quoted_patterns::message(form.as_deref()),
-                informational: false,
+                message: quoted_patterns::message(form.as_deref(), piped),
+                informational: piped,
                 compared_pattern: field.map(|field| (field.to_owned(), text.clone())),
                 range: Some(range),
             });

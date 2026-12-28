@@ -3,6 +3,10 @@ use crate::language::validate;
 
 pub(in crate::language) const EXPLANATION: &str =
     "The quotes make this plain text, so the pattern searches for its characters.";
+const PIPED: &str = "This pattern finds texts that have a pipe between its parts.";
+
+/// Names that follow a path separator, as in `C:\Users\alex\.ssh`.
+const DOT_FOLDERS: &[&str] = &["aws", "env", "git", "kube", "npm", "ssh"];
 
 #[derive(Clone, Copy)]
 pub(in crate::language) enum Intent<'a> {
@@ -37,10 +41,12 @@ pub(in crate::language) fn intent(text: &str, free_text: bool) -> Option<Intent<
             }
         }
     }
+    // A star alone between pipes, as in "*|login|*", is a wildcard for text that holds pipes.
     if text.contains('|')
-        && text
-            .split('|')
-            .all(|part| !part.is_empty() && part.chars().all(|ch| word(ch) || ".-\\*".contains(ch)))
+        && text.split('|').all(|part| {
+            !part.trim_matches('*').is_empty()
+                && part.chars().all(|ch| word(ch) || ".-\\*".contains(ch))
+        })
     {
         return Some(Intent::Alternatives(text));
     }
@@ -56,7 +62,10 @@ pub(in crate::language) fn intent(text: &str, free_text: bool) -> Option<Intent<
             .take_while(char::is_ascii_alphabetic)
             .collect();
         let tail = &rest[1 + extension.len()..];
-        if (2..=4).contains(&extension.len()) && (tail.is_empty() || tail.starts_with(['|', '*'])) {
+        if (2..=4).contains(&extension.len())
+            && !DOT_FOLDERS.contains(&extension.as_str())
+            && (tail.is_empty() || tail.starts_with(['|', '*']))
+        {
             return Some(Intent::FileEnding(text, stem.len(), dot));
         }
     }
@@ -70,6 +79,18 @@ impl Intent<'_> {
         negative: bool,
         ignore_case: bool,
     ) -> String {
+        let ends = if name.is_some() { ("^", "$") } else { ("", "") };
+        self.term_between(ends, name, negative, ignore_case)
+    }
+
+    /// The filter for a pattern that must fill the text between `ends`.
+    pub(in crate::language) fn term_between(
+        self,
+        ends: (&str, &str),
+        name: Option<&str>,
+        negative: bool,
+        ignore_case: bool,
+    ) -> String {
         let pattern = match self {
             Self::Regex(text) => text
                 .strip_prefix(".*")
@@ -78,15 +99,29 @@ impl Intent<'_> {
                 .unwrap_or(text)
                 .to_owned(),
             Self::Alternatives(text) => {
-                let alternatives = if !text.contains(['*', '\\']) {
-                    text.replace('.', r"\.")
-                } else {
+                let anywhere = text
+                    .split('|')
+                    .all(|part| part.starts_with('*') && part.ends_with('*'));
+                let alternatives = if text.contains('\\') || text.contains(".*") {
                     text.to_owned()
-                };
-                if name.is_some() {
-                    format!("^(?:{alternatives})$")
                 } else {
+                    text.split('|')
+                        .map(|part| {
+                            if anywhere {
+                                part.trim_matches('*')
+                            } else {
+                                part
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("|")
+                        .replace('.', r"\.")
+                        .replace('*', ".*")
+                };
+                if anywhere || ends == ("", "") {
                     alternatives
+                } else {
+                    format!("{}(?:{alternatives}){}", ends.0, ends.1)
                 }
             }
             Self::FileEnding(text, slashes, dot) => {
@@ -117,15 +152,35 @@ impl Intent<'_> {
     }
 }
 
-pub(in crate::language) fn message(replacement: Option<&str>) -> String {
+/// Whether the field can hold the pipe itself, as in `SYN|ACK` or `curl … | bash`.
+pub(in crate::language) fn holds_pipe(name: Option<&str>, text: &str) -> bool {
+    let wildcards = text.contains("*|") || text.contains("|*");
+    text.contains('|')
+        && name.is_some_and(|name| {
+            validate::separated_field_words(name)
+                .split_whitespace()
+                .any(|word| match word {
+                    "flag" | "flags" => true,
+                    "cmd" | "cmdline" | "command" | "commandline" | "script" => wildcards,
+                    _ => false,
+                })
+        })
+}
+
+pub(in crate::language) fn message(replacement: Option<&str>, piped: bool) -> String {
+    let (explanation, purpose) = if piped {
+        (PIPED, "any one of them")
+    } else {
+        (EXPLANATION, "a regex")
+    };
     replacement
         .filter(|form| {
             parser::read_query(form)
                 .is_some_and(|q| !q.steps.is_empty() && validate::ready_for_advice(&q, form))
         })
         .map_or_else(
-            || format!("{EXPLANATION} Use a /…/ regex literal for the pattern."),
-            |form| format!("{EXPLANATION} To match a regex, write {form}."),
+            || format!("{explanation} Use a /…/ regex literal for the pattern."),
+            |form| format!("{explanation} To match {purpose}, write {form}."),
         )
 }
 
@@ -138,7 +193,15 @@ pub(in crate::language) fn wildcard_substring(
     if plain.is_empty() || !text.contains('*') {
         return None;
     }
-    let edge = plain != text;
+    // Beside a letter or a digit the star stands for more text. After a colon or a space, as in
+    // `s3:*` or `select *`, it can be the character itself.
+    let content = |ch: &char| !".-\\/".contains(*ch);
+    let (first, last) = (text.starts_with('*'), text.ends_with('*'));
+    let edge = !plain.contains(" *")
+        && !plain.contains("* ")
+        && (first && plain.chars().find(content).is_some_and(word)
+            || last && plain.chars().rev().find(content).is_some_and(word)
+            || first && last && !plain.contains('*') && plain.contains(word));
     let message = if plain.contains('*') {
         let name = name.map_or_else(|| "fieldName".into(), field);
         format!(

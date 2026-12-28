@@ -48,14 +48,33 @@ pub(super) struct Outputs {
     unknown: bool,
     default: Option<(&'static str, String)>,
     raw_json: Option<Vec<serde_json::Map<String, serde_json::Value>>>,
+    /// Fields whose text can hold a `|` that the query itself put there.
+    pipes: BTreeSet<String>,
+    writes_pipe: bool,
+}
+
+/// Whether a text in this value holds a `|`, as in `format("%s|%s", field=[user, host])`.
+fn holds_pipe(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains('|'),
+        Value::Array(items) => items.iter().any(holds_pipe),
+        Value::Binary { left, right, .. } => holds_pipe(left) || holds_pipe(right),
+        Value::Call(call) => call.args.iter().any(|arg| holds_pipe(&arg.value)),
+        _ => false,
+    }
 }
 
 impl Outputs {
+    pub(super) fn may_hold_pipe(&self, name: &str) -> bool {
+        self.pipes.contains(name)
+    }
+
     pub(super) fn merge(&mut self, other: &Self) {
         self.facts
             .retain(|field, fact| other.facts.get(field) == Some(fact));
         self.written.extend(other.written.iter().cloned());
         self.read_inputs.extend(other.read_inputs.iter().cloned());
+        self.pipes.extend(other.pipes.iter().cloned());
         self.unknown |= other.unknown;
         if self.default != other.default {
             self.default = None;
@@ -67,6 +86,11 @@ impl Outputs {
         self.invalidate(&field);
         if let Some(fact) = fact {
             self.facts.insert(field.clone(), fact);
+        }
+        if self.writes_pipe {
+            self.pipes.insert(field.clone());
+        } else {
+            self.pipes.remove(&field);
         }
         self.written.insert(field);
     }
@@ -103,6 +127,7 @@ impl Outputs {
         absent: impl Fn(&str) -> bool,
     ) {
         self.remember_inputs(reads);
+        self.writes_pipe = reads.iter().any(|name| self.pipes.contains(name));
         match lookup {
             Some(outputs) => {
                 for name in outputs {
@@ -132,11 +157,14 @@ impl Outputs {
             // Branches are recorded in their own pipeline and merged by the checker.
             Step::Case(_) | Step::Match { .. } | Step::Link { .. } => {}
         }
+        self.writes_pipe = false;
         self.facts.retain(|name, _| !absent(name));
         self.read_inputs.retain(|name| !absent(name));
     }
 
     pub(super) fn assign(&mut self, name: &str, value: &Value) {
+        self.writes_pipe |=
+            holds_pipe(value) || matches!(value, Value::Word(input) if self.pipes.contains(input));
         let fact = match value {
             Value::Call(call) => catalog::resolve(call).and_then(|r| call_fact(&r)),
             Value::Word(input) => self.facts.get(input).cloned(),
@@ -204,6 +232,7 @@ impl Outputs {
             // The checker records its assignments in argument order.
             return;
         }
+        self.writes_pipe |= args.values().any(|value| holds_pipe(value));
         if spec.name == "createEvents" {
             *self = Self::default();
             self.raw_json = args.get("rawstring").and_then(|value| {
@@ -248,12 +277,20 @@ impl Outputs {
             Effect::Aggregate => {
                 self.default = None;
                 self.raw_json = None;
-                if let Some((fields, true)) = catalog::aggregate_outputs(call) {
-                    for name in fields {
-                        self.write(name, None);
+                match catalog::aggregate_outputs(call) {
+                    Some((fields, true)) => {
+                        for name in fields {
+                            self.write(name, None);
+                        }
                     }
-                } else {
-                    self.facts.clear();
+                    outputs => {
+                        let kept = passed_on(call);
+                        self.facts.retain(|name, _| kept.contains(name));
+                        if self.writes_pipe {
+                            self.pipes
+                                .extend(outputs.into_iter().flat_map(|(fields, _)| fields));
+                        }
+                    }
                 }
             }
             _ => {}
@@ -394,7 +431,8 @@ impl Outputs {
         })
     }
 
-    pub(super) fn missing_default(&self, name: &str, aggregated: bool) -> Option<String> {
+    /// The message for a read of `name`, and whether the name can only be a wrong guess.
+    pub(super) fn missing_default(&self, name: &str, aggregated: bool) -> Option<(String, bool)> {
         let (function, output) = self.default.as_ref()?;
         if aggregated && *function != "neighbor"
             || name == output
@@ -418,10 +456,20 @@ impl Outputs {
                 return None;
             }
         }
-        let output = field(output);
-        Some(format!(
-            "No step writes {name}. {function}() writes {output} by default. Read {output} here."
-        ))
+        let shown = field(output);
+        Some(
+            if output.starts_with('_') && !guesses_output(name, output) {
+                let message = format!(
+                    "No step writes {name}, so this reads a field of the events. {function}() writes {shown} by default."
+                );
+                (message, false)
+            } else {
+                let message = format!(
+                    "No step writes {name}. {function}() writes {shown} by default. Read {shown} here."
+                );
+                (message, true)
+            },
+        )
     }
 
     fn may_write(&self, name: &str) -> bool {
@@ -434,6 +482,31 @@ impl Outputs {
                         .is_some_and(|part| part.starts_with(['.', '[']))
             })
     }
+}
+
+/// Whether a name resembles the default output or names a function, as `_decoded` and `_count` do.
+/// Events can hold names such as `_path` and `_HOSTNAME`.
+fn guesses_output(name: &str, output: &str) -> bool {
+    let plain = name.trim_start_matches('_');
+    if plain.len() < 3 || !plain.contains(|c: char| c.is_ascii_lowercase()) {
+        return false;
+    }
+    let plain = plain.to_ascii_lowercase();
+    let output = output.trim_start_matches('_').to_ascii_lowercase();
+    output.contains(&plain)
+        || plain.contains(&output)
+        || (0..plain.len()).any(|at| {
+            plain
+                .get(at..at + 5)
+                .is_some_and(|part| output.contains(part))
+        })
+        || catalog::FUNCTIONS.iter().any(|function| {
+            function
+                .name
+                .rsplit(':')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&plain))
+        })
 }
 
 fn literal_fact(text: &str) -> Option<Output> {
@@ -617,7 +690,35 @@ impl Checker<'_> {
                     && self.holds(target) != Some(true)
                     && !self.silent.may_write(target) =>
             {
-                self.emit("CQL_DYNAMIC_FIELD_TARGET", format!("A bare target reads the field's value as the output name. To write to {target}, put the name in quotes: setField(target={}, value={}).", quote(target), value("value").map_or("…".into(), Value::render)), Some(call), true);
+                let message = format!(
+                    "A bare target reads the field's value as the output name. To write to {target}, put the name in quotes: setField(target={}, value={}).",
+                    quote(target),
+                    value("value").map_or("…".into(), Value::render)
+                );
+                // Events hold names of other fields in fields such as `key` and `field_name`.
+                let holds_name = separated_field_words(target)
+                    .split_whitespace()
+                    .all(|word| {
+                        matches!(
+                            word,
+                            "attribute"
+                                | "column"
+                                | "field"
+                                | "header"
+                                | "key"
+                                | "label"
+                                | "name"
+                                | "param"
+                                | "parameter"
+                                | "property"
+                                | "tag"
+                        )
+                    });
+                if holds_name {
+                    self.info("CQL_DYNAMIC_FIELD_TARGET", message, Some(call));
+                } else {
+                    self.emit("CQL_DYNAMIC_FIELD_TARGET", message, Some(call), true);
+                }
             }
             "text:positionOf" if value("occurrence").and_then(numeric_literal) == Some(0.0) => {
                 self.emit("CQL_ARGUMENT_RANGE", "text:positionOf() writes no result for occurrence=0. The first occurrence is 1. Write occurrence=1.", Some(call), true);
@@ -1040,9 +1141,9 @@ impl<'a> UnusedOutput<'a> {
             (read_input || !removed.contains(input) && projection_has(columns, input))
                 && (removed.contains(&output) || !projection_has(columns, &output))
         });
-        // The existing lower() warning requires a projection that drops its output.
-        let compared_original = function != "lower" && read_input && projected.is_none();
-        if discarded || compared_original {
+        // Without a projection the event still shows both fields.
+        let shown = function != "lower" && read_input && projected.is_none();
+        if discarded || shown {
             let input = field(input);
             let code = if function == "lower" {
                 "CQL_UNUSED_LOWER"
@@ -1059,7 +1160,11 @@ impl<'a> UnusedOutput<'a> {
                     call.render()
                 )
             };
-            checker.emit(code, message, Some(call), true);
+            if discarded {
+                checker.emit(code, message, Some(call), true);
+            } else {
+                checker.info(code, message, Some(call));
+            }
         }
     }
 }
