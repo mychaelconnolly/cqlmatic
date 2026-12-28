@@ -457,3 +457,113 @@ fn generated_match_arms_use_only_supported_flags() {
         assert_eq!(result.query.is_some(), accepted, "{result:?}");
     }
 }
+
+#[test]
+fn a_leading_time_interval_precedes_source_and_filters() {
+    let interval = json!({"op": "call", "function": "setTimeInterval", "args": [
+        {"name": "start", "value": {"kind": "literal", "value": "7d"}}
+    ]});
+    let plan = |steps: Value| {
+        generate(json!({"mode": "plan", "plan": {
+            "source": {"repo": "logs"}, "filters": [{"op": "eq", "field": "a", "value": "1"}],
+            "steps": steps
+        }}))
+    };
+    let result = plan(json!([interval, {"op": "count"}]));
+    assert_eq!(
+        result.query.as_deref(),
+        Some(r##"setTimeInterval(start="7d") | #repo = "logs" | a = "1" | count(as="_count")"##),
+        "{:?}",
+        result.diagnostics
+    );
+    assert!(plan(json!([{"op": "count"}, interval])).query.is_none());
+}
+
+#[test]
+fn regexes_inside_or_become_field_filters() {
+    let regex = |more: Value| {
+        let mut filter = json!({"op": "regex", "field": "command", "pattern": "a/b"});
+        filter
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        filter
+    };
+    let equals = json!({"op": "eq", "field": "host", "value": "x"});
+    for (filter, expected) in [
+        (
+            json!({"op": "any", "items": [regex(json!({"flags": "i"})), equals]}),
+            r#"(command = /a\/b/i OR host = "x")"#,
+        ),
+        (
+            json!({"op": "any", "items": [regex(json!({"field": "my field", "pattern": "a\u{a0}b"})), equals]}),
+            r#"("my field" = /a\u00A0b/ OR host = "x")"#,
+        ),
+        (
+            json!({"op": "any", "items": [
+                equals, {"op": "all", "items": [regex(json!({"negate": true, "missing": "exclude"})), equals]}
+            ]}),
+            r#"(host = "x" OR ((command = "*" AND !(command = /a\/b/)) AND host = "x"))"#,
+        ),
+        (
+            regex(json!({"negate": true, "missing": "include"})),
+            r#"(command != "*" OR !(command = /a\/b/))"#,
+        ),
+        (
+            regex(json!({"negate": true, "missing": "exclude"})),
+            r#"command = "*" | !regex("a/b", field="command", flags="")"#,
+        ),
+        (
+            regex(json!({})),
+            r#"regex("a/b", field="command", flags="")"#,
+        ),
+    ] {
+        let result = generate(json!({"mode": "plan", "plan": {
+            "source": {}, "filters": [filter], "steps": [{"op": "count"}]
+        }}));
+        let expected = format!(r#"{expected} | count(as="_count")"#);
+        assert_eq!(
+            result.query.as_deref(),
+            Some(expected.as_str()),
+            "{:?}",
+            result.diagnostics
+        );
+    }
+    // An empty pattern would be written as `//`, which starts a comment.
+    let empty = regex(json!({"pattern": "", "negate": true, "missing": "include"}));
+    let result = generate(json!({"mode": "plan", "plan": {"source": {}, "filters": [empty]}}));
+    assert!(result.query.is_none(), "{:?}", result.query);
+    assert_eq!(result.diagnostics[0].code, "CQL_REGEX_SYNTAX");
+}
+
+#[test]
+fn a_function_call_inside_or_points_to_a_case_step() {
+    let cidr = json!({"op": "call", "function": "cidr", "args": [
+        {"name": "field", "value": {"kind": "field", "name": "source.ip"}},
+        {"name": "subnet", "value": {"kind": "literal", "value": "192.0.2.0/24"}}
+    ]});
+    let equals = json!({"op": "eq", "field": "host", "value": "x"});
+    let result = generate(json!({"mode": "plan", "plan": {
+        "source": {}, "filters": [{"op": "any", "items": [cidr, equals]}]
+    }}));
+    assert!(result.query.is_none());
+    assert!(
+        result.diagnostics[0].message.contains("case"),
+        "{:?}",
+        result.diagnostics
+    );
+    let result = generate(json!({"mode": "plan", "plan": {"source": {}, "steps": [
+        {"op": "case", "branches": [
+            {"source": {}, "filters": [cidr]}, {"source": {}, "filters": [equals]}
+        ]},
+        {"op": "count"}
+    ]}}));
+    assert_eq!(
+        result.query.as_deref(),
+        Some(
+            r#"case { cidr(field=source.ip, subnet="192.0.2.0/24"); host = "x" } | count(as="_count")"#
+        ),
+        "{:?}",
+        result.diagnostics
+    );
+}

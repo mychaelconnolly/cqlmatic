@@ -114,16 +114,16 @@ Every predicate uses `op`. The table lists all other required fields and default
 | `eq` | `field`, `value: SCALAR` | Literal equality; stars are preserved literally |
 | `not-eq` | `field`, `value: SCALAR`, `missing: include\|exclude` | Explicit absent-field branch or existence guard plus negation |
 | `glob` | `field`, `pattern` | `negate: false`, `missing: null`; negation requires a missing policy, positive matching forbids it |
-| `regex` | `field`, `pattern` | `flags: ""`, `negate: false`, `missing: null`; same missing-policy rule; lowers to `regex` function |
+| `regex` | `field`, `pattern` | `flags: ""`, `negate: false`, `missing: null`; same missing-policy rule; lowers to the `regex` function, or to `field=/pattern/flags` inside `any` and with `missing: include` |
 | `like` | `field`, `pattern` | CQL `like` matching; distinct from literal equality, glob, and regex |
 | `exists` | `field` | `present: true`; lowers to `field="*"` or `field!="*"` |
 | `compare` | `field`, `operator: CMP`, `value: NUMBER` | Field/value comparison, including `eq`/`ne`; no implicit missing policy |
 | `fields` | `left`, `operator: CMP`, `right` | Bare expression-compatible field names; lowers to `test(left OP right)` |
 | `call` | `function` | `args: []`, `negate: false`; resolved argument form must have a filtering effect |
 | `all` | nonempty `items: PREDICATE[]` | Conjunction becomes successive filter stages |
-| `any` | nonempty `items: PREDICATE[]` | Disjunction with any function predicate is unsupported |
+| `any` | nonempty `items: PREDICATE[]` | Disjunction; `call` and `fields` predicates inside it are unsupported |
 
-Typed conjunction decomposition allows standalone function filters. Function-containing OR is rejected, including OR introduced by a negated regex with `missing: include`; generation emits no partial query. Raw functions nested under Boolean AND/OR or parenthesized as Boolean filters are rejected. Use separate pipeline stages for conjunction, and review whether a structured alternative really preserves the intended OR semantics.
+Typed conjunction decomposition allows standalone function filters. Function-containing OR is rejected, and generation emits no partial query. Write such alternatives as branches of a `case` step. A regex inside OR becomes a field filter, as in `(command = /whoami/ OR host = "x")`, and takes no named capture group. Raw functions nested under Boolean AND/OR or parenthesized as Boolean filters are rejected. Use separate pipeline stages for conjunction.
 
 Literal text equality containing `*` lowers to an absolute anchored, capture-free regex (for example `A*B.exe` becomes `/\AA\*B\.exe\z/`). Merely quoting raw CQL `field="A*B.exe"` does not make its star literal. `glob` deliberately retains wildcard meaning. `contains` in bounded English escapes regex metacharacters for a substring search. Numeric/boolean predicate literals render as quoted filter values; generated `score > "10"` depends on the target's numeric string conversion. Compare this with a numeric expression inside `test` or an assignment. Offline acceptance does not prove conversions for every field/value.
 
@@ -226,7 +226,7 @@ Recipe parameters are strict objects. In the first eight recipes, `source` is re
 
 ## Bounded English
 
-Keywords are ASCII case-insensitive. Field, source and event names can be unquoted words, double-quoted JSON strings or names enclosed in straight single quotes or paired curly quotes. A final period outside quotes ends the sentence. Periods within names are preserved. Text values must be double-quoted JSON strings. Numeric values are JSON numbers; boolean literals are lowercase `true`/`false`. Whitespace separates words; commas separate name lists; parentheses group conditions. Operators must be separate tokens (`score >= 10`, not `score>=10`). English is limited to 16 KiB and 32 Boolean nesting levels; the full input must be consumed.
+Keywords are ASCII case-insensitive. Field, source and event names can be unquoted words, double-quoted JSON strings or names enclosed in straight single quotes or paired curly quotes. A final period, question mark or exclamation mark outside quotes ends the sentence. Periods within names are preserved. Text values must be double-quoted JSON strings. Numeric values are JSON numbers; boolean literals are lowercase `true`/`false`. Whitespace separates words; commas separate name lists; parentheses group conditions. Operators must be separate tokens (`score >= 10`, not `score>=10`). English is limited to 16 KiB and 32 Boolean nesting levels; the full input must be consumed.
 
 Accepted starts, with aliases and lowering:
 
@@ -244,7 +244,7 @@ Accepted starts, with aliases and lowering:
 
 - `from REPO`: at most once; must equal a supplied source-context repo if one exists.
 - `event EVENT`: at most once; must equal a supplied source-context event if one exists. There is no English `type` clause; supply `source.type` or CLI `--type`.
-- `where CONDITION`: at most once; explicit Boolean grouping is required when mixing AND and OR at the same nesting level.
+- `where CONDITION`: at most once; explicit Boolean grouping is required when mixing AND and OR at the same nesting level. In a counting request, a condition on `_count` filters the result, as in `count events by user where _count > 5`. Join it to conditions on the events with `and`. Put the name in quotes to read an event field called `count`, as in `where "count" > 5`.
 - `by FIELD[, FIELD...]`: once for event counts whose keys have not already been set; unavailable for distinct and event output. `top` already sets its keys.
 - `select FIELD[, FIELD...]`: once, event output only.
 - `limit N`: once for event output or already-grouped event counts. Not allowed for global count, distinct, or top. For grouped count, `by` must precede `limit`; limit adds descending `_count` sorting. Without a grouped limit, no sort is added.
