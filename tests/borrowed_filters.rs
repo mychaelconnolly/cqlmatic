@@ -440,7 +440,7 @@ fn time_modifiers_are_comparisons() {
 #[test]
 fn borrowed_commands_need_a_command_shape() {
     for (query, hint) in [
-        ("eventstats count by user", "groupBy"),
+        ("eventstats count by user", "sort(@timestamp, limit=max)"),
         ("streamstats count", "accumulate"),
         ("mvexpand files", "split"),
         ("mv-expand files", "split"),
@@ -449,19 +449,95 @@ fn borrowed_commands_need_a_command_shape() {
         ("appendcols", "join"),
         ("group_by host", "groupBy"),
         ("group by X", "groupBy"),
-        ("having X > 5", "X>5"),
-        ("having count > 5", "_count>5"),
-        ("filter X > 5", "X>5"),
-        ("let X = 5", "X := 5"),
-        ("set X = 5", "X := 5"),
+        ("having X > 5", "X > 5"),
+        ("having count > 5", "count > 5"),
+        ("filter X > 5", "X > 5"),
+        ("let X = 5", "Use an assignment"),
+        ("set X = 5", "Use an assignment"),
         ("bin X span=1h", "bucket"),
-        ("transaction X maxspan=5m", "correlate"),
-        ("chart count by X", "groupBy(X)"),
+        ("transaction X maxspan=5m", "session()"),
+        (
+            "chart count by X",
+            "groupBy([X], function=count(), limit=max)",
+        ),
         ("render timechart", "timeChart()"),
         ("render piechart", "Leave this step out"),
         ("render table", "Leave this step out"),
+        ("render barchart with (title=X)", "Leave this step out"),
+        ("bin span=1h X", "bucket()"),
+        ("reverse", "sort()"),
+        ("uniq", "groupBy()"),
+        (
+            "rare X",
+            "groupBy([X], limit=max) | sort(_count, order=asc, limit=10)",
+        ),
+        (
+            "rare limit=5 X by Y",
+            "groupBy([Y], function={groupBy([X], limit=max) | sort(_count, order=asc, limit=5)}, limit=max)",
+        ),
+        (
+            "delta X",
+            "neighbor([X], prefix=previous) | delta := X - previous.X",
+        ),
+        (
+            "delta X as change",
+            "neighbor([X], prefix=previous) | change := X - previous.X",
+        ),
+        ("unwind X", "split()"),
+        ("flatten X", "split()"),
+        (
+            "aggregate count by X",
+            "groupBy([X], function=count(), limit=max)",
+        ),
+        ("facet by X", "groupBy()"),
+        (r#"grok X "%{IP:ip}""#, "regex()"),
+        (r#"dissect X "%{user} %{host}""#, "regex()"),
+        (r#"parse X with * "user=" user " " *"#, "regex()"),
+        ("enrich users on X", "match()"),
+        (r#"kv pairdelim=";" kvdelim="=""#, "kvParse()"),
     ] {
         warns(&format!("a=1 | {query}"), COMMAND, hint, query);
+    }
+    for (word, arguments, hint) in [
+        ("filldown", " X", "selectLast()"),
+        ("fieldsummary", "", "fieldstats()"),
+        ("getschema", "", "fieldstats()"),
+        ("addtotals", " row=true", "Use an assignment"),
+        ("addcoltotals", "", "appendAggregation()"),
+        ("autoregress", " X p=1", "neighbor()"),
+        ("accum", " X", "accumulate()"),
+        ("timeslice", " 1h", "bucket()"),
+        ("inputcsv", " example.csv", "readFile()"),
+        ("outputlookup", " example.csv", "cannot write a file"),
+        ("makemv", r#" delim="," X"#, "splitString()"),
+        ("nomv", " X", "concatArray()"),
+        ("mvcombine", " X", "collect()"),
+        ("mv_expand", " X", "split()"),
+        ("strcat", r#" X ":" Y pair"#, "format()"),
+        ("rangemap", " field=X low=0-10", "case { ... }"),
+        ("xmlkv", "", "parseXml()"),
+        ("parse-kv", " X", "kvParse()"),
+        ("erex", " X", "regex()"),
+        ("xyseries", " X Y Z", "transpose()"),
+        ("geostats", " count by X", "worldMap()"),
+        ("project-keep", " X", "select()"),
+    ] {
+        for query in [
+            format!("{word}{arguments}"),
+            format!("a=1 | {word}{arguments}"),
+        ] {
+            let result = check(&query);
+            assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+            assert!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == COMMAND && d.message.contains(hint)),
+                "{query}: {:?}",
+                result.diagnostics
+            );
+        }
+        ready(&format!(r#"a=1 | "{word}""#));
     }
     for query in [
         "group by X",
@@ -470,11 +546,24 @@ fn borrowed_commands_need_a_command_shape() {
         "let X = 5",
         "set X = 5",
         "bin X span=1h",
-        "transaction X maxspan=5m",
+        "transaction X",
         "a=1 | group health",
         "a=1 | chart ready",
         "a=1 | chart of all hosts",
         "a=1 | render failed",
+        "rare X",
+        "delta X",
+        "reverse",
+        "a=1 | reverse shell",
+        "a=1 | uniq -c",
+        "a=1 | flatten",
+        "a=1 | parse failed",
+        "a=1 | parse error with text",
+        "a=1 | transaction failed",
+        "a=1 | bin sh",
+        "a=1 | grok",
+        "a=1 | enrich",
+        "a=1 | extract failed",
     ] {
         ready(query);
     }
@@ -607,6 +696,235 @@ fn ordinary_phrases_can_start_with_function_names() {
                 .iter()
                 .any(|d| d.code == "CQL_BARE_FUNCTION_NAME"),
             "{query}"
+        );
+    }
+}
+
+#[test]
+fn filter_repairs_keep_negation_and_values() {
+    let cases = [
+        (
+            "port in (7, 29)",
+            "in(port, values=[7, 29])",
+            "!in(port, values=[7, 29])",
+        ),
+        (
+            "port=[7, 29]",
+            "in(port, values=[7, 29])",
+            "!in(port, values=[7, 29])",
+        ),
+        (
+            "port=(7 OR 29)",
+            "in(port, values=[7, 29])",
+            "!in(port, values=[7, 29])",
+        ),
+        (
+            r#"contains(actor, "ops")"#,
+            r#"actor="*ops*""#,
+            r#"actor!="*ops*""#,
+        ),
+        (
+            r#"startsWith(actor, "ops")"#,
+            r#"actor="ops*""#,
+            r#"actor!="ops*""#,
+        ),
+        (
+            r#"endsWith(actor, "ops")"#,
+            r#"actor="*ops""#,
+            r#"actor!="*ops""#,
+        ),
+        ("isnull(actor)", "not actor=*", "actor=*"),
+        (
+            "isempty(actor)",
+            r#"(not actor=* or actor="")"#,
+            r#"(actor=* actor!="")"#,
+        ),
+        (
+            r#"lower(actor)="ops""#,
+            r#"test(lower(actor) == "ops")"#,
+            r#"!test(lower(actor) == "ops")"#,
+        ),
+        ("size > 3*256", "test(size > 3*256)", "!test(size > 3*256)"),
+        (
+            "size > ceiling",
+            "test(size > ceiling)",
+            "!test(size > ceiling)",
+        ),
+        ("actor==ops", "actor=ops", "not actor=ops"),
+        (
+            r#"cidr(addr, subnet="192.0.2.0/26")"#,
+            r#"cidr(addr, subnet="192.0.2.0/26")"#,
+            r#"!cidr(addr, subnet="192.0.2.0/26")"#,
+        ),
+        (
+            r#"actor contains "a.b*""#,
+            r"actor=/a\.b\*/i",
+            r"actor!=/a\.b\*/i",
+        ),
+        (
+            r#"actor startswith "a/b""#,
+            r"actor=/\Aa\/b/i",
+            r"actor!=/\Aa\/b/i",
+        ),
+        (
+            r#"actor endswith "a[b""#,
+            r"actor=/a\[b\z/i",
+            r"actor!=/a\[b\z/i",
+        ),
+        (
+            r#"actor in~ ("ops", "lab")"#,
+            r#"in(actor, values=["ops", "lab"], ignoreCase=true)"#,
+            r#"!in(actor, values=["ops", "lab"], ignoreCase=true)"#,
+        ),
+        (
+            r#"actor has_any ("ops", "lab")"#,
+            r"(actor=/\bops\b/i or actor=/\blab\b/i)",
+            r"not (actor=/\bops\b/i or actor=/\blab\b/i)",
+        ),
+        (
+            r#"actor has_all ("ops", "lab")"#,
+            r"(actor=/\bops\b/i actor=/\blab\b/i)",
+            r"not (actor=/\bops\b/i actor=/\blab\b/i)",
+        ),
+        ("actor is null", "actor!=*", "actor=*"),
+        ("actor IS NOT NULL", "actor=*", "actor!=*"),
+        (
+            "actor:(ops OR lab)",
+            r#"in(actor, values=["ops", "lab"])"#,
+            r#"!in(actor, values=["ops", "lab"])"#,
+        ),
+        ("actor:*", "actor=*", "actor!=*"),
+        ("actor:ops*", r#"actor="ops*""#, r#"actor!="ops*""#),
+        ("status:>=503", "status>=503", "not status>=503"),
+        (
+            "size:[1 TO 5]",
+            "(size>=1 size<=5)",
+            "not (size>=1 size<=5)",
+        ),
+        ("size:[10 TO *]", "size>=10", "not size>=10"),
+        ("actor:/op+s/", "actor=/op+s/", "actor!=/op+s/"),
+    ];
+    for (written, positive, negative) in cases {
+        for (written, expected) in [
+            (written.to_owned(), positive),
+            (format!("not ({written})"), negative),
+        ] {
+            let query = format!("#type=demo {written} | count()");
+            let result = check(&query);
+            assert!(
+                result.diagnostics.iter().any(|d| {
+                    expected.starts_with("cidr(") && d.message.contains(expected)
+                        || d.message.match_indices("rite ").any(|(at, _)| {
+                            d.message[at + 5..]
+                                .strip_prefix(expected)
+                                .is_some_and(|tail| tail.starts_with(['.', ' ']))
+                        })
+                }),
+                "{query}: want {expected}: {:?}",
+                result.diagnostics
+            );
+            ready(expected);
+        }
+    }
+}
+
+#[test]
+fn filter_repair_respects_placement_and_quoted_searches() {
+    for query in [
+        "user:(ops or lab)",
+        "| error:(timeout)",
+        "not a:(d)",
+        "case { a:b:(d); * }",
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.outcome,
+            Outcome::Invalid,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_SYNTAX" && d.message.contains("in("))
+        );
+    }
+    for query in [
+        "user.name:(ops or lab)",
+        "user-name:(ops or lab)",
+        "#user:(ops or lab)",
+        "@user:(ops or lab)",
+        "user: (ops or lab)",
+    ] {
+        warns(query, OPERATOR, "Write in(", query);
+    }
+    for query in [
+        r#""actor is null""#,
+        "error:404",
+        "actor:ops",
+        "log reports actor is null",
+        "http://localhost",
+        "https://intranet",
+    ] {
+        ready(query);
+    }
+    for (query, expected) in [
+        ("#type=demo | actor is null", "actor!=*"),
+        ("#type=demo actor IS NOT NULL", "actor=*"),
+        (r#"actor not like "ops*""#, r#"not actor like "ops*""#),
+        (r#"not (actor not like "ops*")"#, r#"actor like "ops*""#),
+        (
+            r#"actor !in~ ("ops", "lab")"#,
+            r#"!in(actor, values=["ops", "lab"], ignoreCase=true)"#,
+        ),
+        (
+            r#"not actor in~ ("ops", "lab")"#,
+            r#"!in(actor, values=["ops", "lab"], ignoreCase=true)"#,
+        ),
+        (
+            r#"actor=ops or ip=192.0.2.0/26"#,
+            r#"case { actor = "ops"; cidr(ip, subnet="192.0.2.0/26") }"#,
+        ),
+        (
+            r#"actor=ops or not ip=192.0.2.0/26"#,
+            r#"case { actor = "ops"; not cidr(ip, subnet="192.0.2.0/26") }"#,
+        ),
+        (
+            "#type=demo not /* exclude */ port in (7, 29)",
+            "write !in(port, values=[7, 29])",
+        ),
+        (
+            "#type=demo not // exclude\n port in (7, 29)",
+            "write !in(port, values=[7, 29])",
+        ),
+        (
+            "#type=demo not (/* exclude */ port in (7, 29) /* old ports */)",
+            "write !in(port, values=[7, 29])",
+        ),
+        (
+            "ok=1 or host_id:(ops or lab)",
+            r#"Write (host_id="ops" or host_id="lab")."#,
+        ),
+        (
+            "ok=1 and not host_id:(ops or lab)",
+            r#"Write not (host_id="ops" or host_id="lab")."#,
+        ),
+        ("url=/a/ or /b/", "whole event"),
+        ("not (url=/a/ or /b/)", "whole event"),
+        (
+            "not (rack=1 port in (7, 29))",
+            "negation applies to the whole group",
+        ),
+    ] {
+        let result = check(query);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains(expected)),
+            "{query}: want {expected}: {:?}",
+            result.diagnostics
         );
     }
 }

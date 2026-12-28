@@ -544,7 +544,7 @@ fn function_call(name: &str, args: &[Argument], depth: usize) -> Result<Call> {
             call.end = query.len();
             return Err(Diagnostic::error(
                 "CQL_ARGUMENT_COUNT",
-                super::advice::unnamed_arguments(f, &query, &call, true),
+                super::advice::unnamed_arguments(f, &query, &call, true).0,
             ));
         }
         let mut values = Vec::with_capacity(unnamed_count);

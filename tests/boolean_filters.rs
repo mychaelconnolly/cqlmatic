@@ -78,14 +78,14 @@ fn an_unknown_english_condition_operator_is_unsupported() {
 
 #[test]
 fn raw_function_calls_cannot_be_joined_with_boolean_operators() {
-    for query in [
-        "lower(y) OR z=2",
-        "z=2 OR lower(y)",
-        "lower(y) AND z=2",
-        "x=1 AND lower(y)",
-        "x=1 lower(y)",
-        "lower(y) OR z=2 AND a=1",
-        "lower(y) AND z=2 OR a=1",
+    for (query, advice) in [
+        ("lower(y) OR z=2", "case"),
+        ("z=2 OR lower(y)", "case"),
+        ("lower(y) AND z=2", "after lower()"),
+        ("x=1 AND lower(y)", "before lower()"),
+        ("x=1 lower(y)", "before lower()"),
+        ("lower(y) OR z=2 AND a=1", "case"),
+        ("lower(y) AND z=2 OR a=1", "after lower()"),
     ] {
         let result = app::check(
             CheckRequest {
@@ -104,8 +104,7 @@ fn raw_function_calls_cannot_be_joined_with_boolean_operators() {
         assert!(
             result.diagnostics.iter().any(|diagnostic| {
                 diagnostic.code == "CQL_FUNCTION_FILTER_COMPOSITION"
-                    && diagnostic.message.contains("pipe")
-                    && diagnostic.message.contains("case")
+                    && diagnostic.message.contains(advice)
             }),
             "{query}: {:?}",
             result.diagnostics

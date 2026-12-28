@@ -776,3 +776,169 @@ fn a_diagnostic_inside_an_alternative_has_the_reported_effect() {
         Ok(expected)
     });
 }
+
+/// Read the native subset this property generates, so assertions run the actual printed form.
+fn repaired_condition(filter: &cqlmatic::language::ast::Filter) -> Option<Cond> {
+    use cqlmatic::language::ast::{Filter as Ast, Pattern};
+    match filter {
+        Ast::Compare {
+            field,
+            op,
+            value: Pattern::Text(text),
+            ..
+        } => Some(Is(
+            FIELDS.iter().position(|name| name == field)?,
+            false,
+            ["=", "!="].into_iter().find(|candidate| candidate == op)?,
+            VALUES.iter().copied().find(|value| value == text)?,
+        )),
+        Ast::Not(inner) => match inner.as_ref() {
+            Ast::Call(call) => repaired_membership(call, "!"),
+            other => Some(Not(Box::new(repaired_condition(other)?))),
+        },
+        Ast::Call(call) => repaired_membership(call, ""),
+        _ => None,
+    }
+}
+
+fn repaired_membership(call: &cqlmatic::language::ast::Call, not: Name) -> Option<Cond> {
+    use cqlmatic::language::ast::Value;
+    if call.name != "in" {
+        return None;
+    }
+    let [field, list, rest @ ..] = call.args.as_slice() else {
+        return None;
+    };
+    let field = field.value.text()?;
+    let Value::Array(list) = &list.value else {
+        return None;
+    };
+    let values = list
+        .iter()
+        .map(|item| {
+            let text = item.text()?;
+            VALUES.iter().copied().find(|value| *value == text)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let ignore = matches!(rest, [option] if option.name.as_deref() == Some("ignoreCase")
+        && option.value == Value::Bool(true));
+    Some(In(
+        not,
+        FIELDS.iter().position(|name| *name == field)?,
+        values,
+        ignore,
+    ))
+}
+
+#[test]
+fn generated_filter_repairs_keep_the_same_events() {
+    use cqlmatic::language::{ast::Step as AstStep, parser};
+    let cases = (
+        0..2usize,
+        0..4usize,
+        select(vec!["al", "bob", "Al", "1"]),
+        select(vec!["al", "bob", "Al", "2"]),
+        vec(
+            select(vec![
+                "not ",
+                "!",
+                "NOT ",
+                "(",
+                "not (",
+                "!(",
+                "not /* exclude */ ",
+                "not // exclude\n ",
+            ]),
+            1..=4,
+        ),
+    );
+    holds([256, 256], cases, |(field, form, a, b, wrappers)| {
+        let name = FIELDS[field];
+        let (mut written, mut expected) = match form {
+            0 => (format!("{name}=={a}"), Is(field, false, "=", a)),
+            1 => (
+                format!(r#"{name} in ({a:?}, {b:?})"#),
+                In("", field, vec![a, b], false),
+            ),
+            2 => (
+                format!(r#"{name}=[{a:?}, {b:?}]"#),
+                In("", field, vec![a, b], false),
+            ),
+            _ => (
+                format!(r#"{name} in~ ({a:?}, {b:?})"#),
+                In("", field, vec![a, b], true),
+            ),
+        };
+        for wrapper in wrappers {
+            written = format!(
+                "{wrapper}{written}{}",
+                if wrapper.ends_with('(') { ")" } else { "" }
+            );
+            if wrapper != "(" {
+                expected = Not(Box::new(expected));
+            }
+        }
+        let query = format!("#type=al {written} | count()");
+        let result = app::check(
+            from_value(json!({"schema_version": 1, "query": query})).unwrap(),
+            None,
+        );
+        let printed = result.diagnostics.iter().find_map(|diagnostic| {
+            diagnostic
+                .message
+                .match_indices("rite ")
+                .find_map(|(at, _)| {
+                    let form = &diagnostic.message[at + 5..];
+                    let end = [form.find(" as a step"), form.find('.')]
+                        .into_iter()
+                        .flatten()
+                        .min()?;
+                    Some(&form[..end])
+                })
+        });
+        let Some(printed) = printed else {
+            return Err(TestCaseError::fail(format!(
+                "{query}: {:?}",
+                result.diagnostics
+            )));
+        };
+        let native = format!("#type=al | {printed}");
+        let pipeline = parser::parse(&native)
+            .map_err(|failure| TestCaseError::fail(format!("{native}: {failure:?}")))?;
+        let repaired = match pipeline.steps.as_slice() {
+            [AstStep::Filter(_), AstStep::Filter(filter)] => repaired_condition(filter),
+            [AstStep::Filter(_), AstStep::Call(call)] => repaired_membership(call, ""),
+            _ => None,
+        };
+        let Some(repaired) = repaired else {
+            return Err(TestCaseError::fail(format!(
+                "{native}: {:?}",
+                pipeline.steps
+            )));
+        };
+        let source = Filter(Is(2, false, "=", "al"));
+        let wanted = vec![source.clone(), Filter(expected)];
+        let actual = vec![source, Filter(repaired)];
+        let values = VALUES.into_iter().map(Some).chain([None]);
+        for value in values {
+            for kind in [Some("al"), Some("bob")] {
+                let start = [value, value, kind, None];
+                let mut run = Run {
+                    equal_numbers: false,
+                    rename_removes: false,
+                    start,
+                    seen: vec![],
+                };
+                prop_assert_eq!(
+                    run.steps(&wanted, &mut start.clone()),
+                    run.steps(&actual, &mut start.clone()),
+                    "{} -> {}, {:?}",
+                    query,
+                    native,
+                    start
+                );
+            }
+        }
+        Ok(true)
+    });
+}

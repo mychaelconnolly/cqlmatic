@@ -5,8 +5,8 @@
 use super::{
     ast::*,
     parser::{
-        self, BRACKETS, EMPTY_STAGE, Failure, NO_NAME, NO_VALUE, OPEN_REGEX, REGEX_LINES, Stop,
-        UNREAD,
+        self, BRACKETS, COLON_CALL, EMPTY_STAGE, Failure, NO_NAME, NO_VALUE, OPEN_REGEX,
+        PAREN_FILTER_CALL, REGEX_LINES, Stop, UNREAD,
     },
     plan,
 };
@@ -15,6 +15,101 @@ use crate::{
     contracts::DiagnosticClass,
 };
 use std::{collections::BTreeSet, net::IpAddr, ops::Range};
+
+mod commands;
+pub(super) mod filter_scope;
+
+pub(super) use commands::{
+    CommandRepairs, QUOTE_COMMAND, add_example, aggregate_phrase, delta_phrase,
+    message as step_command, rare_phrase, recognizes_step, repair_failure, replacement_ready,
+};
+
+pub(super) fn amend_step_failure(input: &str, stage: usize, mut failure: Failure) -> Failure {
+    if !matches!(
+        failure.diagnostic.code.as_str(),
+        "CQL_SYNTAX" | "CQL_UNSUPPORTED_SYNTAX" | "CQL_RESERVED_WORD"
+    ) {
+        return failure;
+    }
+    if let Some(tail) = input.get(stage..) {
+        let len = command_stage_length(tail);
+        if recognizes_step(input, stage..stage + len)
+            && let Some(ranges) = command_stage_ranges(input, stage)
+            && let Some(message) = repair_failure(input, stage, &ranges)
+        {
+            failure.diagnostic.message = message;
+            failure.diagnostic.span = Some(Box::new(span(input, stage, stage + len)));
+        } else if let Some(mut message) = step_command(input, stage..stage + len, None, None) {
+            add_example(&tail[..len], &mut message);
+            failure.diagnostic.message = message;
+            failure.diagnostic.span = Some(Box::new(span(input, stage, stage + len)));
+        }
+    }
+    failure
+}
+
+fn command_stage_ranges(input: &str, stage: usize) -> Option<Vec<Range<usize>>> {
+    let mut ranges = parser::read_query(&input[..stage])?.step_ranges;
+    let mut rest = &input[stage..];
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '|');
+        if let Some(length) = comment(rest) {
+            rest = &rest[length..];
+            continue;
+        }
+        if rest.is_empty() {
+            return Some(ranges);
+        }
+        let start = input.len() - rest.len();
+        let length = command_stage_length(rest);
+        if length == 0 {
+            return None;
+        }
+        let end = start + rest[..length].trim_end().len();
+        ranges.push(start..end);
+        rest = &rest[length..];
+    }
+}
+
+fn command_stage_length(source: &str) -> usize {
+    let (mut depth, mut quoted, mut escaped) = (0_usize, false, false);
+    let mut chars = source.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if !quoted {
+            match ch {
+                '|' | '}' | ';' | '\n' if depth == 0 => return index,
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                '/' => {
+                    let rest = &source[index..];
+                    let before = &source[..index];
+                    let trivia = before.is_empty()
+                        || before.ends_with(char::is_whitespace)
+                        || before.ends_with(['(', '{', '[', ',']);
+                    let skip = trivia.then(|| comment(rest)).flatten().or_else(|| {
+                        let before = before.trim_end();
+                        if before.is_empty() || before.ends_with(['=', '(']) {
+                            parser::regex_delimiter(&rest[1..]).ok().map(|end| end + 2)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(skip) = skip {
+                        while chars.peek().is_some_and(|(next, _)| *next < index + skip) {
+                            chars.next();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if ch == '"' && !escaped {
+            quoted = !quoted;
+        }
+        escaped = quoted && ch == '\\' && !escaped;
+    }
+    source.len()
+}
 
 /// The wrong part and the message.
 type Advice = (Range<usize>, String);
@@ -28,6 +123,7 @@ const CALCULATED: &str = "test(length(CommandLine) > 100)";
 const SUCH: &str = "a form such as ";
 const CONDITION: &str =
     "CQL has no ? operator. Write a call such as if(a > 5, then=\"x\", else=\"y\").";
+const OUTPUT_NAME: &str = "An aggregate names its output with as=.";
 const RESULTS: &str =
     "if() takes both results as arguments, as in if(a > 5, then=\"x\", else=\"y\").";
 const BOTH: &str = "A calculation has no and. For both conditions, write a call such as if(a > 1, then=b > 2, else=false).";
@@ -63,18 +159,29 @@ pub(super) fn explain(input: &str, stop: &Stop) -> Option<Failure> {
     let reader = Reader {
         input,
         pos: stop.pos,
+        end: stop.end,
         stage: stop.stage,
         starts,
         call: stop.call.clone(),
     };
     let (range, message) = match diagnostic.message.as_str() {
-        _ if diagnostic.code == "CQL_RESERVED_WORD" => reader.membership(),
+        _ if diagnostic.code == "CQL_RESERVED_WORD" => {
+            reader.membership().or_else(|| reader.value_list())
+        }
+        COLON_CALL => reader.colon_filter(),
         EMPTY_STAGE => reader.double_pipe(),
-        BRACKETS => reader.array_element().or_else(|| reader.value_list()),
-        OPEN_REGEX | REGEX_LINES => reader.slash(),
+        BRACKETS => reader
+            .colon_filter()
+            .or_else(|| reader.array_element())
+            .or_else(|| reader.value_list()),
+        PAREN_FILTER_CALL => reader.parenthesized_call(),
+        OPEN_REGEX | REGEX_LINES => reader.quoted_regex().or_else(|| reader.slash()),
         NO_NAME => reader.regex_argument(),
         message if matches!(message, UNREAD | NO_VALUE) || message.starts_with("Expected '") => {
-            reader.unread()
+            reader
+                .colon_filter()
+                .or_else(|| reader.quoted_regex())
+                .or_else(|| reader.unread())
         }
         _ => None,
     }?;
@@ -88,6 +195,14 @@ pub(super) fn explain(input: &str, stop: &Stop) -> Option<Failure> {
         diagnostic,
         unsupported: false,
     })
+}
+
+/// The length of the comment that starts `text`.
+fn comment(text: &str) -> Option<usize> {
+    if text.starts_with("//") {
+        return Some(text.find('\n').unwrap_or(text.len()));
+    }
+    Some(text.strip_prefix("/*")?.find("*/")? + 4)
 }
 
 /// Whether a message can suggest `cql`: it is one short line that the checker accepts.
@@ -185,7 +300,7 @@ pub(super) fn ordered_rows(
     let cql = call.render();
     (short(&cql)
         && parser::read_query(&cql)
-            .is_some_and(|query| super::validate::accepts_ordering_advice(&query, &cql)))
+            .is_some_and(|query| super::validate::ready_for_advice(&query, &cql)))
     .then_some(cql)
 }
 
@@ -218,6 +333,14 @@ fn opposite_order(value: &Value) -> Option<Value> {
         return None;
     };
     Some(Value::Word(opposite.into()))
+}
+
+fn ready(cql: &str) -> bool {
+    !cql.is_empty()
+        && cql.len() <= LONGEST
+        && !cql.contains(['\n', '\r'])
+        && parser::read_query(cql)
+            .is_some_and(|query| super::validate::ready_for_advice(&query, cql))
 }
 
 /// The reader's own text as `own` when it passes, else the general form, for "as in ...".
@@ -336,6 +459,22 @@ fn is_duration(value: &Value) -> bool {
     matches!(value, Value::Word(word) if plan::duration(word))
 }
 
+/// How many bytes `10MB`, `1.5 GiB` without the space or `5k` is.
+fn size(text: &str) -> Option<String> {
+    let unit = text.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let number: f64 = text[..text.len() - unit.len()].parse().ok()?;
+    let unit = unit.to_ascii_lowercase();
+    let mut letters = unit.chars();
+    let power = "kmgt".find(letters.next()?)?;
+    let base: f64 = match letters.as_str() {
+        "" | "b" => 1000.0,
+        "ib" => 1024.0,
+        _ => return None,
+    };
+    let bytes = number * base.powi(i32::try_from(power).ok()? + 1);
+    (!plan::duration(text)).then(|| format!("{bytes:.0}"))
+}
+
 fn is_aggregate(value: &Value) -> bool {
     matches!(value, Value::Call(call) if aggregate(&call.name).is_some())
 }
@@ -389,6 +528,12 @@ fn calculated(value: &Value) -> bool {
 
 fn aggregate(name: &str) -> Option<&'static Function> {
     catalog::function(name).filter(|spec| spec.effect == Effect::Aggregate)
+}
+
+/// The argument that takes the aggregates of `groupBy()`, `stats()` and the like.
+fn aggregate_argument(spec: &Function) -> Option<&'static str> {
+    let (name, _) = spec.arguments.iter().find(|(_, kind)| *kind == "g")?;
+    Some(name)
 }
 
 /// `text` as the start of a sentence.
@@ -470,15 +615,18 @@ fn without_quotes(advice: &str) -> String {
     advice
         .replace(", or quote it to search for the text", "")
         .replace(" Quote it if you meant to search for the text.", "")
+        .replace(QUOTE_COMMAND, "")
 }
 
 /// The message for a stage behind an aggregate that searches text. `advice` is what the parser says
 /// about its words, and `fields` are the fields that the aggregate left.
 pub(super) fn late_text(
-    stage: &str,
+    input: &str,
+    range: Range<usize>,
     advice: &str,
     fields: Option<&BTreeSet<String>>,
 ) -> Option<String> {
+    let stage = input.get(range.clone())?;
     let follows = |own: &String| passes(&format!("count() | {own}"));
     let Some(mut own) = command(stage).filter(follows) else {
         let advice = without_quotes(advice);
@@ -495,6 +643,15 @@ pub(super) fn late_text(
         own.insert(0, '_');
     }
     let word = stage.split_whitespace().next()?;
+    if !replacement_ready(input, range, &own) {
+        return if let Some((name, _)) = own.split_once('(') {
+            Some(format!(
+                "A text search cannot follow an aggregate. Use {name}() with the available fields and a free output name if it writes a field."
+            ))
+        } else {
+            Some("A text search cannot follow an aggregate. Filter on a field that survived the aggregate.".into())
+        };
+    }
     Some(format!(
         "{word} is searched as text, and a text search cannot follow an aggregate. Write {own}."
     ))
@@ -514,6 +671,8 @@ struct Comparison {
 struct Reader<'a> {
     input: &'a str,
     pos: usize,
+    /// The end of what was read.
+    end: usize,
     stage: usize,
     /// Where the stage and its last terms start, in order.
     starts: Vec<usize>,
@@ -525,6 +684,7 @@ impl<'a> Reader<'a> {
         Self {
             input,
             pos,
+            end: input.get(..pos).unwrap_or_default().trim_end().len(),
             stage: stage.start,
             starts: vec![pos],
             call: 0..0,
@@ -532,6 +692,7 @@ impl<'a> Reader<'a> {
     }
     fn unread(&self) -> Option<Advice> {
         self.placeholder()
+            .or_else(|| self.count_conjunction())
             .or_else(|| self.command_list())
             .or_else(|| self.value_list())
             .or_else(|| self.comma_list())
@@ -544,6 +705,106 @@ impl<'a> Reader<'a> {
             .or_else(|| self.next_step())
             .or_else(|| self.command_word())
     }
+    fn colon_filter(&self) -> Option<Advice> {
+        self.starts.iter().rev().find_map(|&start| {
+            let filter_scope::ColonFilter {
+                range,
+                form,
+                inline,
+            } = filter_scope::colon_filter(self.input, start)?;
+            let scope = filter_scope::surrounding_filter(self.input, self.stage, range.clone());
+            let (form, is_step) = match inline {
+                Some(inline)
+                    if scope.as_ref().is_some_and(|scope| {
+                        !filter_scope::colon_list_can_be_stage(self.input, self.stage, &scope.range)
+                    }) =>
+                {
+                    (inline, false)
+                }
+                Some(_) => (form, true),
+                None => (form, false),
+            };
+            if range.end < self.pos || !passes(&form) {
+                return None;
+            }
+            let repair = if is_step {
+                sentence(&self.write_step(&range, &form))
+            } else if let Some(form) = self.scoped_form(range.clone(), form) {
+                format!("Write {form}.")
+            } else {
+                "Use a field comparison. The negation applies to the whole group.".into()
+            };
+            Some(self.filter_advice(
+                range,
+                format!("A colon is not a field comparison. {repair}"),
+            ))
+        })
+    }
+    fn count_conjunction(&self) -> Option<Advice> {
+        let source = self.rest(self.stage);
+        let bounded = source.get(..source.floor_char_boundary(source.len().min(LONGEST)))?;
+        for (open, ch) in structure(bounded) {
+            if ch != '(' || self.stage + open >= self.pos {
+                continue;
+            }
+            let range = self.name_before(self.stage + open);
+            if !matches!(
+                normalized_name(self.text(range.clone())).as_str(),
+                "count" | "countif"
+            ) {
+                continue;
+            }
+            let nested = range.start != self.stage;
+            let arguments = bounded.get(open + 1..)?;
+            let mut depth = 0_usize;
+            let end = structure(arguments).find_map(|(at, c)| match c {
+                '(' | '{' | '[' => {
+                    depth += 1;
+                    None
+                }
+                ')' if depth == 0 => Some(at),
+                ')' | '}' | ']' => {
+                    depth = depth.saturating_sub(1);
+                    None
+                }
+                _ => None,
+            })?;
+            let parts = parts(&arguments[..end]);
+            let (condition, output) = match parts.as_slice() {
+                [condition] => (*condition, ""),
+                [condition, output] if output.starts_with("as=") => (*condition, *output),
+                _ => continue,
+            };
+            let pipeline = parser::read_query(condition)?;
+            let [Step::Filter(Filter::And(clauses))] = pipeline.steps.as_slice() else {
+                continue;
+            };
+            if !clauses
+                .iter()
+                .all(|part| matches!(part, Filter::Compare { .. }))
+            {
+                continue;
+            }
+            let comparisons = condition.split_whitespace().collect::<Vec<_>>();
+            let filter = if !condition.contains('"') {
+                comparisons
+                    .into_iter()
+                    .filter(|word| !word.eq_ignore_ascii_case("and"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                condition.to_owned()
+            };
+            let message = conditional_pipeline(
+                format!("{filter} | count({output})"),
+                nested,
+                None,
+                "To count matching events",
+            )?;
+            return Some((range.start..self.stage + open + end + 2, message));
+        }
+        None
+    }
     /// The text in `range`. A form that is not the expected one can end before it starts.
     fn text(&self, range: Range<usize>) -> &'a str {
         self.input.get(range).unwrap_or_default()
@@ -551,12 +812,13 @@ impl<'a> Reader<'a> {
     fn rest(&self, at: usize) -> &'a str {
         self.input.get(at..).unwrap_or_default()
     }
+    /// The first byte from `at` that is neither space nor comment.
     fn skip(&self, at: usize) -> usize {
-        self.input.len() - self.rest(at).trim_start().len()
-    }
-    /// The end of what was read.
-    fn end(&self) -> usize {
-        self.text(0..self.pos).trim_end().len()
+        let mut rest = self.rest(at).trim_start();
+        while let Some(length) = comment(rest) {
+            rest = rest[length..].trim_start();
+        }
+        self.input.len() - rest.len()
     }
     fn word(&self, at: usize) -> &'a str {
         let rest = self.rest(at);
@@ -641,8 +903,30 @@ impl<'a> Reader<'a> {
     /// "write CQL", with where to put it when other filters stand beside `range`, because a
     /// function cannot stand between filters.
     fn write_step(&self, range: &Range<usize>, cql: &str) -> String {
+        let Some(scope) = filter_scope::surrounding_filter(self.input, self.stage, range.clone())
+        else {
+            let name = cql.split_once('(').map_or_else(
+                || "a field comparison".into(),
+                |(name, _)| format!("{}()", name.trim_start_matches('!')),
+            );
+            return format!(
+                "use {name} for this condition. The negation applies to the whole group."
+            );
+        };
+        let negative;
+        let cql = if scope.negated {
+            let Some(form) = filter_scope::negate_filter(cql) else {
+                return "use a filter that preserves the negation.".into();
+            };
+            negative = form;
+            &negative
+        } else {
+            cql
+        };
+        let wrapped = scope.range.end > range.end;
+        let range = &scope.range;
         let before = self.text(self.stage..range.start).trim_end();
-        let after = self.rest(range.end).trim_start();
+        let after = self.rest(self.skip(range.end));
         let last = before.rsplit([' ', '\t', '\n', '(']).next();
         if last.is_some_and(|word| word.eq_ignore_ascii_case("or"))
             || self.is_word(self.skip(range.end), "or")
@@ -651,12 +935,25 @@ impl<'a> Reader<'a> {
                 "write a branch of case for each, as in case {{ a=1; {} }}.",
                 cql.trim_start_matches(SUCH)
             )
-        } else if (matches!(before, "" | "!") || before.eq_ignore_ascii_case("not"))
+        } else if !wrapped
+            && (matches!(before, "" | "!") || before.eq_ignore_ascii_case("not"))
             && (after.is_empty() || after.starts_with(['|', '}', ';']))
         {
             format!("write {cql}.")
         } else {
             format!("write {cql} as a step of its own, between pipes.")
+        }
+    }
+    fn filter_advice(&self, range: Range<usize>, message: String) -> Advice {
+        let scope = filter_scope::surrounding_filter(self.input, self.stage, range.clone());
+        (scope.map_or(range, |scope| scope.range), message)
+    }
+    fn scoped_form(&self, range: Range<usize>, form: String) -> Option<String> {
+        let scope = filter_scope::surrounding_filter(self.input, self.stage, range)?;
+        if scope.negated {
+            filter_scope::negate_filter(&form)
+        } else {
+            Some(form)
         }
     }
     fn sign(&self, at: usize) -> Option<(&'static str, &'static str, &'static str)> {
@@ -723,7 +1020,7 @@ impl<'a> Reader<'a> {
                 .or_else(|| Some((c.right.end, self.compared(&c)?)))?;
             (*start..end)
                 .contains(&self.pos)
-                .then_some((*start..end, message))
+                .then(|| self.filter_advice(*start..end, message))
         })
     }
     /// `5 < a < 10` or `a>5<10`, with the end of the second value.
@@ -741,7 +1038,10 @@ impl<'a> Reader<'a> {
             _ => return None,
         };
         let own = format!("({name}{first}{low} {name}{second}{high})");
-        let cql = passing(own, "(bytes>5 bytes<10)");
+        let cql = passing(
+            self.scoped_form(c.left.start..end, own)?,
+            "(bytes>5 bytes<10)",
+        );
         let message = format!("A comparison has one sign. For a range, write {cql}.");
         Some((end, message))
     }
@@ -826,10 +1126,21 @@ impl<'a> Reader<'a> {
             }
             value if any(value, is_aggregate) => None,
             Value::Word(_) if equality => {
-                let cql = passing(format!("{left}{}{right}", c.filter), "user=\"bob\"");
+                let Some(cql) =
+                    self.scoped_form(range.clone(), format!("{left}{}{right}", c.filter))
+                else {
+                    return Some("Use a field comparison or test(). The negation applies to the whole group.".into());
+                };
+                let cql = passing(cql, "user=\"bob\"");
                 let test = self.test(c, "test(a == b)");
                 Some(format!(
                     "{FIXED} For the text {right}, write {cql}. For another field, {test}"
+                ))
+            }
+            Value::Word(word) if let Some(bytes) = size(word) => {
+                let cql = passing(format!("{left}{}{bytes}", c.filter), "bytes>10000000");
+                Some(format!(
+                    "{FIXED} A number takes no unit of size. If {left} counts bytes, write {cql}."
                 ))
             }
             Value::Word(word) => {
@@ -842,7 +1153,10 @@ impl<'a> Reader<'a> {
                 Some(format!("{FIXED} {what}, {test}"))
             }
             value if !calculated(value) => {
-                let cql = passing(format!("{left}{}{right}", c.filter), "user=\"bob\"");
+                let cql = passing(
+                    self.scoped_form(range, format!("{left}{}{right}", c.filter))?,
+                    "user=\"bob\"",
+                );
                 (c.written != c.filter)
                     .then(|| format!("A filter has no {} sign. Write {cql}.", c.written))
             }
@@ -943,7 +1257,10 @@ impl<'a> Reader<'a> {
                 if negated { "!=" } else { "=" },
                 quote(&format!("*{text}*"))
             );
-            let cql = passing(own, "user=\"*x*\"");
+            let cql = passing(
+                self.scoped_form(name.start..searched.end, own)?,
+                "user=\"*x*\"",
+            );
             let message = format!("To find text inside a field, write {cql}.");
             (name.start..searched.end, message)
         } else {
@@ -960,7 +1277,7 @@ impl<'a> Reader<'a> {
                 self.list_message(field, list, negated, &range)?,
             )
         };
-        Some((range, format!("CQL has no in operator. {message}")))
+        Some(self.filter_advice(range, format!("CQL has no in operator. {message}")))
     }
     fn list_message(
         &self,
@@ -977,6 +1294,12 @@ impl<'a> Reader<'a> {
         if number(low) && number(high) {
             let not = if negated { "not " } else { "" };
             let own = format!("{not}({field}>={low} {field}<={high})");
+            let Some(own) = self.scoped_form(range.clone(), own) else {
+                return Some(
+                    "Use two comparisons for a range. The negation applies to the whole group."
+                        .into(),
+                );
+            };
             let cql = passing(own, "(port>=1 port<=5)");
             return Some(format!("For a range, write {cql}."));
         }
@@ -1030,28 +1353,91 @@ impl<'a> Reader<'a> {
                 .and_then(|list| list.strip_suffix(']'));
             let (field, list) = (self.text(name), inner.unwrap_or(list));
             let message = self.list_message(field, list, sign == "!=", &range)?;
-            Some((
+            Some(self.filter_advice(
                 range,
                 format!("A filter compares a field with one value. {message}"),
             ))
         })
     }
     fn list_operator(&self, name: Range<usize>) -> Option<Advice> {
-        let operator = self.rest(self.skip(name.end)).split([' ', '(']).next()?;
-        let form = match operator.to_ascii_lowercase().as_str() {
-            "has_any" => "in(user, values=[\"*a*\", \"*b*\"], ignoreCase=true)",
-            "has_all" => "user=/a/i user=/b/i",
-            "in~" => "in(user, values=[\"a\", \"b\"], ignoreCase=true)",
-            _ => return None,
+        let at = self.skip(name.end);
+        let (negated, operator_start) = if self.is_word(at, "not") {
+            (true, self.skip(at + 3))
+        } else if self.rest(at).starts_with('!') {
+            (true, self.skip(at + 1))
+        } else {
+            (false, at)
         };
-        let message = format!("CQL has no {operator} operator. Write a filter such as {form}.");
-        Some((name.start..self.skip(name.end) + operator.len(), message))
+        let operator = self
+            .rest(operator_start)
+            .split(|ch: char| ch.is_whitespace() || "([)".contains(ch))
+            .next()?;
+        let open = self.skip(operator_start + operator.len());
+        let field = self.text(name.clone());
+        let op = operator.to_ascii_lowercase();
+        if op == "like" && negated {
+            let (value, end) = parser::read_value(self.input, open)?;
+            let range = name.start..end;
+            let form = self.scoped_form(
+                range.clone(),
+                format!("not {field} like {}", value.render()),
+            )?;
+            return passes(&form).then(|| {
+                self.filter_advice(
+                    range,
+                    format!("Put the negation before the field. Write {form}."),
+                )
+            });
+        }
+        if !matches!(op.as_str(), "in~" | "has_any" | "has_all")
+            || !self.rest(open).starts_with(['(', '['])
+        {
+            return None;
+        }
+        let close = self.closing(open)?;
+        let range = name.start..close + 1;
+        let values = list_values(self.text(open + 1..close))?;
+        let cql = if op == "in~" {
+            let not = if negated { "!" } else { "" };
+            let list = Value::Array(values).render();
+            let call = format!("{not}in({field}, values={list}, ignoreCase=true)");
+            if !passes(&call) {
+                return None;
+            }
+            sentence(&self.write_step(&range, &call))
+        } else {
+            let parts = values
+                .iter()
+                .map(|value| {
+                    let text = value.text()?;
+                    let boundary = |c: Option<char>| {
+                        if c.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                            r"\b"
+                        } else {
+                            ""
+                        }
+                    };
+                    let (start, end) =
+                        (boundary(text.chars().next()), boundary(text.chars().last()));
+                    let pattern = filter_scope::escaped_regex_text(text);
+                    Some(format!("{field}=/{start}{pattern}{end}/i"))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let join = if op == "has_any" { " or " } else { " " };
+            let form = format!("({})", parts.join(join));
+            let form = if negated { format!("not {form}") } else { form };
+            match self.scoped_form(range.clone(), form) {
+                Some(form) if passes(&form) => format!("Write {form}."),
+                _ => "Use regex comparisons for these terms. The negation applies to the whole group.".into(),
+            }
+        };
+        Some(self.filter_advice(range, format!("CQL has no {operator} operator. {cql}")))
     }
     /// `port=80,443`
     fn comma_list(&self) -> Option<Advice> {
         let start = *self.starts.last()?;
         let (name, sign, value) = self.filter(start)?;
-        if value.end != self.end() || !matches!(sign, "=" | "!=") {
+        if value.end != self.end || !matches!(sign, "=" | "!=") {
             return None;
         }
         let mut end = value.end;
@@ -1080,8 +1466,16 @@ impl<'a> Reader<'a> {
         if !self.rest(self.pos).starts_with(',') || read.trim() == self.word(self.stage) {
             return None;
         }
-        let message = format!("A step is a function call. Write {}.", command(stage)?);
-        Some((self.stage..self.stage + stage.len(), message))
+        let form = command(stage)?;
+        let range = self.stage..self.stage + stage.len();
+        let mut message = if replacement_ready(self.input, range.clone(), &form) {
+            format!("A step is a function call. Write {form}.")
+        } else {
+            let function = form.split_once('(')?.0;
+            format!("Use {function}() with the fields that are available here.")
+        };
+        add_example(stage, &mut message);
+        Some((range, message))
     }
     /// `lookup a, b`
     fn command_word(&self) -> Option<Advice> {
@@ -1091,7 +1485,8 @@ impl<'a> Reader<'a> {
         let hint = parser::bare_command_word_hint(word)
             .filter(|_| next > end && !self.rest(next).starts_with([':', '=', '!', '<', '>']))?;
         let hint = without_quotes(hint);
-        let message = format!("{word} is not a query-language command here.{hint}");
+        let mut message = format!("{word} is not a query-language command here.{hint}");
+        add_example(word, &mut message);
         Some((self.stage..end, message))
     }
     /// `eval x := 5`, `eval(x := 5)`, `let x = a / 2`
@@ -1141,6 +1536,19 @@ impl<'a> Reader<'a> {
                 format!("CQL has no {sign}= sign. Write {cql}."),
             ));
         }
+        if let Some((function, argument)) = self.enclosing()
+            && argument == name.start
+            && let Some(spec) = catalog::function(self.text(function.clone()))
+            && let Some(aggregates) = aggregate_argument(spec)
+            && let Some((Value::Call(call), _)) = parser::read_expression(value, 0, 9)
+            && aggregate(&call.name).is_some()
+        {
+            let named = named(value, target)?;
+            let (range, own) =
+                self.edited(&function, name.start..end, &format!("{aggregates}={named}"))?;
+            let cql = passing(own, "groupBy(user, function=count(as=n))");
+            return Some((range, format!("{OUTPUT_NAME} Write {cql}.")));
+        }
         let cql = passing(format!("{target} := {value}"), "x := a + b");
         let range = name.start..end;
         let step = sentence(&self.write_step(&range, &cql));
@@ -1164,7 +1572,7 @@ impl<'a> Reader<'a> {
     /// Forms that an expression does not have: `? :`, `then`, `case {`, `and`, `or`, `^`, `**`, ` . `
     fn operator(&self) -> Option<Advice> {
         let start = self.expression_start()?;
-        let end = self.end();
+        let end = self.end;
         let left = self.input.get(start..end)?;
         let rest = self.rest(self.pos);
         if rest.starts_with('{') && left.eq_ignore_ascii_case("case") && self.enclosing().is_none()
@@ -1227,7 +1635,7 @@ impl<'a> Reader<'a> {
     /// `count() as n`, `sum(bytes) by user`, `rename(a as b)`, `sort(_count desc)`,
     /// `count(distinct user)`
     fn named_result(&self) -> Option<Advice> {
-        let end = self.end();
+        let end = self.end;
         let call = self.call.clone();
         if call.end == end && !call.is_empty() {
             let mut by = self.pos;
@@ -1356,7 +1764,7 @@ impl<'a> Reader<'a> {
         let start = *self.starts.last()?;
         let (left_end, left_filter) = self.step(start)?;
         let (right_end, right_filter) = self.step(next)?;
-        if left_end != self.end() {
+        if left_end != self.end {
             return None;
         }
         let mut left = self.text(start..left_end).to_owned();
@@ -1365,11 +1773,21 @@ impl<'a> Reader<'a> {
         if self.is_word(self.stage, "let") && start > self.stage {
             left = left.replacen('=', ":=", 1);
         } else if left_filter && right_filter && sign == ',' {
-            let cql = example(format!("{left} {right}"), "user=\"bob\" host=\"x\"");
-            let message = format!(
-                "A comma does not stand between filters. Write a space or and, as in {cql}."
-            );
-            return Some((range, message));
+            let equality = |at| {
+                let (name, sign, _) = self.filter(at)?;
+                (sign == "=").then(|| self.text(name))
+            };
+            let how = if equality(start).is_some() && equality(start) == equality(next) {
+                let cql = example(format!("{left} or {right}"), "user=\"bob\" or user=\"eve\"");
+                format!("For either value, write or, as in {cql}.")
+            } else {
+                let cql = example(format!("{left} {right}"), "user=\"bob\" host=\"x\"");
+                format!("Write a space or and, as in {cql}.")
+            };
+            return Some((
+                range,
+                format!("A comma does not stand between filters. {how}"),
+            ));
         }
         let cql = example(format!("{left} | {right}"), "x := 5 | y := 6");
         let message = format!("A {name} does not stand between steps. Write a pipe, as in {cql}.");
@@ -1397,7 +1815,7 @@ impl<'a> Reader<'a> {
     }
     /// A complete step with the next one right behind it.
     fn next_step(&self) -> Option<Advice> {
-        let end = self.end();
+        let end = self.end;
         let (next, _) = self.step(self.pos)?;
         // The platform can read another name in front of a parenthesis as text.
         let name = self.text(self.stage..end).split('(').next()?;
@@ -1427,6 +1845,128 @@ impl<'a> Reader<'a> {
         let message =
             format!("<{name}> is a placeholder. Write a value in its place, as in {cql}.");
         Some((self.pos..self.pos + name.len() + 2, message))
+    }
+    fn parenthesized_call(&self) -> Option<Advice> {
+        let end = self.end;
+        if !self.rest(self.skip(end)).starts_with(['|', ';', '}'])
+            && self.skip(end) != self.input.len()
+        {
+            return None;
+        }
+        self.starts.iter().find_map(|&start| {
+            let inside = self
+                .input
+                .get(start..end)?
+                .strip_prefix('(')?
+                .strip_suffix(')')?;
+            let pipeline = parser::read_query(inside)?;
+            let [step] = pipeline.steps.as_slice() else {
+                return None;
+            };
+            if let Step::Call(call) | Step::Filter(Filter::Call(call)) = step {
+                let range = start + 1 + call.start..start + 1 + call.end;
+                if filter_scope::foreign_predicate(&call.name) {
+                    let mut message = foreign_repair(inside, call, false, false, None)
+                        .or_else(|| foreign_function(inside, call, false, false))?;
+                    filter_scope::predicate_message(
+                        self.input,
+                        self.stage,
+                        range.clone(),
+                        call,
+                        &mut message,
+                    );
+                    return Some(self.filter_advice(range, message.trim().to_owned()));
+                }
+                if catalog::resolve(call).is_some_and(|call| {
+                    call.function.resolved_effect(&call.arguments) == Effect::Filter
+                }) && filter_scope::surrounding_filter(self.input, self.stage, range.clone())
+                    .is_some_and(|scope| scope.range.start < start)
+                {
+                    let message = self.write_step(&range, &call.render());
+                    return Some(self.filter_advice(
+                        range,
+                        format!(
+                            "Call a filter function in its own step. {}",
+                            sentence(&message)
+                        ),
+                    ));
+                }
+            }
+            let (cql, why) = match step {
+                Step::Filter(filter) if filter.has_call() => composition_pipeline(filter)?,
+                Step::Call(call) => (call.render(), "Call a function in its own step.".into()),
+                _ => return None,
+            };
+            let before = self.text(self.stage..start).trim_end();
+            let cql = if before.is_empty() {
+                cql
+            } else {
+                let before = before
+                    .rsplit_once(char::is_whitespace)
+                    .filter(|(_, word)| word.eq_ignore_ascii_case("and"))
+                    .map_or(before, |(prefix, _)| prefix);
+                let pipeline = parser::read_query(before)?;
+                let [Step::Filter(prefix)] = pipeline.steps.as_slice() else {
+                    return None;
+                };
+                if prefix.has_call() {
+                    return None;
+                }
+                format!("{} | {cql}", prefix.render())
+            };
+            passes(&cql).then(|| (self.stage..end, format!("{why} Write {cql}.")))
+        })
+    }
+
+    fn quoted_regex(&self) -> Option<Advice> {
+        self.starts.iter().rev().find_map(|&start| {
+            let value = if self.rest(start).starts_with('"') {
+                start
+            } else {
+                let name = self.name(start)?;
+                let after = self.skip(name.end);
+                let op = ["!=", "="]
+                    .into_iter()
+                    .find(|op| self.rest(after).starts_with(op))?;
+                self.skip(after + op.len())
+            };
+            if !self.rest(value).starts_with('"') {
+                return None;
+            }
+            let (Pattern::Text(pattern), close) = parser::read_value(self.input, value)? else {
+                return None;
+            };
+            if close > self.pos {
+                return None;
+            }
+            let suffix = self.rest(close).strip_prefix('/')?;
+            let flag_len = suffix.bytes().take_while(u8::is_ascii_alphabetic).count();
+            let (flags, after) = suffix.split_at(flag_len);
+            if flags.is_empty()
+                || !parser::valid_literal_regex_flags(flags)
+                || !after.starts_with(|c: char| c.is_whitespace() || "|;)}".contains(c))
+                    && !after.is_empty()
+            {
+                return None;
+            }
+            let pattern = pattern
+                .strip_prefix('*')
+                .and_then(|s| s.strip_suffix('*'))
+                .unwrap_or(&pattern);
+            if pattern.is_empty() {
+                return None;
+            }
+            let regex = format!(
+                "/{}/{flags}",
+                escape_regex_delimiter(&pattern.replace('\\', "\\\\"))
+            );
+            passes(&regex).then(|| {
+                (
+                    value..close + 1 + flag_len,
+                    format!("Regex flags follow the closing slash. Write {regex}."),
+                )
+            })
+        })
     }
     /// `bytes / 1024 > 10`, `path=/usr/bin/bash`
     fn slash(&self) -> Option<Advice> {
@@ -1493,7 +2033,7 @@ impl<'a> Reader<'a> {
             flags => format!(", flags={}", quote(flags)),
         };
         let given = self
-            .text(argument..self.end())
+            .text(argument..self.end)
             .strip_suffix('=')
             .map(str::trim);
         let Some(name) = given.filter(|name| spec.argument_kind(name).is_none()) else {
@@ -1517,6 +2057,59 @@ impl<'a> Reader<'a> {
         );
         Some((argument..end, message))
     }
+}
+
+pub(super) fn filter_composition(filter: &Filter) -> Option<String> {
+    let (cql, why) = composition_pipeline(filter)?;
+    passes(&cql).then(|| format!("{why} Write {cql}."))
+}
+
+fn composition_pipeline(filter: &Filter) -> Option<(String, String)> {
+    let (terms, separator, problem) = match filter {
+        Filter::And(terms) => (terms, " | ", "Function calls each need a pipeline step."),
+        Filter::Or(terms) => (terms, "; ", "OR cannot combine function calls."),
+        _ => return None,
+    };
+    let is_or = matches!(filter, Filter::Or(_));
+    let mut stages = Vec::new();
+    let mut transform = None;
+    for (index, term) in terms.iter().enumerate() {
+        if let Filter::Call(call) = term {
+            let resolved = catalog::resolve(call)?;
+            if resolved.function.resolved_effect(&resolved.arguments) != Effect::Filter {
+                let effect = resolved.function.effect;
+                if is_or
+                    || !(effect == Effect::Transform
+                        || effect == Effect::Aggregate && index + 1 == terms.len())
+                {
+                    return None;
+                }
+                transform = Some((resolved.function.name, index == 0));
+            }
+        } else if !is_or && matches!(term, Filter::Or(_)) && term.has_call() {
+            stages.push(composition_pipeline(term)?.0);
+            continue;
+        } else if term.has_call()
+            && !matches!(term, Filter::Not(inner) if matches!(inner.as_ref(), Filter::Call(_)))
+        {
+            return None;
+        }
+        stages.push(term.render());
+    }
+    let cql = stages.join(separator);
+    let cql = if is_or {
+        format!("case {{ {cql} }}")
+    } else {
+        cql
+    };
+    let why = match transform {
+        Some((name, first)) => {
+            let side = if first { "after" } else { "before" };
+            format!("{name}() is a pipeline step. Put a | {side} {name}().")
+        }
+        None => problem.into(),
+    };
+    Some((cql, why))
 }
 
 /// The advice for the value of `field` at `value`, which begins with a slash.
@@ -1571,7 +2164,12 @@ pub(super) fn unequal(query: &str, stage: Range<usize>, name: &str, value: &str)
 }
 
 /// The advice for a call with more unnamed arguments than the function takes.
-pub(super) fn unnamed_arguments(spec: &Function, query: &str, call: &Call, typed: bool) -> String {
+pub(super) fn unnamed_arguments(
+    spec: &Function,
+    query: &str,
+    call: &Call,
+    typed: bool,
+) -> (String, bool) {
     let allowed = match spec.positional {
         [] => format!("Every argument of {}() needs its name.", spec.name),
         names => format!(
@@ -1580,8 +2178,16 @@ pub(super) fn unnamed_arguments(spec: &Function, query: &str, call: &Call, typed
             names.join(" and ")
         ),
     };
+    let mut unnamed = call.args.iter().filter(|arg| arg.name.is_none());
+    if spec.name == "round" && unnamed.next().is_some_and(|arg| calculated(&arg.value)) {
+        let form = r#"x := a / b | x := format("%.2f", field=x)"#;
+        let message = format!(
+            "round() gives a whole number. For decimal places, write a form such as {form}."
+        );
+        return (message, true);
+    }
     if let Some(own) = named_arguments(spec, query, call).filter(|own| passes(own)) {
-        return format!("{allowed} Write {own}.");
+        return (format!("{allowed} Write {own}."), true);
     }
     if let Some((name, "F" | "A")) = spec.unnamed_list()
         && call
@@ -1595,13 +2201,14 @@ pub(super) fn unnamed_arguments(spec: &Function, query: &str, call: &Call, typed
                     && (index == 0 || list_option(spec, value, &BTreeSet::new(), false).is_none()))
             })
     {
-        return if typed {
+        let message = if typed {
             format!("{allowed} Pass {name} as one array in a typed plan.")
         } else {
             format!("{allowed} Pass {name} as one bracketed list.")
         };
+        return (message, false);
     }
-    format!("{allowed}{}", other_arguments(spec))
+    (format!("{allowed}{}", other_arguments(spec)), false)
 }
 
 fn other_arguments(spec: &Function) -> String {
@@ -1964,19 +2571,617 @@ pub(super) fn unknown_argument(
             format!("rename(field={}, as={})", field(name), arg.value.render()),
             "rename(field=a, as=b)",
         ),
-        "if" | "test" => {
-            let own = text.replacen(&format!("{name}="), &format!("{name} == "), 1);
-            let general = if spec.name == "test" {
-                "test(a == 5)"
-            } else {
-                "if(a == 5, then=1, else=0)"
-            };
-            let cql = example(own, general);
-            return Some(format!(" To compare, write == instead of =, as in {cql}."));
-        }
         _ => return None,
     };
     Some(format!(" Write {}.", passing(own, general)))
+}
+
+// The replacement name also accounts for a required argument the original call omitted.
+pub(super) fn argument_repair(
+    spec: &Function,
+    query: &str,
+    call: &Call,
+    name: &str,
+    stage: Option<(usize, usize)>,
+) -> Option<(String, Vec<&'static str>)> {
+    let mut corrected = call.clone();
+    remove_implicit_alias(query, &mut corrected);
+    let outputs = move_output_names(spec, &mut corrected);
+    if matches!(spec.name, "if" | "test") {
+        let i = corrected
+            .args
+            .iter()
+            .position(|a| a.name.as_deref() == Some(name))?;
+        let arg = &mut corrected.args[i];
+        let wildcard = spec.name == "if"
+            && matches!(&arg.value, Value::String(pattern) if pattern.contains('*'));
+        let condition = if wildcard {
+            format!(
+                "wildcard(field={}, pattern={})",
+                field(name),
+                arg.value.render()
+            )
+        } else {
+            format!("{} == {}", field(name), arg.value.render())
+        };
+        arg.name = None;
+        arg.value = Value::Word(condition);
+        if spec.name == "if"
+            && i == 0
+            && corrected.args.len() == 3
+            && corrected.args[1..].iter().all(|a| a.name.is_none())
+        {
+            corrected.args[1].name = Some("then".into());
+            corrected.args[2].name = Some("else".into());
+        }
+        if wildcard {
+            return Some(if let Some(cql) = wildcard_case(query, stage, &corrected) {
+                (
+                    format!("To match a wildcard pattern, use a case step. Write {cql}."),
+                    vec!["condition"],
+                )
+            } else {
+                (r#"Use wildcard() in a case branch. For example, case { wildcard(field=path, pattern="*.txt") | result := 1; * | result := 0 }."#.into(), Vec::new())
+            });
+        }
+        let cql = corrected.render();
+        let rule = "To compare, write == instead of =.";
+        if passes(&cql) {
+            let argument = if spec.name == "if" {
+                "condition"
+            } else {
+                "expression"
+            };
+            return Some((format!("{rule} Write {cql}."), vec![argument]));
+        }
+        let example = match spec.name {
+            "if" => "if(a == 5, then=1, else=0)",
+            _ => "test(a == 5)",
+        };
+        return Some((format!("{rule} For example, {example}."), Vec::new()));
+    }
+    let mut renames = Vec::new();
+    let mut borrowed = false;
+    for arg in &mut corrected.args {
+        let Some(old) = arg.name.as_deref() else {
+            continue;
+        };
+        if spec.argument_kind(old).is_some() {
+            continue;
+        }
+        let next = match (spec.name, old) {
+            ("join", "on") => "field",
+            ("join", "type") => "mode",
+            ("array:eval", "as") => "asArray",
+            ("correlate", "field") => "globalConstraints",
+            ("match" | "matchAsArray", "rows") => "nrows",
+            ("in" | "match" | "matchAsArray", "case") => {
+                let Some(sensitive) = arg.value.boolean() else {
+                    return Some((
+                        "The argument is ignoreCase. Use true for case-insensitive matching."
+                            .into(),
+                        Vec::new(),
+                    ));
+                };
+                arg.value = Value::Bool(!sensitive);
+                "ignoreCase"
+            }
+            _ => {
+                if let Some(next) = borrowed_argument(spec, old, &mut arg.value) {
+                    borrowed = true;
+                    next
+                } else {
+                    abbreviated_argument(spec, old)?
+                }
+            }
+        };
+        if spec.name == "correlate" && !matches!(arg.value, Value::Array(_)) {
+            arg.value = Value::Array(vec![arg.value.clone()]);
+        }
+        renames.push((old.to_owned(), next, arg.value.render()));
+        arg.name = Some(next.into());
+    }
+    let cql = corrected.render();
+    let probe = |form: &str| if borrowed { ready(form) } else { passes(form) };
+    let assignment = stage
+        .filter(|(_, end)| *end == call.end)
+        .and_then(|(start, _)| query.get(start..call.start))
+        .filter(|prefix| prefix.trim_end().ends_with(":="));
+    let accepted = assignment
+        .map_or_else(|| probe(&cql), |prefix| probe(&format!("{prefix}{cql}")))
+        || spec.name == "match" && query.len() <= LONGEST && {
+            query
+                .get(..call.start)
+                .zip(query.get(call.end..))
+                .is_some_and(|(before, after)| probe(&format!("{before}{cql}{after}")))
+        };
+    if outputs > 0 {
+        let general = if spec.name == "groupBy" {
+            "groupBy(user, function=count(as=n))".into()
+        } else {
+            format!("{}(function=count(as=n))", spec.name)
+        };
+        let form = if accepted {
+            cql
+        } else {
+            format!("{SUCH}{general}")
+        };
+        let repaired = renames.into_iter().map(|(_, name, _)| name);
+        let target = aggregate_argument(spec)?;
+        return Some((
+            format!("{OUTPUT_NAME} Write {form}."),
+            repaired.chain(vec![target; outputs]).collect(),
+        ));
+    }
+    if !accepted {
+        return None;
+    }
+    let message = match renames.as_slice() {
+        [(old, next, value)] => format!(
+            "{}() has no '{old}' argument. Write {next}={value} instead of {old}=.",
+            spec.name
+        ),
+        [_, _, ..] => format!(
+            "These arguments have other names in {}(). Write {cql}.",
+            spec.name
+        ),
+        [] => return None,
+    };
+    Some((
+        message,
+        renames.into_iter().map(|(_, name, _)| name).collect(),
+    ))
+}
+
+/// Moves the output names of `groupBy(user, n=count())` into the aggregates and counts them.
+fn move_output_names(spec: &Function, call: &mut Call) -> usize {
+    let Some(target) = aggregate_argument(spec) else {
+        return 0;
+    };
+    let mut outputs = Vec::new();
+    call.args.retain_mut(|arg| {
+        let Some(name) = arg.name.as_deref() else {
+            return true;
+        };
+        let Value::Call(aggregates) = &mut arg.value else {
+            return true;
+        };
+        let known = catalog::function(&aggregates.name);
+        if spec.argument_kind(name).is_some()
+            || borrowed_argument(spec, name, &mut Value::Bool(true)) == Some(target)
+            || known.is_some_and(|spec| spec.effect != Effect::Aggregate)
+            || aggregates
+                .args
+                .iter()
+                .any(|arg| arg.name.as_deref() == Some("as"))
+        {
+            return true;
+        }
+        aggregates.args.push(Arg {
+            name: Some("as".into()),
+            value: Value::Word(field(name)),
+        });
+        outputs.push(arg.value.clone());
+        false
+    });
+    let count = outputs.len();
+    let value = match count {
+        0 => return 0,
+        1 => outputs.remove(0),
+        _ => Value::Array(outputs),
+    };
+    let name = (!spec.positional.contains(&target)).then(|| target.to_owned());
+    call.args.push(Arg { name, value });
+    count
+}
+
+fn normalized_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| *c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn borrowed_argument(spec: &Function, name: &str, value: &mut Value) -> Option<&'static str> {
+    let name = normalized_name(name);
+    let key = match (spec.name, name.as_str()) {
+        ("correlate", "on" | "by" | "key" | "keys" | "join") => "globalConstraints",
+        ("timeChart", "by" | "on" | "key" | "keys" | "group" | "fields" | "field") => "series",
+        (
+            "groupBy" | "sort" | "top" | "join" | "match" | "count" | "bucket",
+            "by" | "on" | "key" | "keys" | "group" | "fields",
+        ) => "field",
+        (
+            "head" | "tail" | "top" | "sort" | "table" | "groupBy",
+            "n" | "num" | "count" | "rows" | "size" | "max",
+        ) => "limit",
+        ("timeChart" | "bucket", "interval" | "bin" | "step" | "period" | "every" | "window") => {
+            "span"
+        }
+        ("table" | "select" | "drop", "columns" | "cols" | "field") => "fields",
+        ("match" | "readFile", "table" | "lookup" | "path" | "name") => "file",
+        ("splitString", "sep" | "delim" | "delimiter") => "by",
+        ("collect" | "concatArray", "sep" | "delim" | "delimiter") => "separator",
+        (_, "agg" | "aggregate" | "aggregates" | "metrics" | "func" | "functions") => "function",
+        (_, "p" | "percentile" | "quantile" | "quantiles" | "q") => "percentiles",
+        (_, "alias" | "name" | "output" | "out" | "into") => "as",
+        (_, "tz" | "timezone" | "zone") => "timezone",
+        (_, "caseinsensitive" | "ignorecase" | "nocase") => "ignoreCase",
+        (_, "desc" | "asc" | "ascending" | "descending") => {
+            spec.argument_kind("order")?;
+            let Value::Bool(enabled) = value else {
+                return None;
+            };
+            let descending = matches!(name.as_str(), "desc" | "descending");
+            *value = Value::Word(
+                if descending == *enabled {
+                    "desc"
+                } else {
+                    "asc"
+                }
+                .into(),
+            );
+            "order"
+        }
+        _ => return None,
+    };
+    spec.argument_kind(key).map(|_| key)
+}
+
+fn wildcard_case(query: &str, stage: Option<(usize, usize)>, corrected: &Call) -> Option<String> {
+    let (start, end) = stage?;
+    if corrected.end != end {
+        return None;
+    }
+    let prefix = query.get(start..corrected.start)?.trim_end();
+    let resolved = catalog::resolve(corrected)?;
+    if !resolved.diagnostics.is_empty() {
+        return None;
+    }
+    let alias = resolved.arguments.get("as");
+    let target = if prefix.is_empty() {
+        match alias {
+            Some(alias) => field(catalog::static_field_name(alias)?),
+            None => "_if".into(),
+        }
+    } else {
+        if alias.is_some() {
+            return None;
+        }
+        prefix.strip_suffix(":=")?.trim().to_owned()
+    };
+    let test = resolved.arguments.get("condition")?.render();
+    let yes = resolved.arguments.get("then")?.render();
+    let no = resolved.arguments.get("else")?.render();
+    let cql = format!("case {{ {test} | {target} := {yes}; * | {target} := {no} }}");
+    passes(&cql).then_some(cql)
+}
+
+fn abbreviated_argument(spec: &Function, name: &str) -> Option<&'static str> {
+    let needle = name.to_ascii_lowercase();
+    if needle.len() < 3 || needle == "case" {
+        return None;
+    }
+    let mut names = spec.arguments.iter().filter_map(|&(key, _)| {
+        let lower = key.to_ascii_lowercase();
+        let words = key
+            .char_indices()
+            .skip(1)
+            .filter_map(|(i, c)| c.is_ascii_uppercase().then_some(i));
+        let mut boundary = 0;
+        let whole_word = needle.len() >= 4
+            && words.chain([key.len()]).any(|end| {
+                let start = std::mem::replace(&mut boundary, end);
+                key[start..end].eq_ignore_ascii_case(&needle)
+            });
+        (lower.starts_with(&needle) || needle.starts_with(&lower) || whole_word).then_some(key)
+    });
+    let key = names.next()?;
+    names.next().is_none().then_some(key)
+}
+
+fn remove_implicit_alias(query: &str, call: &mut Call) {
+    if !call
+        .args
+        .last()
+        .is_some_and(|arg| arg.name.as_deref() == Some("as"))
+    {
+        return;
+    }
+    if let Some(pipeline) = query.get(call.start..call.end).and_then(parser::read_query)
+        && let [Step::Call(written)] = pipeline.steps.as_slice()
+        && written.args.len() + 1 == call.args.len()
+    {
+        call.args.pop();
+    }
+}
+
+pub(super) fn ordered_sequence(call: &Call, nested: bool) -> Option<String> {
+    let cql = format!("sort(@timestamp, order=asc, limit=max) | {}", call.render());
+    passes(&cql).then(|| if nested { format!("{{{cql}}}") } else { cql })
+}
+
+pub(super) fn sequence_list_repair(items: &[Value]) -> String {
+    let form = match items {
+        [Value::Call(a), Value::Call(b)] => {
+            let (sort, next) = if a.name.eq_ignore_ascii_case("sort") {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            if sort.name.eq_ignore_ascii_case("sort")
+                && catalog::function(&next.name)
+                    .is_some_and(|spec| super::validate::list_sequence(spec.name))
+            {
+                let mut sort = sort.clone();
+                for (name, value) in [("order", "asc"), ("limit", "max")] {
+                    if !sort.args.iter().any(|arg| {
+                        arg.name
+                            .as_deref()
+                            .is_some_and(|arg| arg == name || (name == "order" && arg == "reverse"))
+                    }) {
+                        sort.args.push(Arg {
+                            name: Some(name.into()),
+                            value: Value::Word(value.into()),
+                        });
+                    }
+                }
+                let pipeline = format!("{} | {}", sort.render(), next.render());
+                passes(&pipeline).then(|| format!("To sort first, write {{{pipeline}}}."))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let form = form.unwrap_or_else(|| {
+        let sequence = items.iter().find_map(|item| match item {
+            Value::Call(call) => catalog::function(&call.name)
+                .filter(|spec| super::validate::list_sequence(spec.name)),
+            _ => None,
+        });
+        sequence.map_or_else(
+            || "Put the ordering step before the sequence function in a pipeline in braces.".into(),
+            |spec| {
+                format!(
+                    "Put the ordering step before {}() in a pipeline in braces.",
+                    spec.name
+                )
+            },
+        )
+    });
+    format!("Functions in a list run side by side on the same events. {form}")
+}
+
+pub(super) fn array_name_repair(query: &str, call: &Call, name: &str) -> Option<String> {
+    let mut corrected = call.clone();
+    remove_implicit_alias(query, &mut corrected);
+    let array = corrected
+        .args
+        .iter_mut()
+        .find(|arg| matches!(arg.name.as_deref(), None | Some("array")))?;
+    array.value = Value::String(format!("{name}[]"));
+    let cql = corrected.render();
+    passes(&cql).then_some(cql)
+}
+
+pub(super) fn field_argument(spec: &Function, call: &Call, value: &Value) -> Option<String> {
+    if spec.name == "lower"
+        && let Value::Array(values) = value
+    {
+        if call.args.len() != 1 {
+            return Some(
+                "lower() takes one field. Use separate calls to lowercase several fields.".into(),
+            );
+        }
+        let mut steps = Vec::new();
+        for v in values {
+            let name = catalog::static_field_name(v)?;
+            steps.push(format!(
+                "lower({}, as={})",
+                field(name),
+                field(&format!("{name}_lower"))
+            ));
+        }
+        let cql = steps.join(" | ");
+        return passes(&cql).then(|| {
+            format!("lower() takes one field. To lowercase several fields, write {cql}.")
+        });
+    }
+    if spec.name != "groupBy" {
+        return None;
+    }
+    let [Value::Call(time)] = value.items() else {
+        return None;
+    };
+    let span = match (
+        time.name.to_ascii_lowercase().as_str(),
+        time.args.as_slice(),
+    ) {
+        ("bucket", [span]) if matches!(span.name.as_deref(), None | Some("span")) => span,
+        ("bin", [timestamp, span])
+            if timestamp.name.is_none() && timestamp.value.text() == Some("@timestamp") =>
+        {
+            span
+        }
+        _ => return None,
+    };
+    let span = span.value.text()?;
+    let functions = match call.args.as_slice() {
+        [_] => "count()".into(),
+        [_, functions] if functions.name.as_deref() == Some("function") => functions.value.render(),
+        _ => return None,
+    };
+    let cql = format!("bucket(span={span}, function={functions})");
+    passes(&cql).then(|| {
+        format!("groupBy() groups by fields. To group events into time buckets, write {cql}.")
+    })
+}
+
+pub(super) fn neighbor_repair(call: &Call, nested: bool, after_aggregate: bool) -> Option<String> {
+    let mut corrected = call.clone();
+    let mut changed = false;
+    let mut direction_changed = false;
+    for arg in &mut corrected.args {
+        match arg.name.as_deref() {
+            Some("field") => {
+                arg.name = Some("include".into());
+                changed = true;
+            }
+            Some("as") => {
+                arg.name = Some("prefix".into());
+                changed = true;
+            }
+            Some("direction") => {
+                let direction = match arg.value.text() {
+                    Some("previous") => "preceding",
+                    Some("next") => "succeeding",
+                    _ => continue,
+                };
+                arg.value = Value::Word(direction.into());
+                direction_changed = true;
+            }
+            _ => {}
+        }
+    }
+    if !changed {
+        return None;
+    }
+    if corrected
+        .args
+        .first()
+        .is_some_and(|a| a.name.as_deref() == Some("include"))
+    {
+        corrected.args[0].name = None;
+    }
+    let ordered_form = ordered_sequence(&corrected, nested)?;
+    let prefix = corrected
+        .args
+        .iter()
+        .find(|a| a.name.as_deref() == Some("prefix"))
+        .and_then(|a| a.value.text());
+    let input = corrected
+        .args
+        .iter()
+        .find(|a| matches!(a.name.as_deref(), None | Some("include")))
+        .and_then(|a| a.value.text());
+    let output = prefix.zip(input).map_or_else(
+        || "neighbor() names results with a prefix.".into(),
+        |(prefix, input)| format!("neighbor() names the result {prefix}.{input}."),
+    );
+    let direction = if direction_changed {
+        " Use preceding or succeeding for direction."
+    } else {
+        ""
+    };
+    if after_aggregate {
+        Some(format!(
+            "{output}{direction} Use include for the fields and prefix for their new names. Sort by the field that orders the rows."
+        ))
+    } else {
+        Some(format!("{output}{direction} Write {ordered_form}."))
+    }
+}
+
+pub(super) fn conditional_aggregate(
+    query: &str,
+    call: &Call,
+    condition: &Arg,
+    nested: bool,
+    assigned: Option<&str>,
+) -> Option<String> {
+    let mut aggregate = call.clone();
+    remove_implicit_alias(query, &mut aggregate);
+    if assigned.is_some()
+        && aggregate
+            .args
+            .iter()
+            .any(|a| a.name.as_deref() == Some("as"))
+    {
+        return None;
+    }
+    let at = call
+        .args
+        .iter()
+        .position(|arg| std::ptr::eq(arg, condition))?;
+    aggregate.args.remove(at);
+    if !call.name.eq_ignore_ascii_case("count")
+        && aggregate
+            .args
+            .iter()
+            .any(|arg| arg.name.as_deref() != Some("as"))
+    {
+        return None;
+    }
+    aggregate.name = "count".into();
+    let literal = |value: &Value| match value {
+        Value::Number(_) | Value::Bool(_) => true,
+        Value::String(s) => !s.contains('*'),
+        _ => false,
+    };
+    let filter = match (condition.name.as_deref(), &condition.value) {
+        (
+            None | Some("field"),
+            Value::Binary {
+                left, op, right, ..
+            },
+        ) if comparison_operator(op) => {
+            let comparison = if matches!(left.as_ref(), Value::Word(_)) && literal(right) {
+                Some((left.text()?, op.as_str(), right.as_ref()))
+            } else if matches!(right.as_ref(), Value::Word(_))
+                && matches!(left.as_ref(), Value::Number(_))
+            {
+                let reversed = match op.as_str() {
+                    "<" => ">",
+                    ">" => "<",
+                    "<=" => ">=",
+                    ">=" => "<=",
+                    other => other,
+                };
+                Some((right.text()?, reversed, left.as_ref()))
+            } else {
+                None
+            };
+            comparison.map_or_else(
+                || format!("test({})", condition.value.render()),
+                |(name, op, value)| {
+                    let op = if op == "==" { "=" } else { op };
+                    format!("{}{op}{}", field(name), value.render())
+                },
+            )
+        }
+        (Some(name), value) if literal(value) || matches!(value, Value::String(_)) => {
+            format!("{}={}", field(name), value.render())
+        }
+        (None | Some("field"), Value::Call(predicate))
+            if catalog::resolve(predicate)
+                .is_some_and(|r| r.function.resolved_effect(&r.arguments) == Effect::Filter) =>
+        {
+            predicate.render()
+        }
+        _ => return None,
+    };
+    let target = assigned.map_or_else(String::new, |name| format!("{name} := "));
+    let pipeline = format!("{filter} | {target}{}", aggregate.render());
+    let (cql, check) = if nested {
+        (
+            format!("{{{pipeline}}}"),
+            format!("stats(function={{{pipeline}}})"),
+        )
+    } else {
+        (pipeline.clone(), pipeline)
+    };
+    passes(&check).then(|| {
+        if assigned.is_some() {
+            format!("To count matching events, replace the assignment with {cql}.")
+        } else {
+            format!("To count matching events, write {cql}.")
+        }
+    })
+}
+
+pub(super) fn comparison_operator(op: &str) -> bool {
+    matches!(op, "==" | "!=" | ">" | ">=" | "<" | "<=")
 }
 
 /// `sort(-_count)`, `sort(desc(_count))`
@@ -2002,16 +3207,78 @@ fn counterpart(name: &str, scalar: bool) -> Option<(&'static str, &'static str)>
     Some(match name {
         "tolower" | "lcase" => ("lower({0})", "lower(a)"),
         "toupper" | "ucase" => ("upper({0})", "upper(a)"),
-        "strlen" | "len" => ("length({0})", "length(a)"),
-        "substr" | "substring" => ("", "text:substring(a, begin=0, end=5)"),
+        "strlen" | "len" | "charlength" => ("length({0})", "length(a)"),
+        "substr" | "substring" | "mid" | "left" | "right" => {
+            ("", "text:substring(a, begin=2, end=5)")
+        }
+        "ltrim" => ("text:trim({0}, mode=start)", "text:trim(a, mode=start)"),
+        "rtrim" => ("text:trim({0}, mode=end)", "text:trim(a, mode=end)"),
         "strftime" => ("", "formatTime(\"%H:%M\", field=@timestamp, as=time)"),
-        "strptime" | "todatetime" => ("", "parseTimestamp(\"yyyy-MM-dd\", field=a)"),
-        "dcount" | "dc" => ("count({0}, distinct=true)", "count(a, distinct=true)"),
+        "strptime" | "totimestamp" | "todatetime" | "dateparse" => (
+            "",
+            "parseTimestamp(\"yyyy-MM-dd\", field=a, timezone=\"UTC\")",
+        ),
+        "dateformat" | "formatdatetime" => {
+            ("", "formatTime(\"%Y-%m-%d\", field=a, as=formatted_time)")
+        }
+        "nvl" | "ifnull" | "fillnull" => ("", "coalesce([a, b])"),
+        "regexpreplace" | "regexreplace" => ("", "replace(\"quay\", with=\"pier\", field=a)"),
+        "splitpart" => ("", "splitString(a, by=\",\", index=0)"),
+        "base64decode" => ("base64Decode({0})", "base64Decode(a)"),
+        "urldecode" => ("urlDecode({0})", "urlDecode(a)"),
+        "currenttimestamp" | "getdate" => ("now()", "now()"),
+        "unixtimestamp" => ("", "clock := now() / 1000 | clock := math:floor(clock)"),
+        "datediff" => ("", "elapsed := end - start"),
+        "dateadd" => ("", "later := start + 3600000"),
         "iff" | "iif" => ("if({0}, then={1}, else={2})", "if(a > 5, then=1, else=0)"),
         "strcat" => ("", "format(\"%s%s\", field=[a, b])"),
         "ago" => ("", "test(@timestamp > now() - 3600000)"),
         _ if scalar => return None,
+        "countdistinct"
+        | "distinctcount"
+        | "approxcountdistinct"
+        | "dcount"
+        | "dc"
+        | "estdc"
+        | "uniq"
+        | "nunique" => ("", "count(a, distinct=true)"),
+        "distinct" | "unique" => ("", "groupBy(a, function=[], limit=max)"),
+        "last" | "latest" | "lastvalue" => ("selectLast({0})", "selectLast(a)"),
+        "first" | "earliest" | "firstvalue" => (
+            "selectFromMin(field=@timestamp, include=[{0}])",
+            "selectFromMin(field=@timestamp, include=[a])",
+        ),
+        "argmax" => (
+            "selectFromMax(field={0}, include=[{1}])",
+            "selectFromMax(field=t, include=[a])",
+        ),
+        "argmin" => (
+            "selectFromMin(field={0}, include=[{1}])",
+            "selectFromMin(field=t, include=[a])",
+        ),
+        "maxby" => (
+            "selectFromMax(field={1}, include=[{0}])",
+            "selectFromMax(field=t, include=[a])",
+        ),
+        "minby" => (
+            "selectFromMin(field={1}, include=[{0}])",
+            "selectFromMin(field=t, include=[a])",
+        ),
+        "makeset" | "collectset" => ("", "collect(a)"),
+        "makelist" | "collectlist" | "arrayagg" | "groupconcat" | "stringagg" | "listagg" => {
+            ("", "collect(a)")
+        }
+        "p50" => ("", "percentile(a, percentiles=[50])"),
+        "p90" => ("", "percentile(a, percentiles=[90])"),
+        "p95" | "perc95" | "percentile95" | "quantile" | "approxpercentile" | "approxquantile" => {
+            ("", "percentile(a, percentiles=[95])")
+        }
+        "p99" => ("", "percentile(a, percentiles=[99])"),
         "isnull" => ("not {0}=*", "not a=*"),
+        "zn" => (
+            "default(field={0}, value=\"0\")",
+            "default(field=a, value=\"0\")",
+        ),
         "isnotnull" => ("{0}=*", "a=*"),
         "isempty" => ("(not {0}=* or {0}=\"\")", "(not a=* or a=\"\")"),
         "isnotempty" => ("({0}=* {0}!=\"\")", "(a=* a!=\"\")"),
@@ -2019,7 +3286,11 @@ fn counterpart(name: &str, scalar: bool) -> Option<(&'static str, &'static str)>
             "cidr({1}, subnet={0})",
             "cidr(src_ip, subnet=\"10.0.0.0/8\")",
         ),
-        "ipv4_is_private" => (
+        "ipv4isinrange" => (
+            "cidr({0}, subnet={1})",
+            "cidr(address, subnet=\"192.0.2.0/24\")",
+        ),
+        "ipv4isprivate" => (
             "cidr({0}, subnet=[\"10.0.0.0/8\", \"172.16.0.0/12\", \"192.168.0.0/16\"])",
             "cidr(src_ip, subnet=[\"10.0.0.0/8\", \"172.16.0.0/12\", \"192.168.0.0/16\"])",
         ),
@@ -2031,20 +3302,1052 @@ fn counterpart(name: &str, scalar: bool) -> Option<(&'static str, &'static str)>
         "where" => ("{0}", "a>5"),
         "case" => ("", "case { a>5 | x := \"x\"; * | x := \"y\" }"),
         "mvexpand" => ("split({0})", "split(a)"),
+        "unnest" | "explode" => ("split({0})", "split(a)"),
+        "endswith" | "startswith" | "contains" | "like" => ("", "a=\"*pier*\""),
+        "matches" | "regexplike" | "regexmatch" => {
+            ("regex({1}, field={0})", "regex(\"pier.*\", field=a)")
+        }
+        "regexpextract" => ("", "regex(\"(?<code>[0-9]+)\", field=a, strict=false)"),
+        "datetrunc" | "startofday" | "startofhour" | "floortime" => {
+            ("", "bucket(span=1h, function=count())")
+        }
+        "transaction" => ("", "groupBy(a, function=session(maxpause=15m, count()))"),
+        "lag" | "prev" => (
+            "",
+            "sort(@timestamp, order=asc, limit=max) | neighbor(a, direction=preceding)",
+        ),
+        "lead" => (
+            "",
+            "sort(@timestamp, order=asc, limit=max) | neighbor(a, direction=succeeding)",
+        ),
+        "runningsum" => (
+            "",
+            "sort(@timestamp, order=asc, limit=max) | accumulate(sum(a))",
+        ),
+        "topk" | "topn" => ("", "top(a, limit=5)"),
+        "rare" => (
+            "",
+            "groupBy(a, limit=max) | sort(_count, order=asc, limit=5)",
+        ),
         "rex" | "extract" => ("", "regex(\"id=(?<id>[0-9]+)\", field=a)"),
         "countif" => ("", "a>5 | count()"),
         "sumif" => ("", "a>5 | sum(b)"),
+        "avgif" => ("", "a>5 | avg(b)"),
         _ => return None,
     })
 }
 
 pub(super) fn is_foreign_function(name: &str) -> bool {
-    counterpart(&name.to_ascii_lowercase(), false).is_some()
+    counterpart(&normalized_name(name), false).is_some()
+}
+
+pub(super) fn foreign_repair(
+    query: &str,
+    call: &Call,
+    scalar: bool,
+    nested: bool,
+    assigned: Option<&str>,
+) -> Option<String> {
+    let (_, raw) = query.get(call.start..call.end)?.split_once('(')?;
+    let raw = raw.strip_suffix(')')?;
+    let mut args = parts(raw);
+    let name = normalized_name(&call.name);
+    let mut without_alias = call.clone();
+    let mut alias = None;
+    if matches!(
+        name.as_str(),
+        "median"
+            | "countdistinct"
+            | "distinctcount"
+            | "approxcountdistinct"
+            | "dcount"
+            | "dc"
+            | "estdc"
+            | "uniq"
+            | "nunique"
+            | "countif"
+            | "sumif"
+            | "avgif"
+            | "p50"
+            | "p90"
+            | "p95"
+            | "p99"
+            | "perc95"
+            | "percentile95"
+            | "quantile"
+            | "approxquantile"
+            | "approxpercentile"
+            | "makeset"
+            | "collectset"
+            | "unique"
+            | "distinct"
+            | "dedup"
+            | "last"
+            | "lastvalue"
+            | "strptime"
+            | "totimestamp"
+            | "todatetime"
+            | "dateparse"
+            | "strftime"
+            | "dateformat"
+            | "formatdatetime"
+            | "splitpart"
+            | "regexpreplace"
+            | "regexreplace"
+            | "base64decode"
+            | "urldecode"
+            | "latest"
+            | "values"
+            | "list"
+            | "mean"
+            | "variance"
+            | "indexof"
+            | "text:indexof"
+            | "strpos"
+            | "instr"
+            | "position"
+            | "array:join"
+            | "mvjoin"
+            | "levenshtein"
+            | "editdistance"
+            | "geodistance"
+            | "geo:distance"
+            | "haversine"
+            | "entropy"
+    ) && let Some(index) = call
+        .args
+        .iter()
+        .position(|arg| arg.name.as_deref() == Some("as"))
+    {
+        if assigned.is_some() || args.len() != call.args.len() {
+            return None;
+        }
+        args.remove(index);
+        alias = Some(without_alias.args.remove(index).value.render());
+    }
+    let output = |default: &str| {
+        alias
+            .as_deref()
+            .or_else(|| (!scalar && !default.is_empty()).then_some(default))
+            .map_or_else(String::new, |name| format!(", as={name}"))
+    };
+    let (cql, why) = match (name.as_str(), args.as_slice()) {
+        ("median", [input]) => (
+            format!("percentile({input}, percentiles=[50]{})", output("")),
+            "Use the 50th percentile for the median.",
+        ),
+        (
+            "countdistinct"
+            | "distinctcount"
+            | "approxcountdistinct"
+            | "dcount"
+            | "dc"
+            | "estdc"
+            | "uniq"
+            | "nunique",
+            [input],
+        ) if !scalar => (
+            format!("count({input}, distinct=true{})", output("")),
+            "count() takes a distinct option.",
+        ),
+        (
+            "values" | "list" | "makeset" | "collectset" | "dedup" | "distinct" | "unique",
+            [input],
+        ) if !scalar && (nested || !matches!(name.as_str(), "dedup" | "distinct" | "unique")) => {
+            let collect = format!("collect({input})");
+            let cql = if let Some(alias) = &alias {
+                let input = catalog::static_field_name(&without_alias.args.first()?.value)?;
+                let pipeline = format!("{collect} | rename(field={}, as={alias})", field(input));
+                if nested {
+                    format!("{{{pipeline}}}")
+                } else {
+                    pipeline
+                }
+            } else {
+                collect
+            };
+            let explanation = if matches!(name.as_str(), "dedup" | "distinct" | "unique") {
+                "Use collect() for distinct values. For their number, use count() with distinct=true."
+            } else {
+                "Use collect() to gather field values."
+            };
+            (cql, explanation)
+        }
+        ("mean", [input]) => (
+            format!("avg({input}{})", output("")),
+            "Use avg() to calculate the mean.",
+        ),
+        ("variance", [input]) if !scalar || assigned.is_some() => {
+            let field_name = catalog::static_field_name(&without_alias.args.first()?.value)?;
+            let result = if let Some(assignment) = assigned {
+                assignment.to_owned()
+            } else if let Some(index) = call
+                .args
+                .iter()
+                .position(|a| a.name.as_deref() == Some("as"))
+            {
+                catalog::static_field_name(&call.args[index].value)?.to_owned()
+            } else {
+                format!("{field_name}_variance")
+            };
+            if !bare_field(&result) {
+                return None;
+            }
+            let pipeline =
+                format!("stdDev({input}, as={result}) | {result} := {result} * {result}");
+            let cql = if nested {
+                format!("{{{pipeline}}}")
+            } else {
+                pipeline
+            };
+            let probe = if nested {
+                format!("stats(function={cql})")
+            } else {
+                cql.clone()
+            };
+            return passes(&probe).then(|| {
+                let target = if assigned.is_some() {
+                    "Replace the assignment with"
+                } else {
+                    "Write"
+                };
+                format!("Variance is the square of the standard deviation. {target} {cql}.")
+            });
+        }
+        ("contains" | "startswith" | "endswith", [input, _]) if !scalar && !nested => {
+            let Value::String(text) = &call.args.get(1)?.value else {
+                return None;
+            };
+            if catalog::static_field_name(&call.args.first()?.value)
+                .is_some_and(|name| name.ends_with("[]"))
+            {
+                if name != "contains" {
+                    return None;
+                }
+                let cql = format!("array:contains({input}, value={})", quote(text));
+                return passes(&cql).then(|| format!("To match a whole element, write {cql}."));
+            }
+            if text.contains(['*', '?', '\\']) {
+                return None;
+            }
+            let prefix = if name == "startswith" { "" } else { "*" };
+            let suffix = if name == "endswith" { "" } else { "*" };
+            (
+                format!("{input}={}", quote(&format!("{prefix}{text}{suffix}"))),
+                "Use a wildcard to match part of a field.",
+            )
+        }
+        ("dedup", [input]) if !scalar && !nested && alias.is_none() => (
+            format!("groupBy({input}, function=tail(1), limit=max)"),
+            "To keep the last event for each key, group by the key.",
+        ),
+        ("distinct" | "unique", [input]) if !scalar && !nested && alias.is_none() => (
+            format!("groupBy({input}, function=[], limit=max)"),
+            "Group by the field to return each value once.",
+        ),
+        ("last" | "latest" | "lastvalue", [input]) if !scalar => (
+            format!("selectLast({input}{})", output("")),
+            "Use selectLast() to select the latest value.",
+        ),
+        ("countif" | "sumif" | "avgif", _) if !scalar || assigned.is_some() => {
+            return foreign_conditional(
+                query,
+                &without_alias,
+                &name,
+                alias.as_deref(),
+                nested,
+                assigned,
+            );
+        }
+        ("p50" | "p90" | "p95" | "p99" | "perc95" | "percentile95", [input]) if !scalar => {
+            let number = name.trim_start_matches(|ch: char| ch.is_ascii_alphabetic());
+            (
+                format!("percentile({input}, percentiles=[{number}]{})", output("")),
+                "Use percentile() with the requested percentage.",
+            )
+        }
+        ("quantile" | "approxquantile" | "approxpercentile", [input, fraction]) if !scalar => {
+            let percentile = fraction_to_percentile(fraction)?;
+            (
+                format!(
+                    "percentile({input}, percentiles=[{percentile}]{})",
+                    output("")
+                ),
+                "percentile() takes a percentage from 0 to 100.",
+            )
+        }
+        ("nvl" | "ifnull" | "isnull" | "fillnull", [input, _]) => {
+            let value = &call.args.get(1)?.value;
+            match value {
+                Value::Word(_) => (
+                    format!("coalesce([{input}, {}])", value.render()),
+                    "Use coalesce() to choose the first field with a value.",
+                ),
+                Value::String(_) | Value::Bool(_) | Value::Number(_) if !scalar && !nested => (
+                    format!(
+                        "default(field={input}, value={})",
+                        quote(&value.string_value()?)
+                    ),
+                    "Use default() to fill a missing field with a literal.",
+                ),
+                _ => return None,
+            }
+        }
+        ("nvl" | "ifnull" | "isnull" | "fillnull", _) => return None,
+        ("tostring" | "tonumber" | "toint" | "cast", _) => {
+            return Some("Fields hold text. Numeric text can be used directly in arithmetic. Use round() if you need to round a number.".into());
+        }
+        ("left", [input, length])
+        | ("substr" | "substring" | "mid", [input, "0" | "1", length]) => {
+            let length = length.parse::<u32>().ok().filter(|length| *length > 0)?;
+            if (!scalar || assigned.is_some())
+                && let Some(name) = catalog::static_field_name(&call.args[0].value)
+            {
+                (
+                    format!("format(\"%.{length}s\", field={})", field(name)),
+                    "format() shortens long texts and keeps short ones.",
+                )
+            } else {
+                (
+                    format!("text:substring({input}, end={length})"),
+                    "text:substring() gives no result for a text shorter than end.",
+                )
+            }
+        }
+        ("right", [input, length]) | ("substr" | "substring" | "mid", [input, length])
+            if name == "right" || length.starts_with('-') =>
+        {
+            let length = length.trim_start_matches('-').parse::<u32>().ok()?;
+            if length == 0 {
+                return None;
+            }
+            (
+                format!("text:substring({input}, begin=text:length({input}) - {length})"),
+                "text:substring() counts from the start of the text.",
+            )
+        }
+        ("substr" | "substring" | "mid", [input, begin] | [input, begin, _]) => {
+            let begin = begin.parse::<u32>().ok()?.checked_sub(1)?;
+            let end = match args.get(2) {
+                Some(length) => {
+                    format!(", end={}", begin.checked_add(length.parse::<u32>().ok()?)?)
+                }
+                None => String::new(),
+            };
+            (
+                format!("text:substring({input}, begin={begin}{end})"),
+                if end.is_empty() {
+                    "text:substring() uses zero-based positions."
+                } else {
+                    "text:substring() uses zero-based positions, excludes the end position and gives no result for a text shorter than end."
+                },
+            )
+        }
+        ("like", [input, _]) if !scalar && !nested => {
+            let Value::String(pattern) = &call.args[1].value else {
+                return None;
+            };
+            if pattern.contains(['*', '?', '_', '\\']) {
+                return None;
+            }
+            (
+                format!("{input}={}", quote(&pattern.replace('%', "*"))),
+                "A CQL wildcard uses * to match any stretch of text.",
+            )
+        }
+        ("strptime" | "totimestamp" | "todatetime" | "dateparse", [input, _]) => {
+            let Value::String(pattern) = &without_alias.args[1].value else {
+                return None;
+            };
+            let pattern = match pattern.as_str() {
+                "%Y-%m-%d" | "yyyy-MM-dd" => "yyyy-MM-dd",
+                "%Y-%m-%d %H:%M:%S" | "yyyy-MM-dd HH:mm:ss" => "yyyy-MM-dd HH:mm:ss",
+                _ => return None,
+            };
+            (
+                format!(
+                    "parseTimestamp({}, field={input}, timezone=\"UTC\"{})",
+                    quote(pattern),
+                    output("parsed_time")
+                ),
+                "Parse a date string with its timestamp format, and name the time zone of the text.",
+            )
+        }
+        ("strftime" | "dateformat" | "formatdatetime", [input, _]) => {
+            let Value::String(pattern) = &without_alias.args[1].value else {
+                return None;
+            };
+            if !matches!(pattern.as_str(), "%Y-%m-%d" | "%Y-%m-%d %H:%M:%S" | "%H:%M") {
+                return None;
+            }
+            (
+                format!(
+                    "formatTime({}, field={input}{})",
+                    quote(pattern),
+                    output("formatted_time")
+                ),
+                "Use formatTime() to display an epoch timestamp.",
+            )
+        }
+        ("splitpart", [input, _, index]) => {
+            let Value::String(separator) = &without_alias.args[1].value else {
+                return None;
+            };
+            let index = index.parse::<u32>().ok()?.checked_sub(1)?;
+            if separator.is_empty() {
+                return None;
+            }
+            (
+                format!(
+                    "splitString({input}, by={}, index={index}{})",
+                    quote(&regex_literal_text(separator)),
+                    output("")
+                ),
+                "splitString() uses a zero-based index.",
+            )
+        }
+        ("regexpreplace" | "regexreplace", [input, pattern, _]) => {
+            let Value::String(replacement) = &without_alias.args[2].value else {
+                return None;
+            };
+            if replacement.contains(['$', '\\']) {
+                return None;
+            }
+            (
+                format!(
+                    "replace({pattern}, with={}, field={input}{})",
+                    quote(replacement),
+                    output("")
+                ),
+                "Use replace() with a regex and the replacement text.",
+            )
+        }
+        ("base64decode" | "urldecode", [input]) => {
+            let function = if name == "base64decode" {
+                "base64Decode"
+            } else {
+                "urlDecode"
+            };
+            (
+                format!("{function}({input}{})", output("")),
+                "Use the corresponding CQL decoder.",
+            )
+        }
+        ("unixtimestamp", []) if assigned.is_some() => {
+            let field = assigned?;
+            let form = format!("{field} := now() / 1000 | {field} := math:floor({field})");
+            return ready(&form).then(|| format!("now() returns epoch milliseconds. For whole seconds, replace the assignment with {form}."));
+        }
+        ("unnest" | "explode" | "mvexpand", _) if nested => return None,
+        ("lag" | "lead" | "prev" | "runningsum", [input]) if !scalar && !nested => {
+            let operation = if name == "runningsum" {
+                format!("accumulate(sum({input}))")
+            } else {
+                let direction = if name == "lead" {
+                    "succeeding"
+                } else {
+                    "preceding"
+                };
+                format!("neighbor({input}, direction={direction})")
+            };
+            let general = format!("sort(@timestamp, order=asc, limit=max) | {operation}");
+            return ready(&general).then(|| format!("Sort by the field that defines row order first. For timestamp order, write a form such as {general}."));
+        }
+        ("topk", [limit, input]) | ("topn", [input, limit])
+            if !scalar && !nested && limit.parse::<u32>().is_ok() =>
+        {
+            (
+                format!("top({input}, limit={limit})"),
+                "Use top() for the most frequent field values.",
+            )
+        }
+        ("rare", [input, limit]) if !scalar && !nested && limit.parse::<u32>().is_ok() => (
+            format!("groupBy({input}, limit=max) | sort(_count, order=asc, limit={limit})"),
+            "Count each value, then sort by the lowest counts.",
+        ),
+        ("concatws", [_, fields @ ..]) if !fields.is_empty() => {
+            let Value::String(separator) = &call.args.first()?.value else {
+                return None;
+            };
+            (
+                joined_fields(separator, fields.len(), &format!("[{}]", fields.join(", "))),
+                "format() can join fields with a separator.",
+            )
+        }
+        ("indexof" | "text:indexof" | "strpos" | "instr" | "position", [input, ch]) => (
+            format!("text:positionOf({input}, character={ch}{})", output("at")),
+            "Use text:positionOf() to find a character.",
+        ),
+        ("array:join" | "mvjoin", [_, _]) => (
+            array_join(&without_alias, &output("joined"))?,
+            "concatArray() takes the array name without brackets.",
+        ),
+        ("levenshtein" | "editdistance", [input, reference]) => (
+            format!(
+                "text:editDistance(target={input}, reference={reference}, maxDistance=3{})",
+                output("d")
+            ),
+            "Use text:editDistance() with a distance limit.",
+        ),
+        ("geodistance" | "geo:distance" | "haversine", [a, b, c, d]) => (
+            format!(
+                "geography:distance(lat1={a}, lon1={b}, lat2={c}, lon2={d}{})",
+                output("metres")
+            ),
+            "geography:distance() returns the distance in metres.",
+        ),
+        ("entropy", [input]) => (
+            format!("shannonEntropy({input}{})", output("e")),
+            "Use shannonEntropy() to measure text entropy.",
+        ),
+        ("round2", [input]) => (format!("round({input})"), "Use round() to round a field."),
+        ("greatest" | "least" | "math:max" | "math:min", [a, b]) if !nested => (
+            compare_fields(&name, a, b),
+            "Use if() to choose between two field values.",
+        ),
+        ("antijoin", [query, _]) if !scalar && !nested => (
+            format!(
+                "!join({}, {})",
+                query.strip_prefix("query=").unwrap_or(query),
+                args[1]
+            ),
+            "Negate join() to keep events without a match.",
+        ),
+        ("eventstats", _) if !scalar && !nested => {
+            let form = match event_total(call) {
+                Some(cql) => cql,
+                None if call
+                    .args
+                    .iter()
+                    .any(|arg| arg.name.as_deref() == Some("by")) =>
+                {
+                    format!("a form such as {TOTAL_PER_KEY}")
+                }
+                None => format!("a form such as {TOTAL}"),
+            };
+            return Some(format!("{EVERY_ROW} Write {form}."));
+        }
+        ("streamstats" | "windowstats", _) if !scalar && !nested => {
+            return Some("This function has no direct counterpart. For a running total, write sort(@timestamp, order=asc, limit=max) | accumulate(sum(value)).".into());
+        }
+        ("coalesceempty", [_, _, ..]) => (
+            format!("coalesce([{}], ignoreEmpty=true)", args.join(", ")),
+            "coalesce() can skip empty values.",
+        ),
+        ("array:reduce", [_, ..]) if !scalar => (
+            format!("array:reduceAll({raw})"),
+            "Use array:reduceAll() to aggregate array elements across events.",
+        ),
+        ("array:map", [_, ..]) if !scalar => (
+            format!("array:eval({raw})"),
+            "Use array:eval() to compute a value for each element.",
+        ),
+        _ => {
+            let qualified = catalog::qualified_function_name(&call.name)?;
+            (
+                format!("{qualified}({raw})"),
+                "This function needs its namespace.",
+            )
+        }
+    };
+    let probe = if scalar {
+        format!("result := {cql}")
+    } else if nested {
+        format!("stats(function={cql})")
+    } else {
+        cql.clone()
+    };
+    ready(&probe).then(|| format!("{why} Write {cql}."))
+}
+
+fn fraction_to_percentile(fraction: &str) -> Option<u32> {
+    match fraction {
+        "0" => Some(0),
+        "1" => Some(100),
+        _ => {
+            let fraction = fraction
+                .strip_prefix("0.")
+                .or_else(|| fraction.strip_prefix('.'))?;
+            let digits = fraction.trim_end_matches('0');
+            match digits.len() {
+                0 => Some(0),
+                1 => Some(digits.parse::<u32>().ok()? * 10),
+                2 => digits.parse().ok(),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn foreign_conditional(
+    query: &str,
+    call: &Call,
+    name: &str,
+    alias: Option<&str>,
+    nested: bool,
+    assigned: Option<&str>,
+) -> Option<String> {
+    let [field, condition] = call.args.as_slice() else {
+        if name == "avgif" {
+            return None;
+        }
+        let mut count = call.clone();
+        count.name = "count".into();
+        if let Some(alias) = alias {
+            count.args.push(Arg {
+                name: Some("as".into()),
+                value: Value::Word(alias.into()),
+            });
+        }
+        return conditional_aggregate(query, &count, count.args.first()?, nested, assigned);
+    };
+    let aggregate = match name {
+        "sumif" => "sum",
+        "avgif" => "avg",
+        _ => return None,
+    };
+    if field.name.is_some() || !matches!(condition.value, Value::Binary { .. }) {
+        return None;
+    }
+    let filter = match &condition.value {
+        Value::Binary {
+            left, op, right, ..
+        } if matches!(left.as_ref(), Value::Word(_))
+            && matches!(right.as_ref(), Value::Number(_) | Value::Bool(_)) =>
+        {
+            let op = if op == "==" { "=" } else { op };
+            format!("{}{op}{}", left.render(), right.render())
+        }
+        _ => format!("test({})", condition.value.render()),
+    };
+    let input = field.value.render();
+    let output = alias.map_or_else(String::new, |name| format!(", as={name}"));
+    let target = assigned.map_or_else(String::new, |name| format!("{name} := "));
+    let pipeline = format!("{filter} | {target}{aggregate}({input}{output})");
+    conditional_pipeline(pipeline, nested, assigned, "To aggregate matching events")
+}
+
+fn conditional_pipeline(
+    pipeline: String,
+    nested: bool,
+    assigned: Option<&str>,
+    description: &str,
+) -> Option<String> {
+    let (cql, probe) = if nested {
+        (
+            format!("{{{pipeline}}}"),
+            format!("stats(function={{{pipeline}}})"),
+        )
+    } else {
+        (pipeline.clone(), pipeline)
+    };
+    let action = if assigned.is_some() {
+        "replace the assignment with"
+    } else {
+        "write"
+    };
+    ready(&probe).then(|| format!("{description}, {action} {cql}."))
+}
+
+/// What to write for the first conversion of `format` that formatTime() does not have.
+pub(super) fn time_conversion(mut format: &str) -> Option<String> {
+    while let Some((_, rest)) = format.split_once('%') {
+        let letter = rest.trim_start_matches(|c: char| c.is_ascii_digit() || "-_#".contains(c));
+        let kind = *letter.as_bytes().first()?;
+        if letter.len() == rest.len()
+            && (kind == b'%' || super::validate::TIME_FORMAT_MODIFIERS.contains(&kind))
+        {
+            format = &rest[1..];
+            continue;
+        }
+        let advice = match kind {
+            b'u' => "Use time:dayOfWeek(), which returns 1 for Monday to 7 for Sunday.",
+            b'w' => {
+                "Use the remainder after dividing the result of time:dayOfWeek() by 7. Sunday is 0."
+            }
+            b'V' => "Use time:weekOfYear(), which returns the ISO week number.",
+            b'U' | b'W' => {
+                "CQL has no function for this week numbering. time:weekOfYear() gives the ISO week number, which uses a different convention."
+            }
+            b'f' | b'N' => "Write %L for milliseconds or %N for nanoseconds.",
+            b'P' => "Write %p for am or pm.",
+            b'x' => "Write %D for month/day/year or %F for year-month-day.",
+            b'X' => "Write %T for the time of day.",
+            b'd' | b'e' => "Write %e for the day without a leading zero.",
+            b'H' | b'k' => "Write %k for the hour without a leading zero.",
+            b'I' | b'l' => "Write %l for the 12-hour clock without a leading zero.",
+            b'm' => "Use time:month() for the month without a leading zero.",
+            _ => return None,
+        };
+        let written = &rest[..=rest.len() - letter.len()];
+        return Some(format!(
+            "formatTime() does not support %{written}. {advice}"
+        ));
+    }
+    None
+}
+
+pub(super) fn sunday_zero(
+    args: &std::collections::BTreeMap<String, &Value>,
+    assigned: Option<&str>,
+) -> Option<String> {
+    if args
+        .keys()
+        .any(|key| !matches!(key.as_str(), "format" | "field" | "timezone" | "as"))
+    {
+        return None;
+    }
+    let output = assigned.or_else(|| args.get("as").and_then(|value| value.text()))?;
+    let input = args
+        .get("field")
+        .map_or_else(|| "@timestamp".into(), |value| value.render());
+    let zone = args.get("timezone").map_or_else(String::new, |value| {
+        format!(", timezone={}", value.render())
+    });
+    Some(format!(
+        "{} := time:dayOfWeek({input}{zone}) % 7",
+        field(output)
+    ))
+}
+
+const EVERY_ROW: &str = "A list of functions returns every row together with a total.";
+const TOTAL: &str = "[sum(value, as=total), sort(value, limit=max)]";
+const TOTAL_PER_KEY: &str =
+    "groupBy(key, function=[sum(value, as=total), sort(value, limit=max)], limit=max)";
+
+/// Every row with one value over all of them, or over the rows with the same `keys`. `order`
+/// names a field to sort by when the aggregate reads none.
+fn beside_every_row(aggregate: &Call, keys: Option<&str>, order: Option<&str>) -> Option<String> {
+    let resolved = catalog::resolve(aggregate)?;
+    let input = resolved
+        .arguments
+        .get("field")
+        .and_then(|value| catalog::static_field_name(value))
+        .or(order)?;
+    let mut aggregate = aggregate.clone();
+    match resolved.arguments.get("as") {
+        // The rows still hold the field, so the total needs a name of its own.
+        Some(output) if output.text() == Some(input) => return None,
+        Some(_) => {}
+        None => aggregate.args.push(Arg {
+            name: Some("as".into()),
+            value: Value::Word(
+                match resolved.function.name {
+                    "sum" | "count" => "total",
+                    _ => "overall",
+                }
+                .into(),
+            ),
+        }),
+    }
+    let list = format!(
+        "[{}, sort({}, limit=max)]",
+        aggregate.render(),
+        field(input)
+    );
+    let cql = match keys {
+        Some(keys) => format!("groupBy({keys}, function={list}, limit=max)"),
+        None => list,
+    };
+    ready(&cql).then_some(cql)
+}
+
+fn event_total(call: &Call) -> Option<String> {
+    let (mut function, mut keys) = (None, None);
+    for arg in &call.args {
+        match arg.name.as_deref() {
+            None | Some("function") if function.is_none() => function = Some(&arg.value),
+            Some("by") if keys.is_none() => keys = Some(arg.value.render()),
+            _ => return None,
+        }
+    }
+    let Value::Call(aggregate) = function? else {
+        return None;
+    };
+    beside_every_row(aggregate, keys.as_deref(), None)
+}
+
+fn joined_fields(separator: &str, count: usize, fields: &str) -> String {
+    let separator = separator.replace('%', "%%");
+    let format = vec!["%s"; count].join(&separator);
+    format!("format({}, field={fields})", quote(&format))
+}
+
+fn array_join(call: &Call, output: &str) -> Option<String> {
+    let [field, separator] = call.args.as_slice() else {
+        return None;
+    };
+    if !matches!(field.name.as_deref(), None | Some("field" | "array"))
+        || !matches!(separator.name.as_deref(), None | Some("separator"))
+    {
+        return None;
+    }
+    let field = catalog::static_field_name(&field.value)?;
+    let field = field.strip_suffix("[]").unwrap_or(field);
+    let Value::String(separator) = &separator.value else {
+        return None;
+    };
+    Some(format!(
+        "concatArray({}, separator={}{output})",
+        quote(field),
+        quote(separator)
+    ))
+}
+
+fn compare_fields(name: &str, left: &str, right: &str) -> String {
+    let op = if matches!(name, "min" | "least" | "math:min") {
+        "<"
+    } else {
+        ">"
+    };
+    format!("if({left} {op} {right}, then={left}, else={right})")
+}
+
+pub(super) fn borrowed_call(
+    spec: &Function,
+    query: &str,
+    call: &Call,
+    assigned: bool,
+    after_aggregate: bool,
+) -> Option<String> {
+    let mut corrected = call.clone();
+    remove_implicit_alias(query, &mut corrected);
+    let call = &corrected;
+    let named = |name| {
+        call.args
+            .iter()
+            .find(|arg| arg.name.as_deref() == Some(name))
+            .map(|arg| &arg.value)
+    };
+    let positional = || {
+        call.args
+            .iter()
+            .find(|arg| arg.name.is_none())
+            .map(|arg| &arg.value)
+    };
+    let (why, cql) = match spec.name {
+        "join" if !matches!(positional()?, Value::Query { .. }) => (
+            "To join array elements into text, pass the array name without brackets.",
+            array_join(call, if assigned { "" } else { ", as=joined" })?,
+        ),
+        "min" | "max" => {
+            let [left, right] = call.args.as_slice() else {
+                return None;
+            };
+            if left.name.is_some() || right.name.is_some() {
+                return None;
+            }
+            let left = field(catalog::static_field_name(&left.value)?);
+            let right = field(catalog::static_field_name(&right.value)?);
+            (
+                "Use if() to choose between two field values.",
+                compare_fields(spec.name, &left, &right),
+            )
+        }
+        "round" | "split" => {
+            let [input, option] = call.args.as_slice() else {
+                return None;
+            };
+            if input.name.is_some() || option.name.is_some() {
+                return None;
+            }
+            let input = field(catalog::static_field_name(&input.value)?);
+            match (spec.name, &option.value) {
+                ("round", Value::Number(precision)) if precision.parse::<u8>().ok()? <= 16 => {
+                    let output = if assigned {
+                        String::new()
+                    } else {
+                        format!(", as={input}")
+                    };
+                    (
+                        "round() rounds to a whole number. Use format() to display decimal places.",
+                        format!("format(\"%.{precision}f\", field={input}{output})"),
+                    )
+                }
+                ("split", Value::String(separator)) if !separator.is_empty() => (
+                    "split() expands an array. To split text at a separator, use splitString().",
+                    format!(
+                        "splitString({input}, by={})",
+                        quote(&regex_literal_text(separator))
+                    ),
+                ),
+                _ => return None,
+            }
+        }
+        "concat" => {
+            if call.args.iter().any(|arg| {
+                !matches!(
+                    arg.name.as_deref(),
+                    None | Some("field" | "separator" | "as")
+                )
+            }) || call.args.iter().filter(|arg| arg.name.is_none()).count() > 1
+            {
+                return None;
+            }
+            let Value::String(separator) = named("separator")? else {
+                return None;
+            };
+            let fields = named("field").or_else(positional)?;
+            let mut cql = joined_fields(separator, fields.items().len(), &fields.render());
+            if let Some(alias) = named("as") {
+                cql.pop();
+                cql.push_str(&format!(", as={})", alias.render()));
+            }
+            ("format() can join fields with a separator.", cql)
+        }
+        "partition" | "accumulate" => {
+            if after_aggregate {
+                return None;
+            }
+            let allowed: &[&str] = if spec.name == "partition" {
+                &["by", "order", "orderby", "sortby", "function"]
+            } else {
+                &["groupBy", "current", "function"]
+            };
+            if call.args.iter().any(|a| {
+                a.name
+                    .as_deref()
+                    .is_some_and(|name| !allowed.contains(&name))
+            }) || call.args.iter().filter(|a| a.name.is_none()).count() > 1
+                || named("orderby").is_some() && named("sortby").is_some()
+                || named("function").is_some() && positional().is_some()
+            {
+                return None;
+            }
+            if spec.name == "partition" && named("condition").is_some() {
+                return None;
+            }
+            let key = named(if spec.name == "partition" {
+                "by"
+            } else {
+                "groupBy"
+            })?;
+            let sort = named("sortby")
+                .or_else(|| named("orderby"))
+                .map_or_else(|| "@timestamp".into(), Value::render);
+            let order = named("order").map_or_else(|| "asc".into(), Value::render);
+            let aggregate = named("function").or_else(positional)?;
+            let function = if spec.name == "partition" {
+                aggregate.render()
+            } else {
+                let mut accumulate = call.clone();
+                accumulate
+                    .args
+                    .retain(|arg| arg.name.as_deref() != Some("groupBy"));
+                accumulate.render()
+            };
+            let why = if spec.name == "partition" {
+                "partition() splits at a condition. To run a function in order for each key, group by the key."
+            } else {
+                "accumulate() has no groupBy argument. To accumulate for each key, group by the key."
+            };
+            (
+                why,
+                format!(
+                    "groupBy({}, function={{sort({sort}, order={order}, limit=max) | {function}}})",
+                    key.render()
+                ),
+            )
+        }
+        "transpose" if call.args.len() == 2 => {
+            let header = named("header")?.render();
+            let Value::Call(function) = named("function")? else {
+                return None;
+            };
+            (
+                "transpose() works on the rows it gets. Aggregate first.",
+                format!(
+                    "groupBy({header}, function={}) | transpose(header={header})",
+                    function.render()
+                ),
+            )
+        }
+        _ => return None,
+    };
+    let probe = if assigned {
+        format!("result := {cql}")
+    } else {
+        cql.clone()
+    };
+    let accepted = if matches!(spec.name, "round" | "split") {
+        ready(&probe)
+    } else {
+        passes(&cql)
+    };
+    accepted.then(|| format!("{why} Write {cql}."))
+}
+
+fn regex_literal_text(text: &str) -> String {
+    let mut escaped = String::new();
+    for ch in text.chars() {
+        if "\\.^$|?*+()[]{}".contains(ch) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+pub(super) fn computed_field(
+    query: &str,
+    stage: (usize, usize),
+    call: &Call,
+    value: &Value,
+    nested: bool,
+) -> Option<String> {
+    let expression = match value {
+        value if super::validate::sum_has_text(value) => super::validate::joined_text(value)?,
+        Value::Binary {
+            range: Some(range), ..
+        } => query.get(range.clone())?.trim().to_owned(),
+        Value::Call(call) => query.get(call.start..call.end)?.to_owned(),
+        _ => value.render(),
+    };
+    let temporary = "calculated_value";
+    if query.contains(temporary) || expression.is_empty() {
+        return None;
+    }
+    let mut corrected = call.clone();
+    let index = call
+        .args
+        .iter()
+        .position(|arg| std::ptr::eq(&arg.value, value))?;
+    corrected.args[index].value = Value::Word(temporary.into());
+    let before = if nested {
+        ""
+    } else {
+        let before = query.get(stage.0..call.start)?;
+        if stage.1 != call.end || !before.is_empty() && !before.trim_end().ends_with(":=") {
+            return None;
+        }
+        if !before.is_empty() {
+            remove_implicit_alias(query, &mut corrected);
+        }
+        before
+    };
+    let pipeline = format!(
+        "{temporary} := {expression} | {before}{}",
+        corrected.render()
+    );
+    let (cql, probe) = if nested {
+        (
+            format!("{{{pipeline}}}"),
+            format!("stats(function={{{pipeline}}})"),
+        )
+    } else {
+        (pipeline.clone(), pipeline)
+    };
+    passes(&probe).then(|| format!("Assign the value to a field first. Write {cql}."))
 }
 
 /// The advice for a function that CQL does not have, as the end of a message.
-pub(super) fn foreign_function(query: &str, call: &Call, scalar: bool) -> Option<String> {
-    let name = call.name.to_ascii_lowercase();
+pub(super) fn foreign_function(
+    query: &str,
+    call: &Call,
+    scalar: bool,
+    nested: bool,
+) -> Option<String> {
+    let name = normalized_name(&call.name);
     if let Some((name, method)) = call.name.rsplit_once('.').filter(|_| !scalar) {
         let [
             Arg {
@@ -2067,11 +4370,58 @@ pub(super) fn foreign_function(query: &str, call: &Call, scalar: bool) -> Option
         );
         return Some(format!(" For text inside a field, write {cql}."));
     }
+    let lead = match name.as_str() {
+        "datediff" => " Epoch timestamps are in milliseconds. To subtract two such fields,",
+        "dateadd" => " To add a fixed span to an epoch timestamp, use milliseconds.",
+        "unixtimestamp" => " now() returns epoch milliseconds. For whole seconds,",
+        "makelist" | "collectlist" | "arrayagg" | "groupconcat" | "stringagg" | "listagg" => {
+            " CQL's collect() gathers distinct values and does not guarantee order."
+        }
+        "distinct" | "unique" | "dedup" if nested => {
+            return Some(" For distinct values, write a form such as collect(a). For their number, set distinct=true in count().".into());
+        }
+        "countif" if nested => {
+            return ready("stats(function={depth>5 | count()})").then(|| {
+                " Put the condition in an aggregate pipeline. Write a form such as {depth>5 | count()}.".into()
+            });
+        }
+        "datetrunc" | "startofday" | "startofhour" | "floortime" => {
+            " To aggregate events into time intervals,"
+        }
+        _ => " In CQL,",
+    };
+    let lead = if name == "dateadd" {
+        format!("{lead} For one hour,")
+    } else if lead.ends_with('.') {
+        format!("{lead} To gather distinct values,")
+    } else {
+        lead.into()
+    };
     let (own, general) = counterpart(&name, scalar)?;
     let (_, arguments) = query.get(call.start..call.end)?.split_once('(')?;
     let mut own = own.to_owned();
     for (index, argument) in parts(arguments.strip_suffix(')')?).iter().enumerate() {
-        own = own.replace(&format!("{{{index}}}"), argument);
+        let slot = format!("{{{index}}}");
+        if !own.contains(&slot) {
+            own.clear();
+            break;
+        }
+        own = own.replace(&slot, argument);
     }
-    Some(format!(" In CQL, write {}.", passing(own, general)))
+    let check = |cql: &str| {
+        if scalar && !cql.contains(" := ") {
+            ready(&format!("result := {cql}"))
+        } else if nested {
+            ready(&format!("stats(function={cql})"))
+        } else {
+            ready(cql)
+        }
+    };
+    if !own.contains('{') && check(&own) && !own.is_empty() {
+        Some(format!("{lead} write {own}."))
+    } else if check(general) {
+        Some(format!("{lead} write a form such as {general}."))
+    } else {
+        None
+    }
 }

@@ -1116,7 +1116,6 @@ fn advisory_filters_preserve_acceptance() {
         ("x=1 | project a", "CQL_BARE_COMMAND_WORD"),
         ("x=1 | project-away a", "CQL_BARE_COMMAND_WORD"),
         ("x=1 | project-rename a=b", "CQL_BARE_COMMAND_WORD"),
-        ("x=1 | summarize by a", "CQL_BARE_COMMAND_WORD"),
         ("x=1 | extend y=1", "CQL_BARE_COMMAND_WORD"),
         ("x=1 | distinct a", "CQL_BARE_COMMAND_WORD"),
         ("a=1 && b=2", "CQL_OPERATOR_TEXT"),
@@ -1231,9 +1230,17 @@ fn foreign_filter_words_keep_language_acceptance_but_require_a_fix() {
         ("user.name is empty", "CQL_NULL_TEXT", r#"user.name="""#),
         ("user.name not exists", "CQL_NULL_TEXT", "not user.name=*"),
         ("user = null", "CQL_NULL_TEXT", r#"user="null""#),
-        (r#"user.name contains "adm""#, "CQL_OPERATOR_TEXT", "*adm*"),
-        (r#"user.name startswith "adm""#, "CQL_OPERATOR_TEXT", "adm*"),
-        (r#"user.name endswith "adm""#, "CQL_OPERATOR_TEXT", "*adm"),
+        (r#"user.name contains "adm""#, "CQL_OPERATOR_TEXT", "/adm/i"),
+        (
+            r#"user.name startswith "adm""#,
+            "CQL_OPERATOR_TEXT",
+            r"/\Aadm/i",
+        ),
+        (
+            r#"user.name endswith "adm""#,
+            "CQL_OPERATOR_TEXT",
+            r"/adm\z/i",
+        ),
         (
             r#"user.name equals "adm""#,
             "CQL_OPERATOR_TEXT",
@@ -1359,22 +1366,22 @@ fn foreign_filter_words_keep_language_acceptance_but_require_a_fix() {
         (
             r#"user.name contains "x" or user.name contains "adm""#,
             "CQL_OPERATOR_TEXT",
-            r#"Write user.name="*x*"."#,
+            "Write user.name=/x/i.",
         ),
         (
             r#"user.name contains "x" or user.name contains "adm""#,
             "CQL_OPERATOR_TEXT",
-            r#"Write user.name="*adm*"."#,
+            "Write user.name=/adm/i.",
         ),
         (
             "user.name contains adm OR denied",
             "CQL_OPERATOR_TEXT",
-            r#"Write user.name="*adm*"."#,
+            "Write user.name=/adm/i.",
         ),
         (
             r#"not user.name contains "adm""#,
             "CQL_OPERATOR_TEXT",
-            r#"Write not user.name="*adm*"."#,
+            "Write user.name!=/adm/i.",
         ),
         (
             "a=1 or status between 400 and 499",
@@ -1442,18 +1449,14 @@ fn foreign_filter_words_keep_language_acceptance_but_require_a_fix() {
 #[test]
 fn bare_command_word_warnings_suggest_cql_alternatives() {
     let cases = [
-        ("x=1 | limit 20", "head() or tail()"),
-        ("x=1 | take 10", "head() or tail()"),
-        ("x=1 | order by a desc", "sort()"),
-        ("x=1 | project a", "select(), drop(), or rename()"),
-        ("x=1 | project-away a", "select(), drop(), or rename()"),
-        ("x=1 | project-rename a=b", "select(), drop(), or rename()"),
-        ("x=1 | summarize count() by a", "groupBy()"),
-        ("x=1 | extend y=1", "field := expression"),
-        (
-            "x=1 | distinct a",
-            "groupBy() or count(field=..., distinct=true)",
-        ),
+        ("x=1 | limit 20", "head(20)"),
+        ("x=1 | take 10", "head(10)"),
+        ("x=1 | order by a desc", "sort(a, order=desc, limit=max)"),
+        ("x=1 | project a", "Write select([a])."),
+        ("x=1 | project-away a", "Write drop([a])."),
+        ("x=1 | project-rename a=b", "Write rename(field=b, as=a)."),
+        ("x=1 | extend y=1", "Write y := 1."),
+        ("x=1 | distinct a", "groupBy([a], function=[], limit=max)"),
     ];
     for (query, expected_hint) in cases {
         let result = check(query);
@@ -1771,6 +1774,7 @@ fn empty_string_negation_warns_without_presence_check() {
 #[test]
 fn or_with_bare_text_warns_before_aggregate() {
     for query in [
+        "a = \"1\" or /foo/",
         "a = \"1\" or \"2\"",
         "a = 1 or 2",
         "\"2\" or a = \"1\"",
@@ -1797,7 +1801,6 @@ fn or_with_bare_text_warns_before_aggregate() {
         "a = \"1\" or a = \"2\"",
         "\"1\" or \"2\"",
         "a = \"1\" or *",
-        "a = \"1\" or /foo/",
         "in(a, values=[\"1\", \"2\"])",
     ] {
         let result = check(quiet);

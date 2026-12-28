@@ -39,19 +39,19 @@ fn reference_advice_keeps_close_misspellings_and_known_replacements() {
             "{result:?}"
         );
     }
-    for (old, current) in [
-        ("sqrt", "math:sqrt"),
-        ("sin", "math:sin"),
-        ("md5", "crypto:md5"),
-        ("trim", "text:trim"),
-        ("reversDns", "reverseDns"),
+    for (old, advice) in [
+        ("sqrt", "Write math:sqrt(metric)."),
+        ("sin", "Write math:sin(metric)."),
+        ("md5", "Write crypto:md5(metric)."),
+        ("trim", "Write text:trim(metric)."),
+        ("reversDns", "Did you mean 'reverseDns()'?"),
     ] {
         let result = check(&format!("{old}(metric)"));
         assert!(
             result
                 .diagnostics
                 .iter()
-                .any(|d| d.message.contains(&format!("'{current}()'"))),
+                .any(|d| d.message.contains(advice)),
             "{result:?}"
         );
     }

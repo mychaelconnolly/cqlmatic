@@ -135,6 +135,17 @@ fn array_paths_quote_special_members_and_keep_plain_nested_members() {
         check(r#"array:contains("a[].b", value=blue)"#).outcome,
         Outcome::Ready
     );
+    let missing_suffix = check(r#"array:contains("custom-tags", value=blue)"#);
+    let messages: Vec<_> = missing_suffix
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CQL_ARGUMENT_TYPE")
+        .map(|d| d.message.as_str())
+        .collect();
+    assert!(
+        matches!(messages.as_slice(), [one] if one.contains(r#""`custom-tags`[]""#)),
+        "{messages:?}"
+    );
 }
 
 #[test]

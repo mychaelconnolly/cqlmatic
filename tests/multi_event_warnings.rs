@@ -245,18 +245,18 @@ fn an_unexported_read_identifies_its_stage() {
 }
 
 #[test]
-fn a_read_both_warnings_describe_gets_both() {
+fn a_read_gets_one_export_warning_and_unrelated_drops_are_kept() {
     for (query, unexported, dropped) in [
         (
             format!("{SEQUENCE} | groupBy([first.host], limit=max)"),
             "first.host is not exported by correlate query first. Add missing fields to first's include: [...] clause after the closing brace (for example, first: { ... } include: [host]), or keep them in first's pipeline.",
-            "'first.host' is not among the known correlate outputs. Export it as QUERY.FIELD from the correlate query (or keep it in that query's pipeline), or recompute it before reading it.",
+            None,
         ),
         (
             // A removes user and reads it; B, separately, does not export it.
             "correlate(A: { select([other, @timestamp]) | user=* }, B: { select(@timestamp) | user <=> A.other })".into(),
             "user is not exported by correlate query B. Keep or compute it inside B's pipeline.",
-            "'user' is not among the known projected/aggregate outputs. Available fields are @timestamp, other. To keep it, name it in the earlier select([...]) or table([...]), or add collect(user) to the functions of groupBy() or bucket(). A further key changes the groups.",
+            Some("'user' is not among the known projected/aggregate outputs. Available fields are @timestamp, other. To keep it, name it in the earlier select([...]) or table([...]), or add collect(user) to the functions of groupBy() or bucket(). A further key changes the groups."),
         ),
     ] {
         let result = ready(&query);
@@ -265,7 +265,7 @@ fn a_read_both_warnings_describe_gets_both() {
             [unexported],
             "{query}"
         );
-        assert_eq!(messages(&result, "CQL_DROPPED_FIELD"), [dropped], "{query}");
+        assert_eq!(messages(&result, "CQL_DROPPED_FIELD"), dropped.as_slice(), "{query}");
     }
 }
 
@@ -351,12 +351,7 @@ fn generate_reports_a_field_correlate_does_not_export() {
             "first.host is not exported by correlate query first. Add missing fields to first's include: [...] clause after the closing brace (for example, first: { ... } include: [host]), or keep them in first's pipeline."
         ]
     );
-    assert_eq!(
-        messages(&read, "CQL_DROPPED_FIELD"),
-        [
-            "'first.host' is not among the known correlate outputs. Export it as QUERY.FIELD from the correlate query (or keep it in that query's pipeline), or recompute it before reading it."
-        ]
-    );
+    assert!(messages(&read, "CQL_DROPPED_FIELD").is_empty());
 }
 
 #[test]
