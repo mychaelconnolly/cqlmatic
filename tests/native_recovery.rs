@@ -492,6 +492,9 @@ struct MockBackend {
     blocked_stop: Option<(&'static str, u16)>,
     cleanup_clock: Option<Instant>,
     cleanup_waits: Vec<Duration>,
+    expiry_waits: Option<Vec<Duration>>,
+    expiry_wall_time: Option<time::OffsetDateTime>,
+    expiry_checkpoint: Option<PathBuf>,
     cleanup_checkpoint: Option<PathBuf>,
     cancel_cleanup_wait: bool,
     signal_after_stop: bool,
@@ -654,6 +657,39 @@ impl SearchBackend for MockBackend {
             std::thread::sleep(delay);
         }
         self.cleanup_clock = Some(wake);
+        Ok(())
+    }
+
+    fn cleanup_wall_time(&self) -> time::OffsetDateTime {
+        self.expiry_wall_time
+            .unwrap_or_else(time::OffsetDateTime::now_utc)
+    }
+
+    fn wait_for_cleanup_until(&mut self, deadline: Instant) -> Result<(), Diagnostic> {
+        let now = self.cleanup_now();
+        let Some(waits) = &mut self.expiry_waits else {
+            return Err(Diagnostic::error("CANCELLED", "Synthetic interruption"));
+        };
+        waits.push(deadline.duration_since(now));
+        if let Some(path) = &self.expiry_checkpoint {
+            let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            let period = saved["session"]["periods"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap();
+            assert!(
+                period["end"].is_string(),
+                "search clock still open: {period}"
+            );
+            assert_eq!(saved["status"], "cleanup-pending");
+        }
+        if self.cancel_cleanup_wait {
+            self.cleanup_clock = Some(now + Duration::from_secs(1));
+            network::CANCELLED.store(true, Ordering::Relaxed);
+            return Err(Diagnostic::error("CANCELLED", "Synthetic interruption"));
+        }
+        self.cleanup_clock = Some(deadline);
         Ok(())
     }
 
@@ -3999,4 +4035,217 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
         fp_after_next.contains("A new run needs new state and receipt paths."),
         "{fp_after_next}"
     );
+}
+
+fn recover_with_test_clock(run: &Run, backend: &mut MockBackend) -> mcp::StepOutput {
+    mcp::recover_native_cleanup(&run.state, backend).unwrap()
+}
+
+fn expiry_backend() -> MockBackend {
+    MockBackend {
+        fail_on_start_call: Some(1),
+        cleanup_clock: Some(Instant::now()),
+        expiry_waits: Some(vec![]),
+        ..Default::default()
+    }
+}
+
+fn attempt_time(run: &Run, index: usize, key: &str) -> time::OffsetDateTime {
+    cqlmatic::environment::parse_time(
+        run.saved()["session"]["attempts"][index][key]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn lost_start_waits_with_the_search_clock_closed_and_pauses_with_its_cause() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Native, 4);
+    let mut backend = MockBackend {
+        fail_on_start_call: Some(2),
+        start_error_code: Some("HTTP_TRANSPORT"),
+        start_delay: Some(Duration::from_millis(25)),
+        expiry_wall_time: Some(time::OffsetDateTime::now_utc() + time::Duration::hours(1)),
+        expiry_checkpoint: Some(run.state.clone()),
+        ..expiry_backend()
+    };
+    let paused = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!(
+        (paused.status, paused.exit_code(), paused.answered),
+        ("paused", 3, 1)
+    );
+    assert_eq!(paused.diagnostics[0].code, "HTTP_TRANSPORT");
+    assert!(paused.diagnostics[0].message.contains("--resume"));
+    assert_eq!(
+        backend.expiry_waits.as_deref(),
+        Some(&[Duration::from_secs(120)][..])
+    );
+    assert_eq!(backend.starts.len(), 2);
+    assert_eq!(backend.stops, ["native-job-1"]);
+    let saved = run.saved();
+    assert_eq!(saved["session"]["attempts"][1]["outcome"], "start-expired");
+    assert_eq!(
+        saved["session"]["periods"][1]["end"],
+        saved["session"]["attempts"][1]["dispatch_ended_at"]
+    );
+    assert_eq!(mcp::resumable_info(&run.state).unwrap()["attempts"], 2);
+
+    assert_eq!(mcp::resume(&run.state).unwrap().status, "needs-probes");
+    let complete = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!((complete.status, complete.answered), ("complete", 2));
+    assert_eq!(backend.starts.len(), 3);
+    assert_eq!(backend.starts[1], backend.starts[2]);
+    mcp::inspect_completed_report(&run.state).unwrap();
+}
+
+#[test]
+fn interrupted_expiry_status_is_read_only_and_resume_waits_from_the_end_of_dispatch() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Native, 4);
+    let mut backend = MockBackend {
+        cancel_cleanup_wait: true,
+        ..expiry_backend()
+    };
+    let pending = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!(
+        (pending.status, pending.exit_code()),
+        ("cleanup-pending", 3)
+    );
+    assert!(network::CANCELLED.swap(false, Ordering::Relaxed));
+    assert_eq!(backend.starts.len(), 1);
+    assert!(backend.stops.is_empty());
+    let before = fs::read(&run.state).unwrap();
+    let ended = attempt_time(&run, 0, "dispatch_ended_at");
+    let status = cleanup_status_cli(&run);
+    let expiry = status["pending_attempts"][0]["expires_at"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        cqlmatic::environment::parse_time(expiry).unwrap(),
+        ended + time::Duration::seconds(120)
+    );
+    let next = status["next_action"].as_str().unwrap();
+    assert!(
+        next.contains("--resume") && !next.contains("--write-lookup"),
+        "{next}"
+    );
+    assert_eq!(fs::read(&run.state).unwrap(), before);
+
+    backend.expiry_wall_time = Some(ended + time::Duration::seconds(119));
+    backend.cancel_cleanup_wait = false;
+    assert_eq!(recover_with_test_clock(&run, &mut backend).status, "paused");
+    assert_eq!(
+        backend.expiry_waits.unwrap(),
+        [Duration::from_secs(120), Duration::from_secs(1)]
+    );
+    assert_eq!(backend.starts.len(), 1);
+    assert_eq!(
+        run.saved()["session"]["attempts"][0]["outcome"],
+        "start-expired"
+    );
+}
+
+#[test]
+fn reserved_start_gets_its_request_window_before_expiry() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    for elapsed in [179, 180, 181, -30] {
+        let run = Run::new(Transport::Native, 4);
+        let mut backend = MockBackend {
+            fail_on_start_call: None,
+            crash_on_start_call: Some(1),
+            ..expiry_backend()
+        };
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                mcp::run_native(&run.state, &mut backend)
+            }))
+            .is_err()
+        );
+        let dispatched = attempt_time(&run, 0, "dispatched_at");
+        backend.expiry_wall_time = Some(dispatched + time::Duration::seconds(elapsed));
+        assert_eq!(recover_with_test_clock(&run, &mut backend).status, "paused");
+        let expected = match elapsed {
+            179 => vec![Duration::from_secs(1)],
+            -30 => vec![Duration::from_secs(120)],
+            _ => vec![],
+        };
+        assert_eq!(backend.expiry_waits.unwrap(), expected, "{elapsed}");
+        assert_eq!(
+            run.saved()["session"]["attempts"][0]["outcome"],
+            "start-expired"
+        );
+        assert_eq!(mcp::resumable_info(&run.state).unwrap()["attempts"], 1);
+    }
+}
+
+#[test]
+fn repeated_start_losses_each_wait_and_exhaust_the_attempt_budget() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Native, 2);
+    let mut backend = expiry_backend();
+    for call in 1..=2 {
+        backend.fail_on_start_call = Some(call);
+        let paused = mcp::run_native(&run.state, &mut backend).unwrap();
+        assert_eq!((paused.status, paused.exit_code()), ("paused", 3));
+        assert_eq!(paused.cost.searches.used, call);
+        if call == 1 {
+            mcp::resume(&run.state).unwrap();
+        } else {
+            let _ = mcp::resume(&run.state);
+            let _ = mcp::run_native(&run.state, &mut backend);
+        }
+    }
+    assert_eq!(backend.starts.len(), 2);
+    assert_eq!(backend.starts[0], backend.starts[1]);
+    assert!(backend.stops.is_empty());
+    assert_eq!(backend.expiry_waits.unwrap(), [Duration::from_secs(120); 2]);
+}
+
+#[test]
+fn start_expiry_never_replaces_saved_job_cleanup_or_resumes_old_plans() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Native, 4);
+    let mut backend = MockBackend {
+        fail_on_start_call: None,
+        crash_on_poll_call: Some(1),
+        blocked_stop: Some(("native-job-1", 403)),
+        ..expiry_backend()
+    };
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mcp::run_native(&run.state, &mut backend)
+        }))
+        .is_err()
+    );
+    backend.expiry_wall_time = Some(time::OffsetDateTime::now_utc() + time::Duration::hours(1));
+    let pending = recover_with_test_clock(&run, &mut backend);
+    assert_eq!(pending.status, "cleanup-pending");
+    assert_eq!(backend.stops, ["native-job-1"]);
+    assert!(backend.expiry_waits.as_ref().unwrap().is_empty());
+
+    let run = Run::new(Transport::Native, 4);
+    backend.fail_on_start_call = Some(2);
+    backend.expiry_waits = None;
+    mcp::run_native(&run.state, &mut backend).unwrap();
+    let mut saved = run.saved();
+    saved["discovery_algorithm"] = json!("bounded-discovery-v7");
+    saved["session"]["binding_sha256"] = json!(binding_hash(&saved));
+    run.save(&saved);
+    let before = fs::read(&run.state).unwrap();
+    let status = cleanup_status_cli(&run);
+    assert_eq!(status["resumable_by_this_build"], false);
+    assert_eq!(
+        mcp::recover_native_cleanup(&run.state, &mut backend)
+            .unwrap_err()
+            .code,
+        "MCP_STATE_PRODUCER"
+    );
+    assert_eq!(fs::read(&run.state).unwrap(), before);
 }

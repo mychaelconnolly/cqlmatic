@@ -950,6 +950,12 @@ pub trait SearchBackend {
     ) -> Result<(), Diagnostic> {
         wait(delay, deadline)
     }
+    fn cleanup_wall_time(&self) -> time::OffsetDateTime {
+        time::OffsetDateTime::now_utc()
+    }
+    fn wait_for_cleanup_until(&mut self, deadline: Instant) -> Result<(), Diagnostic> {
+        wait_until(deadline)
+    }
     fn delegated_lifecycle(&self) -> bool {
         false
     }
@@ -1331,6 +1337,10 @@ fn wait(duration: Duration, deadline: Instant) -> Result<(), Diagnostic> {
             "Required polling or retry delay exceeds the deadline.",
         ));
     }
+    wait_until(end)
+}
+
+fn wait_until(end: Instant) -> Result<(), Diagnostic> {
     while Instant::now() < end {
         if CANCELLED.load(Ordering::Relaxed) {
             return Err(Diagnostic::error("CANCELLED", "Operation cancelled."));
