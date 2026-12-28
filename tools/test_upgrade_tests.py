@@ -1,12 +1,13 @@
 """Offline checks for the hosted upgrade test runner."""
 import hashlib
 import io
+import os
 from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import upgrade_tests
 
@@ -85,3 +86,45 @@ class UpgradeTests(unittest.TestCase):
                 with patch.object(upgrade_tests.subprocess, "run", return_value=completed):
                     with self.assertRaisesRegex(ValueError, "did not pass"):
                         upgrade_tests.run_cases(self.payload, expected, {})
+
+    def test_routes_each_case_to_its_release_inputs(self):
+        archive_case = "genuine_version_0120_upgrade"
+        earlier_case = "genuine_earlier_upgrade"
+        policy_case = "exhaustive_policy_routes"
+        writer_case = "genuine_previous_release_resumes"
+        fixture_case = "genuine_version_0119_native_full_checkpoint_adoption"
+        cases = [archive_case, earlier_case, policy_case, writer_case]
+        inventory = self.directory / "inventory_upgrade"
+        history = self.directory / "native_history"
+        manifest = self.directory / "Cargo.toml"
+        output = io.StringIO()
+
+        with (
+            patch.dict(os.environ, {upgrade_tests.PREVIOUS_MANIFEST: "stale"}, clear=True),
+            patch.object(upgrade_tests.platform, "system", return_value="Linux"),
+            patch.object(upgrade_tests.platform, "machine", return_value="x86_64"),
+            patch.object(upgrade_tests, "build_harnesses", return_value={
+                ("inventory_upgrade", "test"): inventory, ("native_history", "test"): history,
+            }),
+            patch.object(upgrade_tests, "ignored_cases", side_effect=[cases, [fixture_case]]),
+            patch.object(upgrade_tests, "release_binary", side_effect=[self.payload, None, self.payload]) as asset,
+            patch.object(upgrade_tests, "previous_manifest", return_value=manifest),
+            patch.object(upgrade_tests, "run_cases") as run,
+            patch("sys.stdout", output),
+        ):
+            upgrade_tests.main()
+
+        self.assertEqual(
+            [entry.args[0] for entry in asset.call_args_list], ["0.1.20", "0.1.6", "0.1.7"],
+        )
+        common_env = run.call_args_list[0].args[2]
+        self.assertNotIn(upgrade_tests.PREVIOUS_MANIFEST, common_env)
+        self.assertEqual(common_env["CQLMATIC_V0120_BINARY"], str(self.payload))
+        self.assertEqual(run.call_args_list, [
+            call(inventory, [archive_case, policy_case], common_env),
+            call(inventory, [writer_case], {**common_env, upgrade_tests.PREVIOUS_MANIFEST: str(manifest)}),
+        ])
+        self.assertIn(f"SKIP {earlier_case}: no Linux x86_64 archive for 0.1.6", output.getvalue())
+        self.assertIn(f"SKIP {fixture_case}: CQLMATIC_V0119_NATIVE_HISTORY_DIR was not supplied",
+                      output.getvalue())
+        self.assertIn("3 passed, 2 explicitly skipped", output.getvalue())
