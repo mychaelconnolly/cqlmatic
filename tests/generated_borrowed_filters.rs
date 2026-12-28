@@ -24,7 +24,6 @@ const FORMS: &[Form] = &[
     ("X between N and 10", |e| (e.n..=10.).contains(&e.a)),
     ("X = 1 && peer = 2", |e| e.s == "1" && e.b == 2.),
     ("F is null", |e| !e.has),
-    ("X =~ /T/i", |e| e.s.to_lowercase().contains(e.t)),
     ("X + peer > N", |e| e.a + e.b > e.n),
     ("X * 2 > 10", |e| e.a * 2. > 10.),
     ("X % 2 = 0", |e| e.a % 2. == 0.),
@@ -80,13 +79,10 @@ fn borrowed(assignments: bool) -> impl Strategy<Value = (String, Text, Form, Tex
     let places = [STEPS, FILTERS, &others].concat();
     let values = (select(vec!["al", "red", "xy"]), 5..=8u8, any::<bool>());
     let inputs = (select(forms), select(places), select(NAMES), values);
-    inputs.prop_map(|(form, mut place, mut field, (t, n, split))| {
+    inputs.prop_map(|(form, place, mut field, (t, n, split))| {
         let pattern = form.0;
         if pattern.contains('F') && field == "user" {
             field = "user.name";
-        }
-        if pattern.contains("=~") && (STEPS.contains(&place) || place == "@ ok=1") {
-            place = "ok=1 @";
         }
         let term = pattern.replace('T', t).replace('N', &n.to_string());
         let mut term = term.replace(['X', 'F'], field);

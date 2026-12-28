@@ -91,7 +91,7 @@ pub(super) fn explain(input: &str, stop: &Stop) -> Option<Failure> {
 }
 
 /// Whether a message can suggest `cql`: it is one short line that the checker accepts.
-fn passes(cql: &str) -> bool {
+pub(super) fn passes(cql: &str) -> bool {
     !cql.is_empty()
         && cql.len() <= LONGEST
         && !cql.contains(['\n', '\r'])
@@ -1298,11 +1298,11 @@ impl<'a> Reader<'a> {
                 };
                 return reader.eval().or_else(|| reader.comparison());
             }
-            let sign = ["!=", "="]
+            let sign = ["!=", "=~", "="]
                 .into_iter()
                 .find(|sign| self.rest(found).starts_with(sign))?;
             let value = self.skip(found + sign.len());
-            let (range, message) = path(self.input, name?, sign, value)?;
+            let (range, message) = path(self.input, name?, literal_path_sign(sign), value)?;
             let regex = parser::read_value(self.input, value);
             let complete = regex.is_some_and(|(_, end)| end == range.end);
             (!complete).then_some((range, message))
@@ -1387,6 +1387,10 @@ fn path(input: &str, field: Range<usize>, sign: &str, value: usize) -> Option<Ad
     Some((value..value + text.len(), message))
 }
 
+fn literal_path_sign(sign: &str) -> &str {
+    if sign == "=~" { "=" } else { sign }
+}
+
 /// The advice for regex flags that are the rest of a path.
 pub(super) fn path_flags(query: &str, stage: Range<usize>, regex: &str) -> Option<String> {
     // Flags in the wrong case are flags.
@@ -1396,9 +1400,11 @@ pub(super) fn path_flags(query: &str, stage: Range<usize>, regex: &str) -> Optio
     }
     let at = stage.start + query.get(stage.clone())?.find(regex)?;
     let head = query[..at].trim_end();
-    let sign = if head.ends_with("!=") { "!=" } else { "=" };
+    let sign = ["!=", "=~", "="]
+        .into_iter()
+        .find(|sign| head.ends_with(sign))?;
     let name = Reader::at(query, &stage, at).name_before(head.strip_suffix(sign)?.len());
-    let (_, message) = path(query, name, sign, at)?;
+    let (_, message) = path(query, name, literal_path_sign(sign), at)?;
     Some(message)
 }
 
