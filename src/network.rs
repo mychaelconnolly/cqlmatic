@@ -950,6 +950,12 @@ pub trait SearchBackend {
     ) -> Result<(), Diagnostic> {
         wait(delay, deadline)
     }
+    fn cleanup_wall_time(&self) -> time::OffsetDateTime {
+        time::OffsetDateTime::now_utc()
+    }
+    fn wait_for_cleanup_until(&mut self, deadline: Instant) -> Result<(), Diagnostic> {
+        wait_until(deadline)
+    }
     fn delegated_lifecycle(&self) -> bool {
         false
     }
@@ -1331,6 +1337,10 @@ fn wait(duration: Duration, deadline: Instant) -> Result<(), Diagnostic> {
             "Required polling or retry delay exceeds the deadline.",
         ));
     }
+    wait_until(end)
+}
+
+fn wait_until(end: Instant) -> Result<(), Diagnostic> {
     while Instant::now() < end {
         if CANCELLED.load(Ordering::Relaxed) {
             return Err(Diagnostic::error("CANCELLED", "Operation cancelled."));
@@ -2164,6 +2174,9 @@ mod tests {
             fn stop(&mut self, _: &str, _: &str, _: Instant) -> Result<(), Diagnostic> {
                 panic!("An unknown job cannot be stopped")
             }
+            fn wait_for_cleanup_until(&mut self, _: Instant) -> Result<(), Diagnostic> {
+                Err(Diagnostic::error("CANCELLED", "Synthetic interruption"))
+            }
         }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut diagnostics = vec![
@@ -2250,7 +2263,12 @@ mod tests {
             } else {
                 assert!(crate::mcp::resume(&state).is_err());
             }
-            assert!(crate::mcp::recover_native_cleanup(&state, &mut backend).is_err());
+            let recovery = crate::mcp::recover_native_cleanup(&state, &mut backend);
+            if rejected {
+                assert_eq!(recovery.unwrap_err().code, "DISCOVERY_PHASE");
+            } else {
+                assert_eq!(recovery.unwrap().status, "cleanup-pending");
+            }
             assert_eq!(backend.starts, 2);
             assert!(!directory.join("pack.json").exists());
             std::fs::remove_dir_all(directory).unwrap();
@@ -3051,6 +3069,7 @@ mod tests {
         client: FalconClient,
         server: Option<std::thread::JoinHandle<()>>,
         waits: Vec<Duration>,
+        expiry_clock: Option<Instant>,
     }
     impl SearchBackend for Outage {
         fn sign_in(&mut self) -> Result<(), SignInFailure> {
@@ -3093,6 +3112,15 @@ mod tests {
             _: Instant,
         ) -> Result<(), Diagnostic> {
             self.waits.push(delay);
+            Ok(())
+        }
+        fn cleanup_now(&self) -> Instant {
+            self.expiry_clock.unwrap_or_else(Instant::now)
+        }
+        fn wait_for_cleanup_until(&mut self, deadline: Instant) -> Result<(), Diagnostic> {
+            let now = self.expiry_clock.expect("expiry test clock");
+            self.waits.push(deadline.duration_since(now));
+            self.expiry_clock = Some(deadline);
             Ok(())
         }
         fn start_dispatch_phase(&self) -> Option<DispatchPhase> {
@@ -3218,6 +3246,7 @@ mod tests {
             client: client(base),
             server: Some(server),
             waits: vec![],
+            expiry_clock: None,
         };
         // Nothing listens any more when the second search starts.
         let step = crate::mcp::run_native(&state, &mut backend).unwrap();
@@ -3255,6 +3284,7 @@ mod tests {
             client: FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(5)),
             server: None,
             waits: vec![],
+            expiry_clock: None,
         };
         let step = crate::mcp::run_native(&state, &mut backend).unwrap();
         server.join().unwrap();
@@ -3286,6 +3316,7 @@ mod tests {
             client: client(base),
             server: None,
             waits: vec![],
+            expiry_clock: None,
         };
         let step = crate::mcp::run_native(&state, &mut backend).unwrap();
         server.join().unwrap();
@@ -3326,6 +3357,7 @@ mod tests {
                 ),
                 server: None,
                 waits: vec![],
+                expiry_clock: None,
             };
             let step = crate::mcp::run_native(&state, &mut backend).unwrap();
             server.join().unwrap();
@@ -3368,6 +3400,7 @@ mod tests {
             client: client(base),
             server: None,
             waits: vec![],
+            expiry_clock: None,
         };
         let step = crate::mcp::run_native(&state, &mut backend).unwrap();
         server.join().unwrap();
@@ -3718,6 +3751,36 @@ mod tests {
             );
             assert_eq!(receipt.cleanup, expected_cleanup, "{name}");
             assert_eq!(receipt.cleanup_complete(), complete, "{name}");
+        }
+    }
+    #[test]
+    fn saved_native_http_start_losses_expire_without_sending_again() {
+        for (name, reply, code) in [
+            ("drop", MockReply::DropConnection, "HTTP_TRANSPORT"),
+            ("gateway", MockReply::Json(504, json!({})), "HTTP_START_AMBIGUOUS"),
+            ("cut", MockReply::Raw(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 32\r\nConnection: close\r\n\r\n{\"id\":\"cut"), "HTTP_START_AMBIGUOUS"),
+        ] {
+            let (folder, state) = run_over_two_sources(&format!("start-expiry-{name}"), 4);
+            let token = json!({"access_token":"synthetic-token","expires_in":3600});
+            let (base, requests, server) = run_loopback_mock(vec![MockReply::Json(200, token), reply]);
+            let mut backend = Outage {
+                client: FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(2)),
+                server: None,
+                waits: vec![],
+                expiry_clock: Some(Instant::now()),
+            };
+            let step = crate::mcp::run_native(&state, &mut backend).unwrap();
+            server.join().unwrap();
+            assert_eq!(step.status, "paused", "{name}: {step:?}");
+            assert_eq!(step.diagnostics[0].code, code, "{name}: {step:?}");
+            assert_eq!(step.cost.searches.used, 1);
+            assert_eq!(backend.waits, [Duration::from_secs(120)]);
+            let recorded = requests.lock().unwrap();
+            assert_eq!(recorded.len(), 2, "{name}: {recorded:?}");
+            assert!(recorded[1].starts_with("POST /humio/api/v1/repositories/search-all/queryjobs "));
+            let status = crate::mcp::native_cleanup_status(&state).unwrap();
+            assert_eq!(status["settled_attempts"][0]["outcome"], "start-expired");
+            std::fs::remove_dir_all(folder).unwrap();
         }
     }
 }

@@ -891,6 +891,7 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
                 | "ambiguous"
                 | "settled-not-started"
                 | "settled-external-cleanup"
+                | native_recovery::START_EXPIRED
         ) || environment::parse_time(&attempt.dispatched_at)? < last_dispatch
             || environment::parse_time(&attempt.dispatched_at)? > now
             || (attempt.outcome == "started" && attempt.job_id.is_none())
@@ -994,6 +995,21 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
             {
                 return Err(tampered());
             }
+        }
+        if attempt.outcome == native_recovery::START_EXPIRED
+            && (session.transport != Transport::Native
+                || state.discovery_algorithm != DISCOVERY_ALGORITHM
+                || !native_recovery::start_can_expire(attempt)
+                || attempt.terminal.is_some()
+                || attempt.native_settlement.is_some()
+                || attempt.receipt.as_ref().is_some_and(|receipt| {
+                    receipt.cleanup != "unknown-job"
+                        || receipt.job_id.is_some()
+                        || receipt.completion == "complete"
+                        || receipt.diagnostic.is_none()
+                }))
+        {
+            return Err(tampered());
         }
         if let Some(record) = &attempt.native_settlement {
             if session.transport != Transport::Native
@@ -1251,7 +1267,11 @@ pub(super) fn validate_native_completion(
         if attempt.outcome != "complete" {
             if !matches!(
                 attempt.outcome.as_str(),
-                "failed" | "cancelled" | "settled-not-started" | "settled-external-cleanup"
+                "failed"
+                    | "cancelled"
+                    | "settled-not-started"
+                    | "settled-external-cleanup"
+                    | native_recovery::START_EXPIRED
             ) {
                 return Err(tampered());
             }
@@ -1633,7 +1653,11 @@ fn native_cleanup_pending_output(state: &State) -> StepOutput {
             "Run --resume again later with credentials to retry deletion of the saved job. ",
         );
     }
-    if native_recovery::has_unknown_job_in_flight(state) {
+    if session.attempts.iter().any(|attempt| {
+        attempt_uncertain(Transport::Native, attempt) && native_recovery::start_can_expire(attempt)
+    }) {
+        message.push_str("A search start has no saved job ID. Run --resume to recover it by expiry. The attempt stays charged. ");
+    } else if native_recovery::has_unknown_job_in_flight(state) {
         message.push_str("A pending start has no saved job ID. Inspect --cleanup-status, export a protected lookup record with --write-lookup PATH, correlate the exact attempt in the provider's audit records, and attach terminal evidence with --settle-native FILE. Settlement keeps accepted answers. ");
         message.push_str(&unknown_start_advice(state));
     }
@@ -2793,6 +2817,7 @@ struct NativeBackend<'a, B> {
     transient_failure: bool,
     write_failure: Option<Diagnostic>,
     unsaved_start: Option<(usize, Instant)>,
+    start_expiry_deadline: Option<Instant>,
     cleanup_time: Duration,
 }
 
@@ -2902,7 +2927,7 @@ fn native_storage_reply(
                     .push_str(". No search was sent for the outstanding reservation");
             }
         }
-        diagnostic.message.push_str(". Restore file access, export the exact attempt with --write-lookup PATH, and attach bound terminal evidence via --settle-native FILE.");
+        diagnostic.message.push_str(". Restore file access and run --resume to recover the attempt once nobody has requested the job for two minutes.");
     } else {
         if let Some(failure) = live
             .or(saved.as_ref())
@@ -3303,6 +3328,7 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
                 Ok(job)
             }
             Err(d) => {
+                let start_ended = self.backend.cleanup_now();
                 let phase =
                     network::resolved_start_error_phase(self.backend.start_dispatch_phase(), &d);
                 self.transient_failure = self.backend.search_failure_can_pass(&d);
@@ -3320,6 +3346,7 @@ impl<B: SearchBackend> SearchBackend for NativeBackend<'_, B> {
                 attempt.dispatch_phase = Some(phase);
                 attempt.dispatch_ended_at = Some(ended_at);
                 if phase == network::DispatchPhase::StartAmbiguous {
+                    self.start_expiry_deadline = Some(start_ended + network::CLEANUP_WINDOW);
                     attempt.outcome = "ambiguous".into();
                     self.save()?;
                 } else {
@@ -3587,6 +3614,13 @@ fn native_run_has_search_budget(state: &State) -> bool {
         && search_time(state, &session.now()).is_ok()
 }
 
+fn wait_for_start_expiry(backend: &mut impl SearchBackend, deadline: Instant) -> bool {
+    !network::CANCELLED.load(Ordering::Relaxed)
+        && (backend.cleanup_now() >= deadline || backend.wait_for_cleanup_until(deadline).is_ok())
+        && backend.cleanup_now() >= deadline
+        && !network::CANCELLED.load(Ordering::Relaxed)
+}
+
 pub fn recover_native_cleanup(
     path: &Path,
     backend: &mut impl SearchBackend,
@@ -3627,6 +3661,32 @@ pub fn recover_native_cleanup(
     for index in 0..attempts {
         let attempt = &state.session.as_ref().expect("session checked").attempts[index];
         if !attempt_uncertain(Transport::Native, attempt) {
+            continue;
+        }
+        if native_recovery::start_can_expire(attempt) {
+            let old_enough = native_recovery::resume_without_wait_at(attempt)?
+                .is_some_and(|at| at <= backend.cleanup_wall_time());
+            let wait = if old_enough {
+                Duration::ZERO
+            } else {
+                network::CLEANUP_WINDOW
+            };
+            let deadline = backend.cleanup_now() + wait;
+            close_native_idle_period(&mut state)?;
+            if state.status != "failed" {
+                state.status = "cleanup-pending".into();
+            }
+            store(&writer, &state)?;
+            attempted_cleanup = true;
+            if !wait_for_start_expiry(backend, deadline) {
+                break;
+            }
+            let session = state.session.as_mut().expect("session checked");
+            session.attempts[index].outcome = native_recovery::START_EXPIRED.into();
+            if state.status != "failed" && !has_in_flight(&state) {
+                state.status = "paused".into();
+            }
+            store(&writer, &state)?;
             continue;
         }
         let Some(job) = attempt.job_id.clone() else {
@@ -3770,7 +3830,15 @@ fn run_native_step(
     let remaining = elapsed(&state, &clock(&state))?;
     let request = state.request.clone();
     let started = Instant::now();
-    let (candidate, mut report, write_failure, unsaved_start, transient_failure, signed_out) = {
+    let (
+        candidate,
+        mut report,
+        write_failure,
+        unsaved_start,
+        start_expiry_deadline,
+        transient_failure,
+        signed_out,
+    ) = {
         let mut checkpoint = NativeBackend {
             writer: &writer,
             state: &mut state,
@@ -3782,6 +3850,7 @@ fn run_native_step(
             transient_failure: false,
             write_failure: None,
             unsaved_start: None,
+            start_expiry_deadline: None,
             cleanup_time: Duration::ZERO,
         };
         let sparse_fieldset_fallback = checkpoint
@@ -3802,6 +3871,7 @@ fn run_native_step(
             report,
             checkpoint.write_failure,
             checkpoint.unsaved_start,
+            checkpoint.start_expiry_deadline,
             checkpoint.transient_failure,
             checkpoint.signed_out,
         )
@@ -3842,13 +3912,55 @@ fn run_native_step(
         return native_storage_reply(path, diagnostic, Some(&state), unrecorded);
     }
     if has_in_flight(&state) {
-        state
-            .session
-            .as_mut()
-            .expect("session checked")
-            .pause_now()?;
+        if start_expiry_deadline.is_some() {
+            close_native_idle_period(&mut state)?;
+        } else {
+            state
+                .session
+                .as_mut()
+                .expect("session checked")
+                .pause_now()?;
+        }
         state.status = "cleanup-pending".into();
         store(&writer, &state)?;
+        if let Some(deadline) = start_expiry_deadline
+            && wait_for_start_expiry(backend, deadline)
+        {
+            let attempt = state
+                .session
+                .as_mut()
+                .and_then(|s| s.attempts.last_mut())
+                .ok_or_else(tampered)?;
+            attempt.outcome = native_recovery::START_EXPIRED.into();
+            let mut diagnostic = attempt
+                .receipt
+                .as_ref()
+                .and_then(|r| r.diagnostic.clone())
+                .unwrap_or_else(|| {
+                    error(
+                        "HTTP_START_AMBIGUOUS",
+                        "The search start returned no job ID.",
+                    )
+                });
+            diagnostic
+                .message
+                .truncate(diagnostic.message.trim_end_matches(['.', ' ']).len());
+            diagnostic
+                .message
+                .push_str(". The unknown start expired and stays charged.");
+            if native_run_has_search_budget(&state) {
+                diagnostic.message.push_str(
+                    " Run --resume to keep saved answers and run the outstanding search.",
+                );
+            } else {
+                diagnostic
+                    .message
+                    .push_str(" The run has no search allowance left.");
+            }
+            state.status = "paused".into();
+            store(&writer, &state)?;
+            return Ok(progress(&state, "paused", vec![], false, vec![diagnostic]));
+        }
         return current_output(&state);
     }
     if network::CANCELLED.load(Ordering::Relaxed) {

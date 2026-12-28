@@ -277,6 +277,10 @@ Native polls keep their usual quick retries and retry sign-in once on HTTP `401`
 
 If the run cannot confirm deletion of a saved job, it returns `cleanup-pending` with exit `3`. The diagnostic includes the last failure and tells the caller when to repeat `--resume`. A complete answer is saved before its job is deleted. After deletion is confirmed, an answer that arrived within budget is accepted using its original arrival time, including after recovery in a separate invocation. `--cleanup-status` exposes the optional `pending_attempts[].cleanup` object with `tries` and `last_failure` (`code`, `http_status` and `failed_at`). `http_status` is `null` when no status was available. The report excludes provider error bodies.
 
+A saved native attempt with an unknown start and no saved job ID can end as `start-expired`. It still counts toward `max_queries` and supplies no capture. The original command waits 120 seconds from the end of the failed start, then pauses with exit `3` and its diagnostic. On resume, an end time at least ten minutes in the past allows immediate expiry. Otherwise resume waits 120 seconds, including for a reservation with no end time. Ctrl-C can interrupt the wait. Waiting uses no active search time.
+
+`--cleanup-status` is read only. It counts eligible pending attempts in `cleanup_summary.start_expiry_available` and recorded expirations in `cleanup_summary.expired_starts`. Pending attempts expose the UTC `resume_without_wait_at` when the fast path is available. Resolved attempts appear in `settled_attempts` with `outcome: "start-expired"` and `cleanup_source: "start-expiry"`. Completed native proofs retain the distinct charged outcome and advance the capture sequence only for accepted answers.
+
 ## Result assessment
 
 Send `{schema_version:1, id?, query:STRING, result:ENTIRE_SAVED_MCP_JSON, context?:{}}`. A valid request includes the entire payload, not only rows. `--query-file`/`--result` is an alternative adapter, not this wrapper. Assessment requests reject duplicate object keys, including inside `result`, and require one JSON document. Saved-result files separately support identical host-rendered repeats.

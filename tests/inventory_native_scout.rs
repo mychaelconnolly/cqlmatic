@@ -449,6 +449,10 @@ fn native_scout_only_refuses_both_relay_initialization_paths() {
 struct AmbiguousStart(usize);
 
 impl SearchBackend for AmbiguousStart {
+    fn wait_for_cleanup_until(&mut self, _: Instant) -> Result<(), Diagnostic> {
+        Err(Diagnostic::error("CANCELLED", "Synthetic interruption"))
+    }
+
     fn start(
         &mut self,
         repository: &str,
@@ -981,7 +985,7 @@ fn native_scout_cleanup_status_and_reopen_report_no_change_and_import_native_sco
 }
 
 #[test]
-fn exhausted_scout_only_pause_never_recommends_unavailable_resume() {
+fn exhausted_scout_only_can_settle_without_recommending_more_searches() {
     let dir = Temp::new();
     let state = dir.0.join("scout-exhausted.json");
     mcp::init_resumable(
@@ -1002,23 +1006,15 @@ fn exhausted_scout_only_pause_never_recommends_unavailable_resume() {
     assert_eq!(pending_status["completion_outcome"], Value::Null);
     assert_eq!(pending_status["active_pack_updated"], false);
     assert_eq!(
-        pending_status["cleanup_summary"]["manual_settlement_required"],
+        pending_status["cleanup_summary"]["start_expiry_available"],
         1
     );
     let pending_action = pending_status["next_action"].as_str().unwrap();
+    assert!(pending_action.contains("--resume"), "{pending_action}");
     assert!(
-        pending_action.contains("--write-lookup"),
+        pending_action.contains("No new searches can start"),
         "{pending_action}"
     );
-    assert!(
-        pending_action.contains("--settle-native"),
-        "{pending_action}"
-    );
-    assert!(
-        !pending_action.contains("run `--resume` separately"),
-        "{pending_action}"
-    );
-    assert!(pending_action.contains("unavailable"), "{pending_action}");
 
     let lookup_path = dir.0.join("scout-lookup.json");
     let summary = mcp::write_native_lookup(&state, &lookup_path).unwrap();

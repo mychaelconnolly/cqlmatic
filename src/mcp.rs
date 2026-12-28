@@ -3512,7 +3512,7 @@ mod recovery_tests {
             if self.fault_at == "provider-error" {
                 return Err(Diagnostic::error("LOCAL_IO", "Cannot read search input."));
             }
-            if self.starts.len() == 2 && self.fault_at == "start" {
+            if self.starts.len() == 2 && matches!(self.fault_at, "start" | "start-delete-failed") {
                 storage::inject_snapshot_write_failure(self.state, self.failed_saves);
             }
             Ok(format!("synthetic-job-{}", self.starts.len()))
@@ -3535,7 +3535,9 @@ mod recovery_tests {
             if job == "synthetic-job-2" && matches!(self.fault_at, "stop" | "stop-failed") {
                 storage::inject_snapshot_write_failure(self.state, self.failed_saves);
             }
-            if job == "synthetic-job-2" && self.fault_at == "stop-failed" {
+            if job == "synthetic-job-2"
+                && matches!(self.fault_at, "stop-failed" | "start-delete-failed")
+            {
                 return Err(Diagnostic::error("STOP_DENIED", "Synthetic failure."));
             }
             if job == "synthetic-job-2" && self.failed_stops > 0 {
@@ -3564,6 +3566,15 @@ mod recovery_tests {
             _: Instant,
         ) -> Result<(), Diagnostic> {
             self.clock = Some(self.cleanup_now() + delay);
+            Ok(())
+        }
+
+        fn wait_for_cleanup_until(&mut self, deadline: Instant) -> Result<(), Diagnostic> {
+            assert_eq!(
+                deadline.duration_since(self.cleanup_now()),
+                Duration::from_secs(120)
+            );
+            self.clock = Some(deadline);
             Ok(())
         }
 
@@ -3607,6 +3618,7 @@ mod recovery_tests {
             ("answer", 2, 0, 2, false),
             ("start", 4, 0, 1, true),
             ("start", 1000, 0, 1, true),
+            ("start-delete-failed", 1000, 0, 1, true),
         ] {
             let run = empty_run();
             init_resumable(
@@ -3635,7 +3647,7 @@ mod recovery_tests {
                 json!(output)
             );
             assert_eq!(output.exit_code(), 3);
-            let unsaved_start = fault_at == "start" && failed_saves == 1000;
+            let unsaved_start = fault_at.starts_with("start") && failed_saves == 1000;
             let cleanup_pending = matches!(fault_at, "capture" | "stop" | "stop-failed")
                 && failed_saves == 2
                 || unsaved_start;
@@ -3670,10 +3682,16 @@ mod recovery_tests {
                 assert_eq!(output.diagnostics.len(), 1);
                 assert!(
                     diagnostic.message.contains("synthetic-job-2")
-                        && diagnostic.message.contains("confirmed")
-                        && diagnostic.message.contains("--settle-native")
+                        && diagnostic
+                            .message
+                            .contains(if fault_at == "start-delete-failed" {
+                                "deletion unconfirmed"
+                            } else {
+                                "deletion confirmed"
+                            })
+                        && diagnostic.message.contains("--resume")
                 );
-                assert!(!diagnostic.message.contains("--resume"));
+                assert!(!diagnostic.message.contains("--settle-native"));
             } else {
                 assert!(diagnostic.message.contains("--resume"));
             }
@@ -3692,6 +3710,19 @@ mod recovery_tests {
                 assert_eq!(
                     resume(&run.state).unwrap_err().code,
                     "DISCOVERY_CLEANUP_PENDING"
+                );
+                let stops = backend.stopped.clone();
+                backend.fault_at = "";
+                let paused = recover_native_cleanup(&run.state, &mut backend).unwrap();
+                assert_eq!((paused.status, paused.answered), ("paused", 1));
+                assert_eq!(backend.stopped, stops);
+                let cleanup = native_cleanup_status(&run.state).unwrap();
+                assert_eq!(cleanup["cleanup_summary"]["expired_starts"], 1);
+                assert_eq!(cleanup["attempts"], 2);
+                resume(&run.state).unwrap();
+                assert_eq!(
+                    run_native(&run.state, &mut backend).unwrap().status,
+                    "complete"
                 );
                 continue;
             }
@@ -3777,10 +3808,8 @@ mod recovery_tests {
             let message = &paused.diagnostics[0].message;
             if status == "cleanup-pending" {
                 assert_eq!(backend.cleanup_now() - started, Duration::from_secs(120));
-                assert!(
-                    message.contains("No search was sent") && message.contains("--settle-native")
-                );
-                assert!(!message.contains("--resume"));
+                assert!(message.contains("No search was sent") && message.contains("--resume"));
+                assert!(!message.contains("--settle-native"));
             } else {
                 assert!(message.contains("--resume"));
                 assert!(!has_in_flight(&inspect_state(&run.state).unwrap()));
@@ -3858,6 +3887,10 @@ mod recovery_tests {
 
         fn wait_for_cleanup_retry(&mut self, _: Duration, _: Instant) -> Result<(), Diagnostic> {
             Ok(())
+        }
+
+        fn wait_for_cleanup_until(&mut self, _: Instant) -> Result<(), Diagnostic> {
+            Err(Diagnostic::error("CANCELLED", "Synthetic interruption"))
         }
 
         fn start_dispatch_phase(&self) -> Option<crate::network::DispatchPhase> {
