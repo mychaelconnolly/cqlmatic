@@ -959,3 +959,25 @@ fn check_leaves_explicit_limits_and_bounded_input_quiet() {
         );
     }
 }
+
+#[test]
+fn typed_top_keeps_out_of_range_limits_visible_before_folding_head() {
+    for limit in [24_577, 200_000, 200_001] {
+        let result = generate(json!([
+            {"op":"call","function":"top","args":[
+                {"value":{"kind":"literal","value":"shade"}},
+                {"name":"limit","value":{"kind":"literal","value":limit}}
+            ]},
+            {"op":"head","limit":3}
+        ]));
+        assert_eq!(result.outcome, Outcome::Invalid, "{limit}: {result:?}");
+        assert!(result.query.is_none());
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_ARGUMENT_RANGE"),
+            "{limit}: {result:?}"
+        );
+    }
+}
