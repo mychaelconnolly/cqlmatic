@@ -1436,14 +1436,14 @@ fn applied_value_observations_advance_cumulative_clock_without_display_only_bump
     let r = wf.import(&inc, Some("update"));
     assert_eq!(Workflow::active(&r).created_at, day(10));
 
-    // A day 6-7 positive observation cannot clear the undated negative once the clock is day 10.
+    // The value's newer date must leave the field's original day-5 boundary intact.
     let mut earlier = measured(8, 7, Some(true), Some(true), "prov:day7");
     earlier.data.fields[0]["path"] = json!("absent");
     earlier.data.fields[0]["id"] = json!("env:field:absent");
     reseal(&mut earlier);
     let second = wf.import(&earlier, Some("update"));
     let q = "#repo=example_repo #type=example_type | absent=* | count()";
-    strict(&wf, &Workflow::active(&second), q, 1, "needs-context");
+    strict(&wf, &Workflow::active(&second), q, 0, "ready");
 }
 
 #[test]

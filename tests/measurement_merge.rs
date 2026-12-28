@@ -849,6 +849,89 @@ fn daily_runs_use_the_import_date_for_undated_negative_fields() {
     }
 }
 
+#[test]
+fn a_legacy_cumulative_map_uses_the_parent_date_after_field_evidence() {
+    let mut initial = pack(
+        "2026-01-02T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        "2026-01-04T00:00:00Z",
+        false,
+        None,
+    );
+    initial.data.fields[0]["observation_window"] = Value::Null;
+    initial.content_digest = initial.digest().unwrap();
+    let mut unrelated = source_pack(
+        "2026-01-06T00:00:00Z",
+        "2026-01-06T01:00:00Z",
+        "2026-01-06T02:00:00Z",
+        true,
+    );
+    unrelated.data.sources[0]["id"] = json!("env:repo:other");
+    unrelated.data.sources[0]["selectors"]["repo"] = json!("other");
+    unrelated.content_digest = unrelated.digest().unwrap();
+    let legacy = environment::merge_historical_with_writer(
+        &initial,
+        &unrelated,
+        "0.1.20",
+        &initial.knowledge_revision,
+    )
+    .unwrap();
+    let legacy: Pack = serde_json::from_slice(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+    legacy.validate().unwrap();
+    assert_eq!(field(&legacy), field(&initial));
+
+    let mut new = pack(
+        "2026-01-06T00:00:00Z",
+        "2026-01-07T00:00:00Z",
+        "2026-01-07T01:00:00Z",
+        true,
+        None,
+    );
+    set_start(&mut new, "2026-01-04T00:00:00Z");
+    let (kept, notices) = environment::merge_with_notices(&legacy, &new).unwrap();
+    assert_eq!(field(&kept), field(&initial));
+    assert!(notices[0].message.contains(&initial.created_at));
+    set_start(&mut new, "2026-01-05T00:00:00Z");
+    let updated = environment::import_update(&legacy, &new, &BTreeSet::new()).unwrap();
+    assert_eq!(field(&updated.pack), field(&new));
+    let (refreshed, notices) = environment::merge_with_notices(&legacy, &new).unwrap();
+    assert_eq!(field(&refreshed), field(&new));
+    assert!(notices.is_empty(), "{notices:?}");
+}
+
+#[test]
+fn a_refresh_that_omits_a_dated_field_starts_a_new_boundary() {
+    let initial = pack(
+        "2026-01-02T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        "2026-01-04T00:00:00Z",
+        true,
+        None,
+    );
+    let omission = source_pack(
+        "2026-01-05T00:00:00Z",
+        "2026-01-05T01:00:00Z",
+        "2026-01-05T02:00:00Z",
+        true,
+    );
+    let omitted = environment::merge(&initial, &omission).unwrap();
+    assert_eq!(field(&omitted)["refresh_status"], "not-reobserved");
+    let mut later = pack(
+        "2026-01-07T00:00:00Z",
+        "2026-01-07T01:00:00Z",
+        "2026-01-07T02:00:00Z",
+        true,
+        None,
+    );
+    set_start(&mut later, "2026-01-05T00:00:00Z");
+    let (kept, notices) = environment::merge_with_notices(&omitted, &later).unwrap();
+    assert_eq!(field(&kept), field(&omitted));
+    assert!(notices[0].message.contains(&omission.created_at));
+    set_start(&mut later, "2026-01-06T00:00:00Z");
+    let refreshed = environment::merge(&omitted, &later).unwrap();
+    assert_eq!(field(&refreshed), field(&later));
+}
+
 fn undated_source_negative() -> Pack {
     let mut old = pack(
         "2026-01-02T00:00:00Z",
