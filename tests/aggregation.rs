@@ -234,7 +234,7 @@ fn aggregate_outputs_written_twice_warn_and_fail_strict_checks() {
         ("stats([n:=count(), n:=sum(points)])", "n"),
         ("stats([count(as=n), sum(points,as=n)])", "n"),
         ("[n:=count(), n:=sum(points)]", "n"),
-        ("stats([count(), count(as=_count)])", "_count"),
+        ("stats([count(), sum(points, as=_count)])", "_count"),
         ("groupBy([k], function=[k:=count()], limit=2)", "k"),
         (
             "groupBy([k], function={k:=1 | selectLast(k)}, limit=2)",
@@ -264,6 +264,9 @@ fn aggregate_outputs_written_twice_warn_and_fail_strict_checks() {
         "stats([n:=count(), total:=sum(points)])",
         "stats([n:=count(), N:=sum(points)])",
         "stats([n:=count()]) | stats([n:=sum(n)])",
+        // Two equal counts leave one value for the field.
+        "stats([count(), count(as=_count)])",
+        "groupBy(k, function=[collect([b, x]), collect(b)], limit=2)",
         "groupBy([k], function=[n:=count()], limit=2)",
         "groupBy([k], limit=2)",
         "groupBy([k], function=[selectLast(k), selectFromMax(x, include=[k])], limit=2)",
@@ -312,19 +315,21 @@ fn nested_calls_keep_accuracy_requirements_and_ordering_expires() {
     for q in ["count(distinct=true)", "stats(count(distinct=true))"] {
         assert_eq!(check(q, false).outcome, Outcome::Invalid, "{q}");
     }
-    for (q, code) in [
+    for (q, code, outcome) in [
         (
             "stats(count(user,distinct=true))",
             "CQL_APPROXIMATE_DISTINCT",
+            Outcome::Ready,
         ),
-        ("stats(groupBy(user))", "CQL_GROUPBY_LIMIT"),
+        ("stats(groupBy(user))", "CQL_GROUPBY_LIMIT", Outcome::Ready),
         (
             "stats(groupBy([],function=count()))",
             "CQL_EMPTY_GROUP_KEYS",
+            Outcome::NeedsFix,
         ),
     ] {
         let r = check(q, false);
-        assert_eq!(r.outcome, Outcome::Ready);
+        assert_eq!(r.outcome, outcome);
         assert!(r.diagnostics.iter().any(|d| d.code == code), "{q}");
     }
     for aggregate in [

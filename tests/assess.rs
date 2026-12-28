@@ -4640,7 +4640,7 @@ fn wildcard_projections_keep_visible_counts_without_inventing_columns() {
         for count in [0, 7] {
             let payload = json!({"result":[{"events":count}]});
             let wildcard = assess(
-                &format!(r#"count(as=events) | {selector}(["event*"])"#),
+                &format!(r#"count(as=events) | {selector}(["event?"])"#),
                 payload.clone(),
             );
             let literal = assess(&format!("count(as=events) | {selector}([events])"), payload);
@@ -4656,7 +4656,7 @@ fn wildcard_projections_keep_visible_counts_without_inventing_columns() {
         }
     }
     let raw = assess(
-        r#"select(["event*","host"])"#,
+        r#"select(["event?","host"])"#,
         json!({"result":[{"events":1,"host":"h"},{"host":"h"}]}),
     );
     assert_eq!(raw.outcome, AssessOutcome::NoFindings, "{:?}", raw.findings);
@@ -4665,7 +4665,7 @@ fn wildcard_projections_keep_visible_counts_without_inventing_columns() {
         ["events", "host"]
     );
     let dropped = assess(
-        r#"count(as=events) | select(["host*"]) | events := 0 | select(["event*"])"#,
+        r#"count(as=events) | select(["host?"]) | events := 0 | select(["event?"])"#,
         json!({"result":[{"events":0}]}),
     );
     assert!(
@@ -5071,6 +5071,7 @@ fn in_place_text_normalization_keeps_source_coverage() {
         ),
         ("a.b.user := text:trim(a.b.user)", true),
         ("text:trim(a.b.user, as=a.b.user, mode=end)", true),
+        ("text:trim(string=a.b.user, as=a.b.user)", true),
         ("eval(a.b.user=lower(a.b.user))", true),
         (r#"a.b.user := text:trim("a.b.user")"#, false),
         ("a.b.user := lower(a.b.login)", false),
@@ -5229,8 +5230,8 @@ fn case_with_an_open_branch_has_open_output_columns() {
 #[test]
 fn wildcard_select_keeps_a_known_output_set_closed() {
     let result = assess_accepted(
-        r#"select([a,b]) | select(["a*"])"#,
-        json!({"result":[{"a":1,"added":2}]}),
+        r#"select([aa,bb]) | select(["a?"])"#,
+        json!({"result":[{"aa":1,"added":2}]}),
     );
     finding(&result, "RESULT_UNEXPECTED_COLUMNS", Severity::Warning);
 }

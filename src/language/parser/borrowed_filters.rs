@@ -651,36 +651,65 @@ impl Parser<'_> {
         }
     }
 
+    /// `name = a + "text" + b`, where plus signs join quoted text and fields behind an equals sign.
     fn text_arithmetic(&mut self, source: &str, start: usize) -> Option<(usize, String)> {
         let (name, after_name) = operand(source)?;
-        let literal = after_name.trim_start().strip_prefix('=')?.trim_start();
-        if !literal.starts_with('"') || !expression_name(name) {
+        let first = after_name.trim_start().strip_prefix('=')?.trim_start();
+        if !expression_name(name) {
             return None;
         }
-        let at = start + source.len() - literal.len();
-        let (text, end, _) = self.borrowed_text(at)?;
-        if field_like_identifier(&text) || is_number(&text) {
-            return None;
+        let mut at = start + source.len() - first.len();
+        let mut format = String::new();
+        let mut fields = Vec::new();
+        let mut texts = Vec::new();
+        loop {
+            if self.input[at..self.pos].starts_with('"') {
+                let (text, end, _) = self.borrowed_text(at)?;
+                if end > self.pos {
+                    return None;
+                }
+                format.push_str(&text.replace('%', "%%"));
+                texts.push(text);
+                at = end;
+            } else {
+                let (field, tail) = operand(&self.input[at..self.pos])?;
+                if !expression_name(field) {
+                    return None;
+                }
+                format.push_str("%s");
+                fields.push(field.to_owned());
+                at = self.pos - tail.len();
+            }
+            let Some(next) = self.input[at..self.pos]
+                .strip_prefix(query_space)
+                .and_then(|tail| tail.trim_start().strip_prefix('+'))
+                .and_then(|tail| tail.strip_prefix(query_space))
+            else {
+                break;
+            };
+            at = self.pos - next.trim_start().len();
         }
-        let (right, tail) = operand(
-            self.input[end..self.pos]
-                .strip_prefix(query_space)?
-                .trim_start()
-                .strip_prefix('+')?
-                .strip_prefix(query_space)?
-                .trim_start(),
-        )?;
-        if !expression_name(right)
-            || tail
+        let compared = match texts.as_slice() {
+            [] => true,
+            [text] => fields.len() < 2 && (field_like_identifier(text) || is_number(text)),
+            _ => false,
+        };
+        if compared
+            || fields.is_empty()
+            || self.input[at..self.pos]
                 .trim_start()
                 .starts_with(['=', '<', '>', '!', '+', '-', '*', '/', '%', '('])
         {
             return None;
         }
-        let format = quote(&format!("{}%s", text.replace('%', "%%")));
+        let fields = if let [field] = fields.as_slice() {
+            field.clone()
+        } else {
+            format!("[{}]", fields.join(", "))
+        };
         Some((
-            self.pos - tail.len() - start,
-            format!("{name} := format({format}, field={right})"),
+            at - start,
+            format!("{name} := format({}, field={fields})", quote(&format)),
         ))
     }
 

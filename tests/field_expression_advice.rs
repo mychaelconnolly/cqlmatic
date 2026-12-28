@@ -186,7 +186,7 @@ fn discarded_lower_output_is_reported_only_when_the_input_is_read_later() {
         "lower(UserName) | groupBy(UserName, function=count(_lower), limit=max)",
         "lower(UserName) | groupBy(UserName, function={_lower=* | count()}, limit=max)",
         "lower(UserName) | UserName=* | select([UserName, _lower])",
-        r#"lower(UserName) | UserName=* | select(["*"])"#,
+        r#"lower(UserName) | UserName=* | select(["_lowe?", UserName])"#,
         "lower(UserName) | UserName=*",
         "lower(UserName) | groupBy(host, limit=max)",
         "lower(UserName) | UserName=* | test(getField(name) == \"bob\") | count()",
@@ -200,8 +200,12 @@ fn numeric_weekday_output_can_be_mistaken_for_a_name() {
     for (query, day) in [
         (r#"time:dayOfWeek(as=day) | day = "Monday""#, 1),
         (r#"day := time:dayOfWeek(@timestamp) | day != "Sunday""#, 7),
+        (
+            r#"day := time:dayOfWeek(@timestamp) | kind=* | in(day, values=["friday"])"#,
+            5,
+        ),
     ] {
-        let message = expect(query, Outcome::Ready, "CQL_WEEKDAY_NAME");
+        let message = expect(query, Outcome::NeedsFix, "CQL_WEEKDAY_NAME");
         assert!(message.contains(&format!("Use {day} here")), "{message}");
     }
     for query in [

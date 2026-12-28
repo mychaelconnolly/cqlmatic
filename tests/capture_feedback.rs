@@ -1213,32 +1213,42 @@ fn groupby_without_check_record_and_changed_evidence_and_indeterminate_cases() {
 
 #[test]
 fn wildcard_drop_marks_accepted_fields_outside_output_projection() {
-    for (pipeline, row) in [
+    for (pipeline, row, projects_removed) in [
         (
-            r#"table([foo, bar]) | drop("foo*")"#,
+            r#"table([foo, bar]) | drop("foo*", mode=glob)"#,
             json!({"bar": "kept"}),
+            false,
         ),
         (
-            r#"foo=* bar=* | drop("foo*") | head(5)"#,
+            r#"foo=* bar=* | drop("foo*", mode=glob) | head(5)"#,
             json!({"bar": "kept"}),
+            false,
         ),
         (
-            r#"foo=* | drop(["foo*"]) | table([foo, bar])"#,
+            r#"foo=* | drop(["foo*"], mode=glob) | table([foo, bar])"#,
             json!({"bar": "kept"}),
+            true,
         ),
         (
-            r#"foo=* | drop("foo*") | select([foo, bar])"#,
+            r#"foo=* | drop("foo*", mode=glob) | select([foo, bar])"#,
             json!({"bar": "kept"}),
+            true,
         ),
         (
-            r#"foo=* | drop(["foo*"]) | groupBy([foo, bar], limit=max)"#,
+            r#"foo=* | drop(["foo*"], mode=glob) | groupBy([foo, bar], limit=max)"#,
             json!({"bar": "kept", "_count": 1}),
+            true,
         ),
     ] {
         let dir = Temp::new();
         dir.confirm_with_pack();
+        let accept_drop = if projects_removed {
+            "// cqlmatic accept CQL_DROPPED_FIELD: observe the deliberately removed field\n"
+        } else {
+            ""
+        };
         let query = format!(
-            "// cqlmatic accept CQL_UNMAPPED_FIELD: inspect wildcard drop\n#type=synthetic | {pipeline}"
+            "{accept_drop}// cqlmatic accept CQL_UNMAPPED_FIELD: inspect wildcard drop\n#type=synthetic | {pipeline}"
         );
         let (code, initial) = dir.check_json(&query);
         assert_eq!(code, 0, "{pipeline}: {initial}");
@@ -1550,10 +1560,10 @@ fn generated_aliases_and_derived_names_are_excluded_from_source_field_feedback()
         ),
         // Wildcard projections exclude wildcard tokens and preserve prior derived exclusions.
         (
-            "#type=synthetic | groupBy([A, B], function=count(as=n), limit=max) | table([\"*\"]) | sort(n, order=desc, limit=max)",
+            "#type=synthetic | groupBy([A, B], function=count(as=n), limit=max) | table([A, B, n]) | sort(n, order=desc, limit=max)",
             vec!["A", "B"],
         ),
-        ("#type=synthetic | A=* | table([\"A*\", B])", vec!["A", "B"]),
+        ("#type=synthetic | A=* | table([\"?\", B])", vec!["A", "B"]),
     ] {
         let dir = Temp::new();
         dir.confirm_with_pack();

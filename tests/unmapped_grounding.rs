@@ -601,13 +601,13 @@ fn a_field_that_one_branch_still_has_is_not_called_removed() {
     let array = r#"#repo=alpha_repo | splitString(user.name, by="-", as=x)"#;
     for steps in [
         r#"select([a, user.name]) | splitString(user.name, by="-", as=x) | case { a=v0; * | drop([x[1]]) } | x[1]=x"#,
-        r#"table([user.name, x[0]], limit=max) | splitString(user.name, by="-", as=x) | case { user.name=v0 | select([x[0], "a*"]); * } | x[2]=x"#,
+        r#"table([user.name, x[0]], limit=max) | splitString(user.name, by="-", as=x) | case { user.name=v0 | select([x[0], "a?"]); * } | x[2]=x"#,
         "drop(src.ip) | case { user.name=a | src.ip := user.name; * } | src.ip=*",
         "case { user.name=a | drop(src.ip); * } | src.ip=*",
         "rename(field=src.ip, as=a) | case { user.name=v0 | rename(field=a, as=ab); * } | a=x",
         r#"splitString(user.name, by="-", as=x) | case { a=v0 | array:drop("x[]"); * | select([x[0]]) } | x[0]=x"#,
         r#"splitString(user.name, by="-", as=x) | case { a=v0 | array:drop("x[]"); * | select([x[0]]) } | array:contains("x[]", value=x)"#,
-        r#"table([user.name], limit=max) | kvParse(user.name) | select(["a*"]) | ab=x"#,
+        r#"table([user.name], limit=max) | kvParse(user.name) | select(["a?"]) | ab=x"#,
     ] {
         let result = check(&format!("#repo=alpha_repo | {steps}"), None, false);
         assert_eq!(result.outcome, Outcome::Ready, "{steps}: {result:?}");
@@ -641,7 +641,7 @@ fn a_field_that_one_branch_still_has_is_not_called_removed() {
     // What a projection with a pattern leaves out is gone, also after a parser that may have written it.
     for (query, field) in [
         (
-            r#"table([user.name], limit=max) | kvParse(user.name) | case { a=v0 | select(["a*"]); * | drop([c]) } | c=x"#,
+            r#"table([user.name], limit=max) | kvParse(user.name) | case { a=v0 | select(["a?"]); * | drop([c]) } | c=x"#,
             "c",
         ),
         (

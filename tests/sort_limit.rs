@@ -898,7 +898,6 @@ fn check_leaves_explicit_limits_and_bounded_input_quiet() {
         "stats(head(10)) | sort(@timestamp) | count()",
         "stats() | sort(_count) | count()",
         "stats([count(), head(200)]) | sort(@timestamp) | count()",
-        "stats([head(20), tail(10)]) | sort(@timestamp) | count()",
         "head(10) | groupBy(k, function=head(250), limit=1) | sort(k) | count()",
         "head(20) | groupBy(k, function=head(20)) | sort(k) | count()",
         "head(200) | partition(condition=test(value > 0), function=head(5)) | sort(@timestamp) | count()",
@@ -937,7 +936,25 @@ fn check_leaves_explicit_limits_and_bounded_input_quiet() {
             result.diagnostics
         );
     }
-    let result = check("#repo=alpha | sort(_count) | head(10)");
-    assert!(result.diagnostics.iter().any(|d| d.code == "CQL_SORT_HEAD"));
-    assert_eq!(default_row_limit(&result), None, "{:?}", result.diagnostics);
+    for (query, code) in [
+        ("#repo=alpha | sort(_count) | head(10)", "CQL_SORT_HEAD"),
+        // 20 times 10 rows stay within the default limit.
+        (
+            "stats([head(20), tail(10)]) | sort(@timestamp) | count()",
+            "CQL_PAIRED_ROWS",
+        ),
+    ] {
+        let result = check(query);
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == code),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert_eq!(
+            default_row_limit(&result),
+            None,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
 }

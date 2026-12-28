@@ -365,6 +365,14 @@ pub(crate) fn parse_with_parameters(input: &str) -> Result<(Pipeline, bool)> {
     parse_all(input).map(|(pipeline, _, _, parameters)| (pipeline, parameters))
 }
 
+/// Reparse a call to distinguish a default from literal text in the same argument list.
+pub(super) fn call_without_defaults(input: &str) -> Result<Call> {
+    let mut parser = Parser::new(input, 0, true);
+    parser.mask_defaults = true;
+    let name = parser.identifier()?;
+    parser.call(name, 0)
+}
+
 type Parsed = (
     Pipeline,
     Vec<std::ops::Range<usize>>,
@@ -505,6 +513,7 @@ struct Parser<'a> {
     /// Quoted strings of the stage being parsed, along the committed parse.
     strings: Vec<QuotedString>,
     parameters: Vec<usize>,
+    mask_defaults: bool,
     /// Where the innermost unfinished stage and its filter terms start, and the last complete call.
     stage: usize,
     terms: Vec<usize>,
@@ -590,6 +599,7 @@ impl<'a> Parser<'a> {
             comparisons: Vec::new(),
             strings: Vec::new(),
             parameters: Vec::new(),
+            mask_defaults: false,
             stage: pos,
             terms: Vec::new(),
             last_call: pos..pos,
@@ -1741,10 +1751,7 @@ impl Parser<'_> {
                         format!("not {tested}=*"),
                     )
                 }
-                Filter::Text(Pattern::Text(word))
-                    if word.eq_ignore_ascii_case("is")
-                        && (field_name || word == "IS" && !all_capitals(tested)) =>
-                {
+                Filter::Text(Pattern::Text(word)) if word.eq_ignore_ascii_case("is") => {
                     let (target, negated) = match next {
                         Some(Filter::Text(Pattern::Text(target))) => (target, false),
                         Some(Filter::Not(inner)) => match inner.as_ref() {
@@ -1754,18 +1761,38 @@ impl Parser<'_> {
                         _ => continue,
                     };
                     let source = &self.input[op_end..];
-                    if !spelling.strip_prefix(word).is_some_and(only_whitespace)
-                        || after_bare_text(source, target, negated).is_none()
-                    {
+                    if !spelling.strip_prefix(word).is_some_and(only_whitespace) {
                         continue;
                     }
-                    let hint = if target.eq_ignore_ascii_case("null") {
-                        if negated {
-                            format!("{tested}=*")
-                        } else {
-                            format!("not {tested}=*")
+                    let Some(after_target) = after_bare_text(source, target, negated) else {
+                        continue;
+                    };
+                    let null_field = match (
+                        tested.eq_ignore_ascii_case("null"),
+                        target.eq_ignore_ascii_case("null"),
+                    ) {
+                        (false, true) => Some(tested),
+                        (true, false)
+                            if simple_identifier(
+                                target.strip_prefix(['#', '@']).unwrap_or(target),
+                            ) =>
+                        {
+                            Some(target.as_str())
                         }
-                    } else if target.eq_ignore_ascii_case("empty") {
+                        _ => None,
+                    };
+                    if let Some(name) = null_field {
+                        let field_like =
+                            field_like_identifier(name) || word == "IS" && !all_capitals(name);
+                        if field_like || terms.len() == 3 {
+                            let replacement = presence_filter(name, !negated != negated_name);
+                            self.advise("CQL_NULL_TEXT", format!("This searches event text. Write {replacement}. To search for the phrase, put it in double quotes."), !field_like, Some(start..self.input.len() - after_target.len()));
+                        }
+                        continue;
+                    }
+                    let hint = if target.eq_ignore_ascii_case("empty")
+                        && (field_name || word == "IS" && !all_capitals(tested))
+                    {
                         if negated {
                             format!("({tested}=* {tested}!=\"\")")
                         } else {
@@ -2220,7 +2247,9 @@ impl Parser<'_> {
         {
             let tested = super::ast::field(field);
             let literal = pattern.render();
-            self.advise("CQL_NULL_TEXT", format!("This compares the text {literal}. For a literal comparison, write {tested}{op}{literal}. For presence, write {tested}=*. For absence, write not {tested}=*."), false, Some(start..self.pos));
+            let replacement = presence_filter(field, op == "=");
+            let intent = if op == "=" { "absence" } else { "presence" };
+            self.advise("CQL_NULL_TEXT", format!("For field {intent}, write {replacement}. To compare the text {literal}, write {tested}{op}{literal}."), false, Some(start..self.pos));
         }
         Ok(pattern)
     }
@@ -2581,6 +2610,11 @@ impl Parser<'_> {
                             }
                             value => coerce_quoted_number(value),
                         }
+                    } else if spec.is_some_and(|spec| spec.name == "communityId")
+                        && parameter == Some("proto")
+                        && let Value::Number(text) = value
+                    {
+                        value = Value::String(text);
                     }
                     // Only a string that is itself the argument denotes the regular expression.
                     if matches!(value, Value::String(_))
@@ -3101,7 +3135,11 @@ impl Parser<'_> {
                         value
                     };
                     p.expect("}")?;
-                    value
+                    if p.mask_defaults {
+                        Value::Parameter(String::new())
+                    } else {
+                        value
+                    }
                 } else {
                     Value::Parameter(p.parameter_name()?)
                 }

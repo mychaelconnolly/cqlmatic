@@ -249,9 +249,9 @@ fn repeated_regex_matches_do_not_produce_array_members() {
 
 #[test]
 fn wildcard_projections_keep_only_matching_array_outputs() {
-    let open = check(r#"#repo=example | select(["unknown*"])"#, true);
+    let open = check(r#"#repo=example | select(["unknown?"])"#, true);
     assert_eq!(open.outcome, Outcome::NeedsContext);
-    for projection in [r#"select(["us*"])"#, r#"table(["us*"],limit=max)"#] {
+    for projection in [r#"select(["us??"])"#, r#"table(["us??"],limit=max)"#] {
         for earlier in ["", "select(user) | "] {
             let prefix = format!(
                 r#"#repo=example | {earlier}parts := splitString(user, by=",") | {projection}"#
@@ -284,17 +284,17 @@ fn wildcard_projections_keep_only_matching_array_outputs() {
     }
     let prefix = r#"#repo=example | select(user) | parts := splitString(user, by=",")"#;
     for tail in [
-        r#"select(["parts*"]) | array:length("parts[]")"#,
-        r#"select(["parts[*]"]) | array:length("parts[]")"#,
-        r#"table(["*"],limit=max) | table([user,parts[0]])"#,
-        r#"select(["us*",parts[0]]) | table([user,parts[0]])"#,
-        r#"select(["us*",parts[0]]) | array:length("parts[]")"#,
+        r#"select(["parts[?]", "parts[??]"]) | array:length("parts[]")"#,
+        r#"select(["parts[?]"]) | array:length("parts[]")"#,
+        r#"table(["us??", "parts[?]"],limit=max) | table([user,parts[0]])"#,
+        r#"select(["us??",parts[0]]) | table([user,parts[0]])"#,
+        r#"select(["us??",parts[0]]) | array:length("parts[]")"#,
     ] {
         let result = check(&format!("{prefix} | {tail}"), true);
         assert_eq!(result.outcome, Outcome::Ready, "{tail}: {result:?}");
     }
     let dropped = check(
-        &format!(r#"{prefix} | select(["us*",parts[0]]) | table([parts[1]])"#),
+        &format!(r#"{prefix} | select(["us??",parts[0]]) | table([parts[1]])"#),
         true,
     );
     assert!(
@@ -305,11 +305,14 @@ fn wildcard_projections_keep_only_matching_array_outputs() {
             .any(|s| s.contains("parts[1]"))
     );
     let conditional = check(
-        r#"#repo=example | parts := splitString(user, by=",") | select(["us*",parts[0]]) | table([parts[0]])"#,
+        r#"#repo=example | parts := splitString(user, by=",") | select(["us??",parts[0]]) | table([parts[0]])"#,
         false,
     );
     assert_eq!(conditional.outcome, Outcome::Ready, "{conditional:?}");
-    for projection in [r#"select(["*"])"#, r#"table(["*"],limit=max)"#] {
+    for projection in [
+        r#"select(["us??", "items[?]"])"#,
+        r#"table(["us??", "items[?]"],limit=max)"#,
+    ] {
         let query = format!("#repo=example | select(user) | {projection} | table([items[0]])");
         assert_eq!(check(&query, false).outcome, Outcome::NeedsFix, "{query}");
     }
@@ -317,8 +320,11 @@ fn wildcard_projections_keep_only_matching_array_outputs() {
 
 #[test]
 fn successive_wildcard_projections_intersect_even_with_observed_inputs() {
-    for first in [r#"select(["us*"])"#, r#"table(["us*"], limit=max)"#] {
-        for second in [r#"select(["*"])"#, r#"table(["*"], limit=max)"#] {
+    for first in [r#"select(["us??"])"#, r#"table(["us??"], limit=max)"#] {
+        for second in [
+            r#"select(["us??", "items[?]"])"#,
+            r#"table(["us??", "items[?]"], limit=max)"#,
+        ] {
             let prefix = format!("#repo=example | {first} | {second}");
             for strict in [false, true] {
                 let dropped = check(&format!("{prefix} | table([items[0]], limit=max)"), strict);
@@ -343,16 +349,16 @@ fn successive_wildcard_projections_intersect_even_with_observed_inputs() {
         }
     }
     for stages in [
-        r#"select(["us*"]) | select(["*er"]) | user=*"#,
-        r#"select(["us*"]) | new_field := 1 | select(["new*"]) | new_field=1"#,
-        r#"select(["us*"]) | select(["*"]) | "items[0]" := 1 | items[0]=1"#,
-        r#"select(["us*"]) | select(["*"]) | test(user == "items[0]")"#,
-        r#"select(["us*"]) | select(["*"]) | rename(field=user, as=name) | name=*"#,
+        r#"select(["us??"]) | select(["??er"]) | user=*"#,
+        r#"select(["us??"]) | new_field := 1 | select(["new_?????"]) | new_field=1"#,
+        r#"select(["us??"]) | select(["us??", "items[?]"]) | "items[0]" := 1 | items[0]=1"#,
+        r#"select(["us??"]) | select(["us??", "items[?]"]) | test(user == "items[0]")"#,
+        r#"select(["us??"]) | select(["us??", "items[?]"]) | rename(field=user, as=name) | name=*"#,
     ] {
         let result = check(&format!("#repo=example | {stages}"), false);
         assert_eq!(result.outcome, Outcome::Ready, "{stages}: {result:?}");
     }
-    let q = r#"#repo=example | select(["us*"]) | select(["*"]) | table([items[0],user],limit=max)"#;
+    let q = r#"#repo=example | select(["us??"]) | select(["us??", "items[?]"]) | table([items[0],user],limit=max)"#;
     let parsed = cqlmatic::language::parser::parse(q).unwrap();
     let inputs = app::query_input_fields(&parsed, q, None);
     assert_eq!(
@@ -366,8 +372,8 @@ fn indexed_wildcards_preserve_just_the_matching_generated_members() {
     let start = r#"#repo=example | select(user) | parts := splitString(user, by=",")"#;
     for projection in [
         r#"select(["parts[?]"])"#,
-        r#"table(["parts[?]"], limit=max) | select(["*"])"#,
-        r#"select(["parts*"]) | table(["*[?]"], limit=max)"#,
+        r#"table(["parts[?]"], limit=max) | select(["parts[?]", "parts[??]"])"#,
+        r#"select(["parts[?]", "parts[??]"]) | table(["?????[?]"], limit=max)"#,
     ] {
         for strict in [true, false] {
             let prefix = format!("{start} | {projection}");
@@ -387,7 +393,7 @@ fn indexed_wildcards_preserve_just_the_matching_generated_members() {
     }
     let both = check(
         &format!(
-            r#"{start} | select(["parts[??]", parts[3]]) | select(["parts*"]) | table([parts[3],parts[10],parts[9]],limit=max)"#
+            r#"{start} | select(["parts[??]", parts[3]]) | select(["parts[?]", "parts[??]"]) | table([parts[3],parts[10],parts[9]],limit=max)"#
         ),
         true,
     );
@@ -404,8 +410,12 @@ fn indexed_wildcards_preserve_just_the_matching_generated_members() {
 
 #[test]
 fn wildcard_array_reads_respect_the_surviving_indices() {
-    for pattern in ["*", "items*", "items[?]", "items[??]"] {
-        let q = format!(r#"#repo=example | select(["{pattern}"]) | array:length("items[]")"#);
+    for projection in [
+        "",
+        r#"select(["items[?]"]) | "#,
+        r#"select(["items[??]"]) | "#,
+    ] {
+        let q = format!(r#"#repo=example | {projection}array:length("items[]")"#);
         let result = check(&q, false);
         assert_eq!(result.outcome, Outcome::Ready, "{q}");
         assert!(
@@ -424,7 +434,7 @@ fn wildcard_array_reads_respect_the_surviving_indices() {
     let prefix = r#"#repo=example | select(user) | parts := splitString(user, by=",")"#;
     for stages in [
         r#"select(["parts[?]"])"#,
-        r#"select(["parts[??]"]) | select(["*"])"#,
+        r#"select(["parts[??]"]) | select(["parts[?]", "parts[??]"])"#,
         r#"select(["parts[?]"]) | hint := "parts[0]""#,
     ] {
         let q = format!("{prefix} | {stages} | array:length(\"parts[]\")");
@@ -447,10 +457,13 @@ fn whole_array_reads_require_a_common_member_across_projections() {
     for (stages, survives) in [
         (r#"select(["parts[1?]"]) | select(["parts[?2]"])"#, true),
         (r#"select(["parts[1?]"]) | drop(["parts[10]"])"#, true),
-        (r#"select(["parts?1??"]) | select(["*?2]"])"#, true),
-        (r#"table(["*[?2]"], limit=max) | select(["p*[1?]"])"#, true),
+        (r#"select(["parts?1??"]) | select(["???????2]"])"#, true),
         (
-            r#"select(["parts[1*]"]) | select(["parts[*2]"]) | drop(["parts[12]"])"#,
+            r#"table(["?????[?2]"], limit=max) | select(["p????[1?]"])"#,
+            true,
+        ),
+        (
+            r#"select(["parts[1??]"]) | select(["parts[??2]"]) | drop(["parts[102]"])"#,
             true,
         ),
         (
@@ -466,7 +479,7 @@ fn whole_array_reads_require_a_common_member_across_projections() {
             false,
         ),
         (
-            r#"select(["parts[1?]"]) | select(["parts[2?]"]) | select(["*"])"#,
+            r#"select(["parts[1?]"]) | select(["parts[2?]"]) | select(["parts[?]", "parts[??]"])"#,
             false,
         ),
         (
@@ -562,7 +575,7 @@ fn excessive_index_glob_combinations_are_reported_as_unsupported() {
 fn a_fixed_width_glob_cannot_match_the_empty_index_placeholder() {
     for first in [r#"select(["parts??"])"#, r#"table(["parts??"], limit=max)"#] {
         let q = format!(
-            r#"#repo=example | select(user) | parts := splitString(user, by=",") | {first} | select(["*"]) | table([parts[0]], limit=max)"#
+            r#"#repo=example | select(user) | parts := splitString(user, by=",") | {first} | select(["parts[?]", "parts[??]"]) | table([parts[0]], limit=max)"#
         );
         let result = check(&q, false);
         assert_eq!(result.outcome, Outcome::NeedsFix, "{q}: {result:?}");
@@ -575,7 +588,7 @@ fn a_fixed_width_glob_cannot_match_the_empty_index_placeholder() {
 
 #[test]
 fn a_whole_array_read_can_follow_an_index_or_name_glob() {
-    for mask in ["*[?]", "p*[??]", "parts[1*]", "parts[?*]"] {
+    for mask in ["?????[?]", "p????[??]", "parts[1?]", "parts[??]"] {
         let q = format!(
             r#"#repo=example | select(user) | parts := splitString(user, by=",") | select(["{mask}"]) | array:length("parts[]")"#
         );
@@ -862,13 +875,15 @@ fn an_explicitly_removed_index_stays_absent_until_rewritten() {
             r#"drop(["parts[1]"]) | parts[0]=*"#,
             r#"drop(["parts[0]"]) | "parts[0]" := "alpha" | parts[0]=*"#,
             r#"drop(["parts[0]"]) | parts := splitString(@rawstring,by=",") | parts[0]=*"#,
-            r#"drop(["parts[0]"]) | select(["*"]) | parts[1]=*"#,
+            r#"drop(["parts[0]"]) | select(["parts[?]", "parts[??]"]) | parts[1]=*"#,
         ] {
             let query = format!("{prefix} | {tail}");
             let result = check(&query, strict);
             assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
         }
-        let query = format!(r#"{prefix} | drop(["parts[0]"]) | select(["*"]) | parts[0]=*"#);
+        let query = format!(
+            r#"{prefix} | drop(["parts[0]"]) | select(["parts[?]", "parts[??]"]) | parts[0]=*"#
+        );
         assert_ne!(check(&query, strict).outcome, Outcome::Ready, "{query}");
     }
 }

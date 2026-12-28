@@ -215,7 +215,7 @@ fn percentile_outputs_are_named_from_the_numeric_value() {
         ("-0.0", "_-0"),
     ] {
         for spelling in [percentile.to_string(), format!("\"{percentile}\"")] {
-            let query = format!("percentile(quantity, percentiles=[{spelling}])");
+            let query = format!("percentile(quantity, percentiles=[{spelling}, 42])");
             let result = check(&format!(r#"{query} | select("{field}")"#));
             assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
             assert!(!dropped(&result), "{query}: {result:?}");
@@ -2440,7 +2440,6 @@ fn time_arguments_check_literal_syntax() {
         r#"formatTime("%Y", as=day, timezone="UTC+05:30")"#,
         r#"formatTime("%Y", as=day, timezone="Europe/New_Region")"#,
         r#"parseTimestamp("yyyy-MM-dd'T'HH:mm:ss[.SSSSSSSSS]XXXXX", field=ts)"#,
-        r#"parseTimestamp("YYYY-MM-DD", field=ts)"#,
         r#"parseTimestamp("SECONDS", field=ts)"#,
         r#"parseTimestamp("yyyy-MM-dd['T'HH:mm", field=ts)"#,
         r#"duration("0ms")"#,

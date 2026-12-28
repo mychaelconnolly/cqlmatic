@@ -388,6 +388,10 @@ pub(super) fn quote_array_members(path: &str) -> Option<String> {
     (decoded_array_path(&spelling).as_deref() == Some(path)).then_some(spelling)
 }
 
+pub(crate) fn presence_filter(name: &str, absent: bool) -> String {
+    format!("{}{}*", field(name), if absent { "!=" } else { "=" })
+}
+
 impl Value {
     pub(crate) fn items(&self) -> &[Self] {
         match self {

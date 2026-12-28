@@ -427,6 +427,7 @@ pub fn parameter_rules(name: &str) -> &'static [ParameterRule] {
                         ("slidingTimeWindow", "timestampfield") => {
                             parameter.name = "timestampField".into();
                         }
+                        ("text:trim", "field") => parameter.name = "string".into(),
                         _ => {}
                     }
                 }
@@ -459,6 +460,40 @@ pub fn function_scope() -> &'static serde_json::Value {
                 {
                     form["qualification"] =
                         format!("The limit is an integer from 1 through 24,576. {rest}").into();
+                }
+            }
+        }
+        if let Some(forms) = scope["functions"]
+            .as_array_mut()
+            .and_then(|functions| {
+                functions
+                    .iter_mut()
+                    .find(|entry| entry["canonical_name"] == "text:trim")
+            })
+            .and_then(|entry| entry["forms"].as_array_mut())
+        {
+            for form in forms {
+                match form["id"].as_str() {
+                    Some("documented_signature") => {
+                        form["signature"] = serde_json::json!("text:trim([as], string, [mode])");
+                    }
+                    Some("omitted_argument_name") => {
+                        if let Some(constraint) =
+                            form["constraints"].as_array_mut().and_then(|constraints| {
+                                constraints.iter_mut().find(|constraint| {
+                                    constraint.as_str()
+                                        == Some(
+                                            "The documented argument name may be omitted: field.",
+                                        )
+                                })
+                            })
+                        {
+                            *constraint = serde_json::json!(
+                                "The documented argument name may be omitted: string."
+                            );
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -800,6 +835,55 @@ impl Function {
                 | ("selectFromMax" | "selectFromMin", "include")
         )
     }
+    pub(crate) fn literal_star_fields<'a>(
+        &self,
+        name: &str,
+        fields: &BTreeMap<String, &'a Value>,
+        args: &BTreeMap<String, &Value>,
+    ) -> Vec<&'a str> {
+        let Some(value) = fields.get(name) else {
+            return Vec::new();
+        };
+        let is_star = |field: &&str| self.literal_field_star(name, args, field);
+        match self.argument_kind(name) {
+            Some("f" | "F" | "A") => value
+                .items()
+                .iter()
+                .filter_map(static_field_name)
+                .filter(is_star)
+                .collect(),
+            Some("P") => rename_bindings(fields)
+                .into_iter()
+                .map(|(old, _)| old)
+                .filter(is_star)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+    fn literal_field_star(&self, name: &str, args: &BTreeMap<String, &Value>, field: &str) -> bool {
+        if !field.contains('*') {
+            return false;
+        }
+        if matches!(
+            (self.name, name),
+            ("defineTable" | "remoteTable", "include") | ("lowercase", "field")
+        ) && args
+            .get(name)
+            .is_some_and(|value| matches!(value.items(), [column] if all_columns(column)))
+        {
+            return false;
+        }
+        match self.argument_role(name) {
+            ArgumentRole::Removal => {
+                args.get("mode").and_then(|value| value.text()) != Some("glob")
+            }
+            ArgumentRole::InputField if self.name == "writeJson" && name == "field" => {
+                field.split("[*]").any(|part| part.contains('*'))
+            }
+            ArgumentRole::InputField | ArgumentRole::ForeignField | ArgumentRole::Renames => true,
+            ArgumentRole::Output | ArgumentRole::Value | ArgumentRole::Expression => false,
+        }
+    }
     pub fn default_read_fields(&self, args: &BTreeMap<String, &Value>) -> &'static [&'static str] {
         if self.name == "geohash" {
             return match (args.contains_key("lat"), args.contains_key("lon")) {
@@ -841,6 +925,17 @@ impl Function {
         }
         if matches!(self.name, "bucket" | "timeChart" | "session" | "series") {
             return &["@timestamp"];
+        }
+        if self.name == "parseTimestamp"
+            && !["timezone", "timezoneField"]
+                .iter()
+                .any(|name| args.contains_key(*name))
+            && args.get("format").is_some_and(|format| {
+                matches!(format, Value::Word(text) | Value::String(text)
+                    if !crate::language::validate::reads_time_zone(text))
+            })
+        {
+            return &["@timezone"];
         }
         if args.contains_key("field") {
             return &[];
@@ -1862,7 +1957,7 @@ pub(crate) fn top_value_field<'a>(args: &BTreeMap<String, &'a Value>) -> &'a str
     args.get("as").and_then(|v| v.text()).unwrap_or(default)
 }
 
-fn top_value_fields(args: &BTreeMap<String, &Value>) -> BTreeSet<String> {
+pub(crate) fn top_value_fields(args: &BTreeMap<String, &Value>) -> BTreeSet<String> {
     let mut outputs = BTreeSet::from([top_value_field(args).into()]);
     if args.get("percent").and_then(|v| v.boolean()) == Some(true) {
         outputs.insert("percent".into());
@@ -1870,9 +1965,9 @@ fn top_value_fields(args: &BTreeMap<String, &Value>) -> BTreeSet<String> {
     outputs
 }
 
-const FIELDSTATS_COLUMNS: [&str; 3] = ["field", "_count", "distinct"];
+pub(crate) const FIELDSTATS_COLUMNS: [&str; 3] = ["field", "_count", "distinct"];
 
-fn fieldstats_group_fields(args: &BTreeMap<String, &Value>) -> BTreeSet<String> {
+pub(crate) fn fieldstats_group_fields(args: &BTreeMap<String, &Value>) -> BTreeSet<String> {
     args.get("groupBy")
         .map_or_else(|| BTreeSet::from(["#type".into()]), |value| fields(value))
 }
@@ -1895,7 +1990,7 @@ pub fn grouped_overwrites(call: &Call) -> Option<BTreeSet<String>> {
             // Collision detection alone skips unknown outputs. Require a known
             // result first, then allow selectors that only copy the grouping key.
             aggregate_outputs(call)?;
-            Some(duplicate_aggregate_outputs(call))
+            Some(crate::language::function_list::duplicate_outputs(call))
         }
         _ => None,
     }
@@ -2067,7 +2162,7 @@ pub fn aggregate_outputs(call: &Call) -> Option<(BTreeSet<String>, bool)> {
     Some((outputs, retains))
 }
 
-fn filter_writes_for_aggregate(
+pub(crate) fn filter_writes_for_aggregate(
     filter: &crate::language::ast::Filter,
     out: &mut BTreeSet<String>,
 ) -> bool {
@@ -2096,109 +2191,6 @@ fn filter_writes_for_aggregate(
         Filter::Call(call) => crate::app::pure_filter_call(call),
         Filter::Compare { .. } | Filter::Text(_) | Filter::Bool(_) => true,
     }
-}
-
-fn filter_preserves_field(filter: &crate::language::ast::Filter, field: &str) -> bool {
-    let mut writes = BTreeSet::new();
-    filter_writes_for_aggregate(filter, &mut writes)
-        && !writes
-            .iter()
-            .any(|written| crate::app::field_change_covers(written, field))
-}
-
-/// Exact output names that more than one grouping key or direct aggregate of a `stats` or
-/// `groupBy` call writes. A value selector's copy of a grouping key equals the key, so it does not
-/// count. A call with unresolved or parameterized arguments reports none.
-pub fn duplicate_aggregate_outputs(call: &Call) -> BTreeSet<String> {
-    let mut duplicates = BTreeSet::new();
-    let Some(resolved) = resolve(call) else {
-        return duplicates;
-    };
-    if !matches!(resolved.function.name, "stats" | "groupBy")
-        || !resolved.diagnostics.is_empty()
-        || call
-            .args
-            .iter()
-            .any(|arg| crate::language::validate::has_parameter(&arg.value))
-    {
-        return duplicates;
-    }
-    let keys = match resolved.arguments.get("field") {
-        Some(keys) if resolved.function.name == "groupBy" => fields(keys),
-        _ => BTreeSet::new(),
-    };
-    let selector_copies = |call: &Call, name: &String| {
-        resolve(call).is_some_and(|selector| {
-            match selector.function.name {
-                "collect" | "selectLast" | "table" => selector.arguments.get("fields"),
-                "selectFromMax" | "selectFromMin" => selector.arguments.get("include"),
-                "fieldstats" => {
-                    return !FIELDSTATS_COLUMNS.contains(&name.as_str())
-                        && fieldstats_group_fields(&selector.arguments).contains(name);
-                }
-                "groupBy" => {
-                    let writes_key = match selector.arguments.get("function").copied() {
-                        None => name == "_count",
-                        Some(function) => {
-                            let values = match function {
-                                Value::Array(values) => values.as_slice(),
-                                value => std::slice::from_ref(value),
-                            };
-                            values.iter().any(|value| {
-                                aggregate_value_outputs(value)
-                                    .is_none_or(|(outputs, _)| outputs.contains(name))
-                            })
-                        }
-                    };
-                    selector.arguments.get("field").filter(|_| !writes_key)
-                }
-                _ => None,
-            }
-            .is_some_and(|copied| fields(copied).contains(name))
-        })
-    };
-    let copies_key = |function: &Value, name: &String| {
-        keys.contains(name)
-            && match function {
-                Value::Call(call) => selector_copies(call, name),
-                Value::Query { pipeline, .. } => {
-                    let steps: Vec<_> = pipeline.steps.iter().map(Step::semantic).collect();
-                    matches!(
-                        steps.split_last(),
-                        Some((last, prefix))
-                            if prefix.iter().all(|step| matches!(
-                                step.as_ref(),
-                                Step::Filter(filter) if filter_preserves_field(filter, name)
-                            ))
-                                && matches!(
-                                    last.as_ref(),
-                                    Step::Call(call) if selector_copies(call, name)
-                                )
-                    )
-                }
-                _ => false,
-            }
-    };
-    let functions = match resolved.arguments.get("function") {
-        Some(Value::Array(functions)) => functions.iter().collect(),
-        Some(function) => vec![*function],
-        None => vec![],
-    };
-    let mut seen = keys.clone();
-    if !resolved.arguments.contains_key("function") && !seen.insert("_count".into()) {
-        duplicates.insert("_count".into());
-    }
-    for function in functions {
-        let Some((names, _)) = aggregate_value_outputs(function) else {
-            continue;
-        };
-        for name in names {
-            if !copies_key(function, &name) && !seen.insert(name.clone()) {
-                duplicates.insert(name);
-            }
-        }
-    }
-    duplicates
 }
 
 /// A direct function assignment supplies the call's output alias.
@@ -2534,7 +2526,7 @@ pub static FUNCTIONS: &[Function] = &[
     function!("text:length", Transform, ["string"], ["string"], ["string":"e","as":"s"]),
     function!("text:positionOf", Transform, ["string"], ["string","character"], ["string":"e","character":"e","begin":"e","occurrence":"e","as":"s"]),
     function!("text:substring", Transform, ["string"], ["string"], ["string":"e","begin":"e","end":"e","as":"s"]),
-    function!("text:trim", Transform, ["field"], ["field"], ["field":"e","mode":"s","as":"s"]),
+    function!("text:trim", Transform, ["string"], ["string"], ["string":"e","mode":"s","as":"s"]),
     function!("time:dayOfMonth", Transform, ["field"], [], ["field":"f","as":"s","timezone":"s","timezoneField":"f"]),
     function!("time:dayOfWeek", Transform, ["field"], [], ["field":"f","as":"s","timezone":"s","timezoneField":"f"]),
     function!("time:dayOfWeekName", Transform, ["field"], [], ["field":"f","as":"s","timezone":"s","timezoneField":"f"]),

@@ -538,8 +538,8 @@ fn direct_function_assignment_matches_an_explicit_alias() {
     for (input, assigned, explicit, output, absent) in [
         (
             r#"value:="2026-01-02" | select(value)"#,
-            r#"parsed := parseTimestamp("yyyy-MM-dd", field=value)"#,
-            r#"parseTimestamp("yyyy-MM-dd", field=value, as=parsed)"#,
+            r#"parsed := parseTimestamp("yyyy-MM-dd", field=value, timezone="UTC")"#,
+            r#"parseTimestamp("yyyy-MM-dd", field=value, timezone="UTC", as=parsed)"#,
             "parsed",
             None,
         ),
@@ -944,10 +944,17 @@ fn format_accepts_bare_format_tokens_without_reading_them_as_fields() {
         "format(%n%tF,field=a)",
         "format(%.19f,field=a)",
         "formatTime(%F,field=@timestamp,as=date)",
-        "parseTimestamp(%F,field=t)",
     ] {
         ready(query);
     }
+    let parsed = check("parseTimestamp(%F,field=t)");
+    assert_eq!(parsed.outcome, Outcome::NeedsFix);
+    assert!(
+        parsed
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_TIME_FORMAT_LITERAL")
+    );
     for query in [
         "format(%+2.3f, field=value)",
         "format(%.2f%,field=value)",
