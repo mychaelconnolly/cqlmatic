@@ -1918,3 +1918,22 @@ fn top_keeps_the_values_of_a_field_named_like_its_count() {
         );
     }
 }
+
+#[test]
+fn optional_list_copy_keeps_later_comparison_binding() {
+    for query in [
+        "[collect([actor, hits]), {null=actor | count(as=hits)}]",
+        "stats([collect([actor, hits]), {null=actor | count(as=hits)}])",
+    ] {
+        diagnosed(query, "CQL_NULL_TEXT", Outcome::NeedsFix);
+    }
+}
+
+#[test]
+fn unicode_conversion_target_returns_an_argument_diagnostic() {
+    diagnosed(
+        r#"unit:convert(load, from="MΩ", to="kΩ")"#,
+        "CQL_ARGUMENT_VALUE",
+        Outcome::Invalid,
+    );
+}
