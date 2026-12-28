@@ -2,6 +2,12 @@
 use super::*;
 
 /// What to do with a native run that ended because every selected source had zero events.
+const NOT_ALL_QUIET: &str = "This is not a finished native run in which every selected source had zero events, so it proves no quiet source. Use the checkpoint of such a run.";
+const NOT_A_CHECKPOINT: &str = "This file is not a discovery checkpoint. Use the file that env discover --execute --state FILE saved. A run without --state cannot be imported this way.";
+const HAS_A_PACK: &str = "This run measured events and has a pack. Use import-pack with mode update, pack_file and native_proof_file. That also records its quiet sources.";
+const TOO_OLD: &str = "This run was made by release 0.1.15 or older, and the inventory cannot import it. Run the same sources again with this release, then use import-quiet-run with the new checkpoint.";
+/// Every reason to refuse a checkpoint for `import-quiet-run`. None holds data of the user.
+pub const QUIET_RUN_REFUSALS: [&str; 4] = [NOT_ALL_QUIET, NOT_A_CHECKPOINT, HAS_A_PACK, TOO_OLD];
 pub(super) const ALL_QUIET_IMPORT: &str = "Every selected source had zero events in the window, so there is no pack to import. The zeros are evidence. Use import-quiet-run with this checkpoint as proof_file to record them in the inventory.";
 
 /// A self-contained receipt for a single native execution. Its captures are observations,
@@ -354,16 +360,12 @@ pub fn verify_native_quiet_run(
     let header =
         parse_unique_json(bytes, "Invalid native discovery proof.").map_err(|_| tampered())?;
     if header.get("format").and_then(Value::as_str) != Some("cqlmatic-mcp-state") {
-        return refuse(
-            "This file is not a discovery checkpoint. Use the file that env discover --execute --state FILE saved. A run without --state cannot be imported this way.",
-        );
+        return refuse(NOT_A_CHECKPOINT);
     }
     drop(header);
     let mut state = inspect_checkpoint_bytes(bytes, env!("CARGO_PKG_VERSION"), false)?;
     if state.activation.is_some() {
-        return refuse(
-            "This run measured events and has a pack. Use import-pack with mode update, pack_file and native_proof_file. That also records its quiet sources.",
-        );
+        return refuse(HAS_A_PACK);
     }
     let quiet_failure = |d: &Diagnostic| {
         d.code == "DISCOVERY_EVIDENCE" && d.message == discovery::ALL_QUIET_SOURCES
@@ -375,14 +377,10 @@ pub fn verify_native_quiet_run(
             .as_ref()
             .is_none_or(|session| session.transport != Transport::Native)
     {
-        return refuse(
-            "This is not a finished native run in which every selected source had zero events, so it proves no quiet source. Use the checkpoint of such a run.",
-        );
+        return refuse(NOT_ALL_QUIET);
     }
     if !native_checkpoint_algorithm(&state.discovery_algorithm) {
-        return refuse(
-            "This run was made by release 0.1.15 or older, and the inventory cannot import it. Run the same sources again with this release, then use import-quiet-run with the new checkpoint.",
-        );
+        return refuse(TOO_OLD);
     }
     let (_, replay) = session::replay_native_offline(&state);
     if !replay.diagnostics.last().is_some_and(quiet_failure) {

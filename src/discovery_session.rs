@@ -98,7 +98,7 @@ impl TerminalEvidence {
 pub struct Session {
     pub(crate) transport: Transport,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    inventory_owner: Option<PathBuf>,
+    pub(super) inventory_owner: Option<PathBuf>,
     #[serde(default)]
     pub(crate) sparse_fieldset_fallback: bool,
     binding_sha256: String,
@@ -1013,7 +1013,7 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
                 complete_result(&raw, &attempt.probe, framing).map_err(|_| tampered())?;
             }
             if terminal && session.transport == Transport::Mcp && attempt.outcome == "cancelled" {
-                validate_cancellation(state, attempt, &id, &raw).map_err(|_| tampered())?;
+                validate_cancellation(state, attempt, &id, &raw, None).map_err(|_| tampered())?;
             }
         }
     }
@@ -1469,6 +1469,15 @@ fn native_cleanup_pending_output(state: &State) -> StepOutput {
     progress(state, "cleanup-pending", vec![], false, vec![diagnostic])
 }
 
+/// The search of the outstanding MCP attempt, exactly as it was reserved.
+pub fn outstanding_probe(state: &State) -> Option<Value> {
+    let session = state.session.as_ref()?;
+    (session.transport == Transport::Mcp)
+        .then(|| outstanding_attempt(state))
+        .flatten()
+        .map(|attempt| wire_probe(state, &attempt.probe))
+}
+
 /// Read the exact outstanding MCP probe or the first ready probe without reserving it.
 pub fn inventory_probe(state: &State) -> Result<Option<Value>, Diagnostic> {
     if state.status != "needs-probes" {
@@ -1849,6 +1858,44 @@ pub fn ended_on_unlimited_listing(state: &State) -> bool {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchEnding {
+    TimedOut,
+    NotStarted,
+    FailedAfterStart,
+}
+
+/// How the last search of a paused or failed run ended when it returned no answer.
+#[derive(Debug)]
+pub struct EndedSearch {
+    pub ending: SearchEnding,
+    /// The search before it was the same one and ended the same way.
+    pub repeated: bool,
+    /// It covered only the last minutes of the run's window.
+    pub sample: bool,
+}
+
+pub fn last_ended_search(state: &State) -> Option<EndedSearch> {
+    if !matches!(state.status.as_str(), "paused" | "failed") {
+        return None;
+    }
+    let (last, earlier) = state.session.as_ref()?.attempts.split_last()?;
+    let ending = match last.outcome.as_str() {
+        "timed-out" => SearchEnding::TimedOut,
+        "not-started" => SearchEnding::NotStarted,
+        "failed-after-start" => SearchEnding::FailedAfterStart,
+        _ => return None,
+    };
+    let start = |value: &str| environment::parse_time(value).ok();
+    Some(EndedSearch {
+        ending,
+        repeated: earlier
+            .last()
+            .is_some_and(|a| a.outcome == last.outcome && a.probe == last.probe),
+        sample: start(&last.probe.start) != start(&state.request.start),
+    })
+}
+
 /// The query and the row count of the last ended attempt in a paused or time-expired run, if its
 /// answer was complete but unusable.
 fn last_unusable_answer(state: &State) -> Option<(&str, usize)> {
@@ -2075,7 +2122,14 @@ fn step_resumable_locked(
         let result = match normalized {
             Ok(result) => result,
             Err(d) => {
-                if let Some(outcome) = attempt_ending(&raw, &attempt.probe, ResultFraming::Exact) {
+                // After an unresolved reply, a refused start belongs to another call.
+                let ending =
+                    attempt_ending(&raw, &attempt.probe, ResultFraming::Exact).filter(|outcome| {
+                        *outcome != "not-started"
+                            || attempt.rejected_results.is_empty()
+                            || d.message.starts_with(REJECTED_AT_START)
+                    });
+                if let Some(outcome) = ending {
                     let session = state.session.as_mut().expect("session checked");
                     let a = session.attempts.last_mut().expect("attempt checked");
                     a.outcome = outcome.into();
@@ -2232,12 +2286,28 @@ pub struct DelegatedCancellation {
     start: String,
     end: String,
     dispatched_at: String,
-    #[cfg_attr(test, schemars(extend("const" = "cancelled")))]
+    #[cfg_attr(test, schemars(extend("enum" = ["cancelled", "not-started", "lifetime-expired"])))]
     outcome: String,
+    /// Required for `cancelled` and only used there.
+    #[serde(default)]
     #[cfg_attr(test, schemars(extend("const" = "confirmed")))]
-    cleanup: String,
+    cleanup: Option<String>,
+    /// Required for `cancelled` and only used there.
+    #[serde(default)]
     #[cfg_attr(test, schemars(extend("const" = "exact-host-attempt-terminal-cleanup")))]
-    caller_assertion: String,
+    caller_assertion: Option<String>,
+    /// Required for `not-started` and `lifetime-expired`: when the outcome was established.
+    #[serde(default)]
+    recorded_at: Option<String>,
+    /// Required for `not-started` and `lifetime-expired`: what shows the outcome.
+    #[serde(default)]
+    evidence: Option<String>,
+    /// Required for `lifetime-expired`. The lifetime counts from this time.
+    #[serde(default)]
+    search_started_at: Option<String>,
+    /// Required for `lifetime-expired`: the same evidence that `prepare-refresh` reads.
+    #[serde(default)]
+    host_evidence: Option<crate::inventory::RefreshHostEvidence>,
 }
 
 /// The cancellation report fields CQLmatic holds for the outstanding hosted attempt. The host's
@@ -2268,6 +2338,7 @@ fn validate_cancellation(
     attempt: &Attempt,
     probe_id: &str,
     raw: &[u8],
+    settled_at: Option<&str>,
 ) -> Result<(), Diagnostic> {
     let evidence: DelegatedCancellation = serde_json::from_slice(raw).map_err(|_| {
         error(
@@ -2275,6 +2346,17 @@ fn validate_cancellation(
             "Invalid delegated cancellation report. See `delegated_cancellation` in `cqlmatic --schema inventory`.",
         )
     })?;
+    let cancelled = evidence.outcome == "cancelled";
+    let expired = evidence.outcome == "lifetime-expired";
+    let time = |value: &Option<String>| {
+        value
+            .as_deref()
+            .and_then(|value| environment::parse_time(value).ok())
+    };
+    let dispatched = environment::parse_time(&attempt.dispatched_at)?;
+    let settled = settled_at.map(environment::parse_time).transpose()?;
+    let recorded = time(&evidence.recorded_at);
+    let started = time(&evidence.search_started_at);
     for (valid, field) in [
         (evidence.schema_version == 1, "schema_version"),
         (
@@ -2300,12 +2382,43 @@ fn validate_cancellation(
             evidence.dispatched_at == attempt.dispatched_at,
             "dispatched_at",
         ),
-        (evidence.outcome == "cancelled", "outcome"),
-        (evidence.cleanup == "confirmed", "cleanup"),
         (
-            evidence.caller_assertion == "exact-host-attempt-terminal-cleanup",
+            cancelled || expired || evidence.outcome == "not-started",
+            "outcome",
+        ),
+        (
+            evidence.cleanup.as_deref() == cancelled.then_some("confirmed"),
+            "cleanup",
+        ),
+        (
+            evidence.caller_assertion.as_deref()
+                == cancelled.then_some("exact-host-attempt-terminal-cleanup"),
             "caller_assertion",
         ),
+        (
+            if cancelled {
+                evidence.recorded_at.is_none()
+            } else {
+                recorded.is_some_and(|at| at >= dispatched && settled.is_none_or(|now| at <= now))
+            },
+            "recorded_at",
+        ),
+        (
+            match &evidence.evidence {
+                Some(text) => !cancelled && !text.trim().is_empty(),
+                None => cancelled,
+            },
+            "evidence",
+        ),
+        (
+            if expired {
+                started.is_some_and(|at| at >= dispatched && recorded.is_some_and(|end| at <= end))
+            } else {
+                evidence.search_started_at.is_none()
+            },
+            "search_started_at",
+        ),
+        (evidence.host_evidence.is_some() == expired, "host_evidence"),
     ] {
         if !valid {
             return Err(error(
@@ -2313,6 +2426,27 @@ fn validate_cancellation(
                 &format!(
                     "Cancellation report {field} does not match the required terminal evidence. Supply the report for the exact host attempt."
                 ),
+            ));
+        }
+    }
+    if let (Some(host), Some(started), Some(recorded), Some(recorded_at)) = (
+        &evidence.host_evidence,
+        started,
+        recorded,
+        &evidence.recorded_at,
+    ) {
+        crate::inventory::validate_refresh_host(
+            host,
+            &state.request.environment,
+            &host.session_id,
+            false,
+            recorded_at,
+        )
+        .map_err(|d| error("MCP_CLEANUP_EVIDENCE", &d.message))?;
+        if recorded - started < time::Duration::seconds(host.max_search_seconds as i64) {
+            return Err(error(
+                "MCP_CLEANUP_EVIDENCE",
+                "The verified provider search lifetime has not elapsed, so the search can still be running. Wait and record the later time.",
             ));
         }
     }
@@ -2354,7 +2488,13 @@ fn settle_cancelled_locked(
             )
         })?;
     let raw = storage::read_bytes(evidence_file, MAX_RESULT_BYTES as u64)?;
-    validate_cancellation(state, attempt, probe_id, &raw)?;
+    validate_cancellation(
+        state,
+        attempt,
+        probe_id,
+        &raw,
+        Some(&discovery::timestamp()),
+    )?;
     let session = state.session.as_mut().expect("session checked");
     let attempt = session.attempts.last_mut().expect("attempt checked");
     attempt.outcome = "cancelled".into();
@@ -2556,7 +2696,13 @@ fn native_storage_reply(
         probes: vec![],
         active_pack_updated: false,
         diagnostics: vec![diagnostic],
+        outstanding_probe: None,
+        cancellation_report: None,
         next_action: None,
+        last_ended: None,
+        owner: RelayOwner::Standalone,
+        expired: false,
+        can_resume: false,
         completion: None,
         terminal_failure: false,
         quiet_source_ids: None,

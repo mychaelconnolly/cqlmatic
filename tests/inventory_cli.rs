@@ -905,7 +905,7 @@ fn refresh_dispatch_is_durable_scoped_and_requires_exact_protected_settlement() 
     assert_rejected(
         &dir.0,
         json!({"kind":"dispatch-refresh","attempt_id":id,"session_id":"synthetic-session"}),
-        "must be reconciled",
+        "never retried",
     );
     let result = protected_fixture(
         &dir.0,
@@ -1849,7 +1849,8 @@ fn next_probe_carries_on_when_the_answer_was_already_delivered() {
         &dir.0,
         json!({"kind":"next-probe","run_index":0,"answer":answer}),
     );
-    assert_eq!(again["action"]["state"], "needs-probes", "{again}");
+    assert_eq!(again["action"]["probe"], action["probe"], "{again}");
+    assert_eq!(again["action"]["dispatched"], false);
     assert_eq!(again["action"]["settled"], false);
     assert_eq!(
         again["action"]["outstanding_probe_id"],
@@ -1956,10 +1957,9 @@ fn settle_cancelled_discovery_settles_a_host_confirmed_cancellation_inside_inven
             "dispatched_at":attempt["dispatched_at"]})
     );
     assert!(
-        full["action"]["next_action"]
-            .as_str()
-            .unwrap()
-            .ends_with("then submit settle-cancelled-discovery with run_index=0."),
+        full["action"]["next_action"].as_str().unwrap().contains(
+            "submit settle-cancelled-discovery with probe_id, evidence_file and run_index=0."
+        ),
         "{full}"
     );
     let brief = brief_call(&dir.0, json!({"kind":"next-probe","run_index":0}));
@@ -3144,7 +3144,11 @@ fn non_discovery_search_blockers_do_not_point_to_a_discovery_run() {
                     assert_eq!(diagnostic["code"], "INVENTORY_INPUT");
                     assert_eq!(
                         diagnostic["message"],
-                        "Brief output leaves out the details. Read the full command output."
+                        if blocker == "refresh" {
+                            "An unresolved refresh blocks other searches. Submit settle-refresh with its attempt_id and evidence_file first. Read the full command output."
+                        } else {
+                            "Brief output leaves out the details. Read the full command output."
+                        }
                     );
                 } else {
                     assert_eq!(diagnostic["code"], "INVENTORY_INPUT");
@@ -4176,7 +4180,7 @@ fn another_retained_search_blocks_selected_older_work_and_identical_preparation(
             if flag == Some("--brief") {
                 assert_eq!(
                     message,
-                    "A retained discovery search needs settlement. Read the full step output for this run."
+                    "A retained discovery search has unresolved termination or cleanup. Submit next-probe with this run_index and no answer, and follow its next_action, before another search. Read the full step output for this run."
                 );
                 assert!(output.stderr.len() <= 4096);
                 assert!(!String::from_utf8_lossy(&output.stderr).contains(dir.0.to_str().unwrap()));

@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 mod quiet;
 use quiet::Zero;
 pub use quiet::{
-    EventsEvidence, EventsSeen, KnownQuietSource, KnownQuietStatus, NativeVolume, QuietLeftOut,
-    native_volumes,
+    EventsEvidence, EventsSeen, KnownQuietSource, KnownQuietStatus, NO_ZERO, NativeVolume,
+    QuietLeftOut, native_volumes,
 };
 
 mod native_scout;
@@ -28,8 +28,8 @@ mod field_coverage;
 pub use field_coverage::{
     FIELD_COVERAGE_OVERLAP_NOTE, FieldCoverageCounts, FieldListingStatus, InventoryFieldCoverage,
     ResidualEvidence, ResidualFieldEvidence, ResidualSourceFields, SourceFieldCoverage,
-    canonical_field_name, render_overall_field_coverage, render_source_field_coverage,
-    residual_listed_only_fields, residual_unmeasured_fields,
+    canonical_field_name, pending_values, pending_values_step, render_overall_field_coverage,
+    render_source_field_coverage, residual_listed_only_fields, residual_unmeasured_fields,
 };
 mod parsers;
 pub use parsers::{
@@ -57,6 +57,12 @@ pub const REFRESH_OFF_WARNING: &str = "Turning off automatic inventory refresh c
 pub const REFRESH_SECONDS: u64 = 300;
 pub const SOURCE_SELECTION_PREFIX: &str = "Source selection is outside the allowed scope. ";
 pub const REFRESH_HOST_EVIDENCE_INVALID: &str = "Expected strict protected host evidence for a provider-enforced search lifetime; a client timeout is insufficient. See `refresh_host_evidence` in `cqlmatic --schema inventory`.";
+
+pub const UNRESOLVED_REFRESH: &str = "An unresolved refresh blocks other searches. Submit settle-refresh with its attempt_id and evidence_file first.";
+pub const IMPORT_REFRESH: &str = "The refresh search is settled and its result is not imported. Submit import-refresh with its attempt_id, the saved result_file and retrieved_at.";
+
+/// How a source outside the target gets into it. `confirm-target` replaces the whole selection.
+pub const CONFIRM_SOURCE: &str = "This source is not in the confirmed target. Submit confirm-target with environment, scope, context and expected_sources that holds the selectors of this source and of every source to keep. Then submit prepare-discovery.";
 
 pub fn source_selection_count(count: usize) -> String {
     if count == 1 {
@@ -780,6 +786,17 @@ impl RefreshAttempt {
         let host: RefreshHostEvidence = serde_json::from_slice(&self.host_evidence.bytes()?)
             .map_err(|_| fail("Invalid saved refresh host capability evidence."))?;
         Ok(host.max_search_seconds)
+    }
+
+    /// The search completed, and its settled result is not imported yet.
+    pub fn awaits_import(&self) -> bool {
+        self.phase == RefreshPhase::Settled
+            && self
+                .settlement
+                .as_ref()
+                .and_then(|settlement| settlement.bytes().ok())
+                .and_then(|raw| serde_json::from_slice::<RefreshSettlement>(&raw).ok())
+                .is_some_and(|report| report.termination == RefreshTermination::Completed)
     }
 }
 
@@ -2596,7 +2613,7 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
     }
     if blocker == "termination-unresolved" {
         notices.push(json!({"code":"REFRESH_SETTLEMENT_REQUIRED","severity":"warning",
-            "message":"Refresh termination is unresolved. Reconcile the exact attempt before another search. Lost, client-wait, transport or unrecognized errors stay unresolved. Use timed-out for a hosted cutoff, not-started for a start rejection, or for a poll failure set search_started_at to the answer's arrival time and lifetime-expired after the provider lifetime."}));
+            "message":"Refresh termination is unresolved. Settle the exact attempt with settle-refresh before another search. Lost, client-wait, transport or unrecognized errors stay unresolved. Use timed-out for a hosted cutoff, not-started for a start rejection, or for a poll failure set search_started_at to the answer's arrival time and lifetime-expired after the provider lifetime."}));
     } else if blocker == "awaiting-host-settlement" {
         notices.push(json!({"code":"REFRESH_AWAITING_HOST_SETTLEMENT","severity":"info",
             "message":"Refresh dispatch was recorded. Await the original host result and exact settlement before another search. The recorded phase does not establish backend execution."}));
@@ -2607,13 +2624,21 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
         notices.push(json!({"code":"REFRESH_RESERVED","severity":"info",
             "message":"A refresh attempt is reserved. Dispatch requires its exact verified session. Reservation does not establish that a backend search is running."}));
     }
+    if let Some(step) = status
+        .next_actions
+        .iter()
+        .find(|step| step.starts_with(IMPORT_REFRESH))
+    {
+        notices.push(json!({"code":"REFRESH_IMPORT_PENDING","severity":"info",
+            "message":step}));
+    }
     if blocker == "target-required" {
         notices.push(json!({"code":"INVENTORY_TARGET_REQUIRED","severity":"info",
             "message":"Confirm the exact target before inventory refresh."}));
     }
     if discovery_recovery > 0 {
         notices.push(json!({"code":"DISCOVERY_RECOVERY_RECORDED","severity":"warning",
-            "message":"Discovery has recorded unresolved termination or cleanup. Reconcile the saved attempt before another search; recorded state does not prove live execution. 0.1.6/0.1.7 runs are rechecked from their saved checkpoints on the next search."}));
+            "message":"Discovery has recorded unresolved termination or cleanup. Settle the saved attempt with next-probe before another search; recorded state does not prove live execution. 0.1.6/0.1.7 runs are rechecked from their saved checkpoints on the next search."}));
     } else if !discovery_work.is_empty() {
         let message = if discovery_blocks {
             "Discovery has recorded unfinished work. Inspect its exact saved checkpoint before preparing refresh; recorded state does not establish current execution readiness."
@@ -4812,9 +4837,7 @@ impl InventoryState {
             ));
         }
         if self.refresh_blocked() {
-            return Err(fail(
-                "Reconcile the exact unresolved refresh before preparing another attempt.",
-            ));
+            return Err(fail(UNRESOLVED_REFRESH));
         }
         if automatic && !self.refresh_settings.automatic {
             return Err(fail(
@@ -4838,7 +4861,7 @@ impl InventoryState {
         }
         if self.scout_awaiting_capture() {
             return Err(fail(
-                "Finish or safely reconcile pending scouting before preparing refresh; its progress is retained.",
+                "A scout is prepared and its result is not imported. Submit import-scout with result_file and retrieved_at before preparing a refresh; its progress is retained.",
             ));
         }
         let target = self
@@ -4926,7 +4949,7 @@ impl InventoryState {
             .ok_or_else(|| fail("Unknown exact refresh attempt."))?;
         if attempt.phase != RefreshPhase::Prepared || attempt.session_id != session_id {
             return Err(fail(
-                "Dispatch requires the exact prepared refresh and verified host session; dispatched attempts must be reconciled, never retried.",
+                "Dispatch requires the exact prepared refresh and verified host session; an attempt that was already dispatched is never retried. Submit settle-refresh with its attempt_id and evidence_file.",
             ));
         }
         if environment::parse_time(now)? < environment::parse_time(&attempt.prepared_at)? {
@@ -6395,6 +6418,33 @@ impl InventoryState {
         Ok(())
     }
 
+    /// A run in the selected mode takes `value_fields`.
+    pub fn measures_values(&self) -> bool {
+        self.discovery_mode == DiscoveryMode::Full || self.quick_depth != QuickDepth::SourcesOnly
+    }
+
+    /// The refusal of a selection that names a source outside the confirmed target.
+    fn unselected_source_error(&self, ids: &[String]) -> Diagnostic {
+        let known: Vec<_> = self
+            .sources
+            .iter()
+            .filter(|source| !source.expected && ids.contains(&source.id))
+            .collect();
+        let mut listed = known.iter().map(|source| source.id.as_str());
+        match listed.next() {
+            Some(first) => {
+                let more = listed.count();
+                let others = if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                };
+                fail(&format!("{CONFIRM_SOURCE} Source: {first}{others}."))
+            }
+            None => self.source_selection_error(true),
+        }
+    }
+
     fn source_selection_error(&self, expected_only: bool) -> Diagnostic {
         let expected = self.sources.iter().filter(|source| source.expected);
         let other = self
@@ -6780,7 +6830,7 @@ impl InventoryState {
             .iter()
             .any(|id| !self.sources.iter().any(|s| s.expected && &s.id == id))
         {
-            return Err(self.source_selection_error(true));
+            return Err(self.unselected_source_error(ids));
         }
         if sources.is_empty() {
             return Err(fail(
@@ -6947,7 +6997,7 @@ pub(crate) fn validate_refresh_settlement(
                 .as_deref()
                 .ok_or_else(|| fail("No dispatched refresh lifetime exists."))?,
         )?;
-        let started = environment::parse_time(report.search_started_at.as_deref().ok_or_else(|| fail("Lifetime reconciliation requires host-attested search_started_at. For a recognized poll failure from the hosted search tool, use the answer's arrival time and wait the retained provider lifetime."))?)?;
+        let started = environment::parse_time(report.search_started_at.as_deref().ok_or_else(|| fail("A lifetime settlement requires host-attested search_started_at. For a recognized poll failure from the hosted search tool, use the answer's arrival time and wait the retained provider lifetime."))?)?;
         if started < dispatched
             || recorded - started
                 < time::Duration::seconds(attempt.search_lifetime_seconds()? as i64)
@@ -7944,6 +7994,7 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
                 field_coverage::global_measurement_step(
                     &quiet::measurable(&status.sources),
                     open.measurements,
+                    state.measures_values(),
                 )
             })
         };
@@ -8040,6 +8091,23 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
     }
 
     let mut notes: Vec<String> = Vec::new();
+    let waiting: Vec<_> = state
+        .refresh_attempts
+        .iter()
+        .filter(|attempt| attempt.awaits_import())
+        .map(|attempt| attempt.id.as_str())
+        .collect();
+    if !waiting.is_empty() {
+        // Three IDs leave room in a brief; the others follow when these are imported.
+        let listed = waiting[..waiting.len().min(3)].join(", ");
+        let more = waiting.len().saturating_sub(3);
+        let more = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        notes.push(format!("{IMPORT_REFRESH} attempt_id: {listed}{more}."));
+    }
     if !state.suspended_parser_reviews.is_empty() {
         notes.push(SUSPENDED_PARSER_REVIEWS.into());
     }
@@ -8604,8 +8672,17 @@ fn assess_source(
     next_actions.extend(quiet_step.map(str::to_owned));
     if measurement_excused {
         // The user recorded why this measurement is missing.
+    } else if !source.expected && !measured && quiet_step.is_none() {
+        next_actions.push(CONFIRM_SOURCE.into());
     } else if let Some(residual) = &field_coverage.residual_action {
         next_actions.push(residual.clone());
+    } else if !measured
+        && quiet_step.is_none()
+        && state.measures_values()
+        && let names = field_coverage::pending_values(&fields_vec)
+        && !names.is_empty()
+    {
+        next_actions.push(field_coverage::pending_values_step(&names));
     } else if !measured && quiet_step.is_none() {
         next_actions.push("Complete a finite discovery run for this source; imported pack history alone is unknown.".into());
     }

@@ -1064,7 +1064,7 @@ impl DispatchRefusal {
     pub fn message(self) -> &'static str {
         match self {
             Self::Unresolved => {
-                "An earlier attempt in this capability checkpoint is unresolved. Reconcile it with submit-capability and its terminal settlement before another dispatch."
+                "An earlier attempt in this capability checkpoint is unresolved. Settle it with submit-capability and its terminal settlement before another dispatch."
             }
             Self::OtherContext => {
                 "The execution_context_id differs from the one this capability checkpoint was prepared with. Dispatch with that context; its cases cannot be prepared again under another context while this checkpoint can still dispatch them."

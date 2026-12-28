@@ -342,7 +342,7 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
                     Some("timed-out") => timeout,
                     Some("not-started") => (
                         "RESULT_ERROR",
-                        "The hosted search was rejected at start and did not run. Check the CQL and the selected search target before resubmitting.",
+                        "The hosted search was rejected at start and did not run. Check the CQL, the sign-in, the permission and the selected search target before resubmitting.",
                     ),
                     Some("failed-after-start") => (
                         "RESULT_ERROR",

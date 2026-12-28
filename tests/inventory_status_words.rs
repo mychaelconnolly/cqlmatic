@@ -2152,7 +2152,7 @@ fn retried_scout_blocks_refresh_and_keeps_reviewed_evidence_current() {
     );
     assert_eq!(refused.status.code(), Some(2), "{refused:?}");
     let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(stderr.contains("pending scouting"), "{stderr}");
+    assert!(stderr.contains("import-scout"), "{stderr}");
 
     // Re-importing the identical reply clears the pending flag while keeping evidence current.
     let imported = call(&dir.0, scout_import(&dir.0, &retry, census(1)));

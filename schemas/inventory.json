@@ -463,12 +463,22 @@
       "type": "object",
       "properties": {
         "caller_assertion": {
-          "type": "string",
-          "const": "exact-host-attempt-terminal-cleanup"
+          "description": "Required for `cancelled` and only used there.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "const": "exact-host-attempt-terminal-cleanup",
+          "default": null
         },
         "cleanup": {
-          "type": "string",
-          "const": "confirmed"
+          "description": "Required for `cancelled` and only used there.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "const": "confirmed",
+          "default": null
         },
         "dispatched_at": {
           "type": "string"
@@ -476,15 +486,47 @@
         "end": {
           "type": "string"
         },
+        "evidence": {
+          "description": "Required for `not-started` and `lifetime-expired`: what shows the outcome.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "host_evidence": {
+          "description": "Required for `lifetime-expired`: the same evidence that `prepare-refresh` reads.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RefreshHostEvidence"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "outcome": {
           "type": "string",
-          "const": "cancelled"
+          "enum": [
+            "cancelled",
+            "not-started",
+            "lifetime-expired"
+          ]
         },
         "probe_id": {
           "type": "string"
         },
         "query_sha256": {
           "type": "string"
+        },
+        "recorded_at": {
+          "description": "Required for `not-started` and `lifetime-expired`: when the outcome was established.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         },
         "repository": {
           "type": "string"
@@ -496,6 +538,14 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "search_started_at": {
+          "description": "Required for `lifetime-expired`. The lifetime counts from this time.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         },
         "start": {
           "type": "string"
@@ -511,9 +561,7 @@
         "start",
         "end",
         "dispatched_at",
-        "outcome",
-        "cleanup",
-        "caller_assertion"
+        "outcome"
       ]
     },
     "Diagnostic": {
