@@ -5688,7 +5688,13 @@ fn record_kind_gaps(
             _ => break,
         }
     }
-    if state.uncertain_source || (state.scope.repo.is_none() && state.scope.type_.is_none()) {
+    let named_selection = context.require_observed
+        && state
+            .selection
+            .as_ref()
+            .is_some_and(|test| test.names_sources());
+    let exact_scope = state.scope.repo.is_some() || state.scope.type_.is_some();
+    if state.uncertain_source || (!exact_scope && !named_selection) {
         return;
     }
     let mut kinds = BTreeMap::<String, (BTreeSet<String>, BTreeSet<String>, bool)>::new();
@@ -5698,10 +5704,14 @@ fn record_kind_gaps(
         .filter(|source| {
             source_overlaps_scope(source, &state.scope)
                 && names_scope(source, &state.scope)
-                && state
-                    .selection
-                    .as_ref()
-                    .is_none_or(|test| test.matches(source) != Match::No)
+                && state.selection.as_ref().is_none_or(|test| {
+                    let matched = test.matches(source);
+                    if exact_scope {
+                        matched != Match::No
+                    } else {
+                        matched == Match::Yes
+                    }
+                })
         })
     {
         if let Some(type_) = source.selectors.as_ref().and_then(|s| selector(s, false)) {
@@ -7497,18 +7507,31 @@ fn ground(
             let mut partial = None;
             let mut unlisted = 0;
             for source in &candidates {
-                let mut matching = matches.iter().filter(|(field, sel, s)| {
-                    s.id == source.id
-                        && !event_family_mismatch(sel, &r)
-                        && (!r.array || supplies_array_shape(field, &r, true))
+                let mut matching = matches
+                    .iter()
+                    .filter(|(_, sel, s)| s.id == source.id && !event_family_mismatch(sel, &r))
+                    .map(|(field, _, _)| *field);
+                let field = if r.array {
+                    match preferred_array_field(
+                        p,
+                        &r,
+                        source,
+                        matching,
+                        context.accept_partial_coverage,
+                    ) {
+                        Some((field, true)) => Some(field),
+                        Some((_, false)) => {
+                            absent.push(*source);
+                            continue;
+                        }
+                        None => None,
+                    }
+                } else {
+                    matching.next().filter(|_| matching.next().is_none())
+                };
+                let status = field.map(|field| {
+                    pack_field_presence(p, field, source, context.accept_partial_coverage)
                 });
-                let status =
-                    matching
-                        .next()
-                        .filter(|_| matching.next().is_none())
-                        .map(|(field, _, _)| {
-                            pack_field_presence(p, field, source, context.accept_partial_coverage)
-                        });
                 match status {
                     Some((Presence::Observed, _)) => {}
                     Some((Presence::Partial, basis)) => partial = Some(basis),
