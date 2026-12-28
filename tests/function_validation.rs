@@ -743,6 +743,26 @@ fn catalog_numeric_bounds_have_literal_boundary_controls() {
             ("slidingWindow", "events"),
             "sort(@timestamp,limit=max)|slidingWindow(count(),events=BOUND)",
         ),
+        (
+            ("statistics:holtWinters", "baselineConstant"),
+            "sort(@timestamp,limit=max)|statistics:holtWinters(requests,cycleLength=2,baselineConstant=BOUND)",
+        ),
+        (
+            ("statistics:holtWinters", "cycleLength"),
+            "sort(@timestamp,limit=max)|statistics:holtWinters(requests,cycleLength=BOUND)",
+        ),
+        (
+            ("statistics:holtWinters", "forecastLength"),
+            "sort(@timestamp,limit=max)|statistics:holtWinters(requests,cycleLength=2,forecastLength=BOUND)",
+        ),
+        (
+            ("statistics:holtWinters", "seasonalityConstant"),
+            "sort(@timestamp,limit=max)|statistics:holtWinters(requests,cycleLength=2,seasonalityConstant=BOUND)",
+        ),
+        (
+            ("statistics:holtWinters", "slopeConstant"),
+            "sort(@timestamp,limit=max)|statistics:holtWinters(requests,cycleLength=2,slopeConstant=BOUND)",
+        ),
         (("tail", "limit"), "tail(BOUND)"),
         (
             ("text:editDistance", "maxDistance"),
@@ -754,6 +774,7 @@ fn catalog_numeric_bounds_have_literal_boundary_controls() {
         ),
         (("timeChart", "buckets"), "timeChart(buckets=BOUND)"),
         (("timeChart", "limit"), "timeChart(limit=BOUND)"),
+        (("top", "error"), "top(user,error=BOUND)"),
         (("top", "limit"), "top(user,limit=BOUND)"),
         (("transpose", "limit"), "transpose(limit=BOUND)"),
     ]);
@@ -789,7 +810,7 @@ fn catalog_numeric_bounds_have_literal_boundary_controls() {
         }
     }
     assert_eq!(covered, templates.keys().copied().collect());
-    assert_eq!(covered.len(), 26);
+    assert_eq!(covered.len(), 32);
     assert_eq!(
         runtime_fields,
         BTreeSet::from([
@@ -873,8 +894,8 @@ fn interval_siblings_reject_malformed_bounds() {
         r#"remoteTable(connection=c,name=t,query={count()},include=[_count],end="garbage")|readFile(t)"#,
         r#"join(query={user=*},field=user,start="garbage")"#,
         r#"join(query={user=*},field=user,end="garbage")"#,
-        r#"readPersistedAggregation("hourly",start="garbage")"#,
-        r#"readPersistedAggregation("hourly",end="garbage")"#,
+        r#"readPersistedAggregation("hourly",view="synthetic_repo",start="garbage")"#,
+        r#"readPersistedAggregation("hourly",view="synthetic_repo",end="garbage")"#,
         r#"head(10)|slidingTimeWindow(count(),span="garbage")"#,
     ] {
         unsupported(query, "CQL_UNSUPPORTED_DURATION");
@@ -1339,7 +1360,7 @@ fn unqualified_time_spellings_follow_duration_coverage_rules() {
         "join(query={user=*},field=user,start=TIME)",
         "defineTable(name=t,query={count()},include=[_count],start=TIME)|readFile(t)",
         "remoteTable(connection=c,name=t,query={count()},include=[_count],start=TIME)|readFile(t)",
-        "readPersistedAggregation(\"hourly\",start=TIME)",
+        "readPersistedAggregation(\"hourly\",view=\"synthetic_repo\",start=TIME)",
     ];
     for value in [
         "1y",
@@ -1383,7 +1404,7 @@ fn explicit_subquery_time_bounds_reject_reversed_endpoints() {
         "join(query={user=*},field=user,start=START,end=END)",
         "defineTable(name=t,query={count()},include=[_count],start=START,end=END)|readFile(t)",
         "remoteTable(connection=c,name=t,query={count()},include=[_count],start=START,end=END)|readFile(t)",
-        "readPersistedAggregation(\"hourly\",start=START,end=END)",
+        "readPersistedAggregation(\"hourly\",view=\"synthetic_repo\",start=START,end=END)",
     ] {
         for (start, end) in [
             (r#""1h""#, r#""2h""#),
@@ -1548,8 +1569,8 @@ fn continuing_queries_and_element_aggregates_keep_read_scopes() {
     }
     for query in [
         "select([a,@timestamp])|series(a,startmatch={a=*})",
-        r#"select(["values[]"])|array:reduceRow("values[]",function={sum(item)},var=item)"#,
-        r#"select(["values[]"])|array:reduceRow("values[]",function=stats({sum(item)}),var=item)"#,
+        r#"select(["values[0]"])|array:reduceRow("values[]",function={sum(item)},var=item)"#,
+        r#"select(["values[0]"])|array:reduceRow("values[]",function=stats({sum(item)}),var=item)"#,
     ] {
         let result = check(query);
         assert_eq!(
@@ -1572,7 +1593,7 @@ fn element_aggregates_shadow_only_the_bound_variable() {
     for function in ["array:reduceRow", "array:reduceColumn", "array:reduceAll"] {
         for reducer in ["sum(b)", "{sum(b)}", "{x:=item+b|sum(x)}", "{x:=b|sum(x)}"] {
             let query = format!(
-                r#"select(["values[]"])|{function}("values[]",function={reducer},var=item)"#
+                r#"select(["values[0]"])|{function}("values[]",function={reducer},var=item)"#
             );
             let result = check(&query);
             assert_eq!(
@@ -1595,7 +1616,7 @@ fn element_aggregates_shadow_only_the_bound_variable() {
             "{x:=item|sum(x)}",
         ] {
             let query = format!(
-                r#"select(["values[]"])|{function}("values[]",function={reducer},var=item)"#
+                r#"select(["values[0]"])|{function}("values[]",function={reducer},var=item)"#
             );
             let result = check(&query);
             assert_eq!(
@@ -1613,7 +1634,7 @@ fn element_aggregates_shadow_only_the_bound_variable() {
         }
     }
     let result = check(
-        r#"select([a,"item[]"])|array:reduceRow("item[]",function={x:=item+a|sum(x)},var=item)"#,
+        r#"select([a,"item[0]"])|array:reduceRow("item[]",function={x:=item+a|sum(x)},var=item)"#,
     );
     assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
     assert!(
@@ -1634,8 +1655,9 @@ fn flat_element_bindings_do_not_shadow_event_members() {
                 format!("{{sum({field})}}"),
                 format!("{{x:=item+{field}|sum(x)}}"),
             ] {
-                let query =
-                    format!(r#"select(a)|{function}("values[]",function={reducer},var=item)"#);
+                let query = format!(
+                    r#"select([a,"values[0]"])|{function}("values[]",function={reducer},var=item)"#
+                );
                 let result = check(&query);
                 assert_eq!(
                     result.outcome,
@@ -1652,7 +1674,7 @@ fn flat_element_bindings_do_not_shadow_event_members() {
                     warnings[0].message.contains(&format!("'{field}'")),
                     "{query}: {result:?}"
                 );
-                let control = check(&query.replace("select(a)", &format!("select({field})")));
+                let control = check(&query.replace("select([a,", &format!("select([{field},")));
                 assert_eq!(control.outcome, Outcome::Ready, "{control:?}");
                 assert!(
                     !control
@@ -1666,7 +1688,7 @@ fn flat_element_bindings_do_not_shadow_event_members() {
     }
     for field in ["item.other", "item[0]"] {
         let query = format!(
-            r#"objectArray:eval("objects[]",asArray="out[]",var=item,function={{select(a)|array:reduceRow("values[]",function=sum({field}),var=item)|out:=1}})"#
+            r#"objectArray:eval("objects[]",asArray="out[]",var=item,function={{select([a,"values[0]"])|array:reduceRow("values[]",function=sum({field}),var=item)|out:=1}})"#
         );
         let result = check(&query);
         assert_eq!(
@@ -1700,7 +1722,7 @@ fn flat_element_bindings_do_not_shadow_event_members() {
 
 #[test]
 fn implicit_structured_bindings_keep_longer_member_paths_local() {
-    let query = r#"objectArray:eval("items.nested[]",asArray="out[]",function={select(a)|array:reduceRow("values[]",function=sum(items.nested.foo),var=items)|out:=1})"#;
+    let query = r#"objectArray:eval("items.nested[]",asArray="out[]",function={select([a,"values[0]"])|array:reduceRow("values[]",function=sum(items.nested.foo),var=items)|out:=1})"#;
     let result = check(query);
     assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
     assert!(

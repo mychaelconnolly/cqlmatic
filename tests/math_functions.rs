@@ -40,7 +40,7 @@ fn every_math_function_has_lookup_and_checks_named_positional_scalar_and_output_
     assert_eq!(
         catalog::FUNCTIONS
             .iter()
-            .filter(|f| f.name.starts_with("math:"))
+            .filter(|f| f.name.starts_with("math:") && f.effect != catalog::Effect::Filter)
             .count(),
         24
     );

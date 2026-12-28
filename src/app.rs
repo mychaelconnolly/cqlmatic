@@ -299,6 +299,11 @@ fn target_requirements(
                                 matches!(resolved.arguments.get("field"), Some(Value::Array(_)))
                             }
                             ("cidr", "lookup_subnets") => resolved.arguments.contains_key("file"),
+                            ("drop", "field_patterns") => resolved.arguments.contains_key("mode"),
+                            (
+                                "readPersistedAggregation" | "persistedAggregationTable",
+                                "selected_fields",
+                            ) => resolved.arguments.contains_key("include"),
                             ("worldMap", "ip_input") => resolved.arguments.contains_key("ip"),
                             _ => false,
                         },
@@ -1942,10 +1947,17 @@ fn element_written(fields: &BTreeSet<String>, array: &str) -> bool {
 fn add_array(state: &Flow, array: &str, out: &mut GroundingScan<'_>) {
     let field = local_field(state, array);
     let unavailable = state.array_absent(&field);
+    let covers_array = |removed: &String| {
+        removed == &field || removed.ends_with("[]") && array_covers(removed, &field)
+    };
+    let removed = unavailable
+        && !state.unverified(&field)
+        && (!state.removed.iter().any(covers_array)
+            || state.unwritten_removals.iter().any(covers_array));
     let derived = state.array_produces(&field) || element_written(&state.derived, &field);
     let conditional =
         state.array_conditional(&field) || element_written(&state.conditional, &field);
-    let incoming = !derived && !conditional && !state.unverified(&field);
+    let incoming = !derived && !conditional && !removed && !state.unverified(&field);
     let mut event_reads = state.event_reads.borrow_mut();
     let clause_only = incoming && state.set_in_clause(&field) && !event_reads.contains(&field);
     if incoming {
@@ -1970,7 +1982,7 @@ fn add_array(state: &Flow, array: &str, out: &mut GroundingScan<'_>) {
         relaxed_type: state.relaxed_type,
         relaxed_event: state.relaxed_event,
         unavailable,
-        removed: false,
+        removed,
         clause_only,
         unexported_by: unavailable.then(|| state.unexported_by(&field)).flatten(),
         field,
@@ -2373,12 +2385,15 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
             add_unknown(state, "<runtime-field-name>", out);
         }
     }
-    let foreign = resolved.arguments.get("query").and_then(|value| {
+    let external = || Flow {
+        origin: Origin::External,
+        ..Flow::default()
+    };
+    let stored = (resolved.function.name == "persistedAggregationTable").then(external);
+    let foreign = stored.or_else(|| {
+        let value = resolved.arguments.get("query")?;
         if resolved.function.name == "remoteTable" {
-            let external = Flow {
-                origin: Origin::External,
-                ..Flow::default()
-            };
+            let external = external();
             return Some(if let Value::Query { pipeline, .. } = value {
                 scan_subquery(pipeline, external, out)
             } else {
@@ -2487,10 +2502,7 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
         }
         let role = resolved.function.argument_role(name);
         if role == crate::catalog::ArgumentRole::ForeignField {
-            let external = Flow {
-                origin: Origin::External,
-                ..Flow::default()
-            };
+            let external = external();
             let context = foreign.as_ref().or(table).unwrap_or(&external);
             for field in fields_of(value) {
                 if !(matches!(resolved.function.name, "defineTable" | "remoteTable")
@@ -3614,6 +3626,11 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                             state.derived = fields;
                         }
                     }
+                    if spec.name == "readPersistedAggregation"
+                        && let Some(include) = resolved.arguments.get("include")
+                    {
+                        project(&mut state, fields_of(include).into_iter().collect());
+                    }
                     if spec.name == "correlate"
                         && let Some(exported) = &exported
                     {
@@ -3626,13 +3643,20 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                     {
                         state = after_clauses.clone();
                     }
-                    if matches!(spec.name, "defineTable" | "remoteTable")
-                        && let (Some(name), Some(mut exported)) = (
-                            resolved.arguments.get("name").and_then(|v| v.text()),
-                            exported,
-                        )
-                    {
-                        if let Some(include) = resolved.arguments.get("include")
+                    if matches!(
+                        spec.name,
+                        "defineTable" | "remoteTable" | "persistedAggregationTable"
+                    ) && let (Some(name), Some(mut exported)) = (
+                        resolved.arguments.get("name").and_then(|v| v.text()),
+                        exported,
+                    ) {
+                        if spec.name == "persistedAggregationTable" {
+                            if let Some(columns) =
+                                crate::catalog::persisted_table_columns(&resolved.arguments)
+                            {
+                                project(&mut exported, columns);
+                            }
+                        } else if let Some(include) = resolved.arguments.get("include")
                             && !crate::catalog::all_columns(include)
                         {
                             let fields: BTreeSet<_> = fields_of(include)
@@ -3851,10 +3875,11 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                             }
                         }
                         "drop" => {
-                            if let Some(fields) = resolved.arguments.get("fields") {
-                                for field in fields_of(fields) {
-                                    state.drop_field(field, &out.projection_names);
-                                }
+                            let drops = crate::catalog::Drops::new(&resolved.arguments);
+                            for field in
+                                drops.removed(|| out.projection_names.get().into_iter().flatten())
+                            {
+                                state.drop_field(field, &out.projection_names);
                             }
                         }
                         _ if spec.resolved_effect(&resolved.arguments)
@@ -4205,6 +4230,9 @@ pub(crate) fn pure_filter_call(call: &Call) -> bool {
                 | "text:contains"
                 | "text:startsWith"
                 | "text:endsWith"
+                | "math:iqrOutliers"
+                | "math:rangeOutliers"
+                | "math:stdDevOutliers"
         )
     }) && !call_assigns_fields(call)
 }

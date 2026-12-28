@@ -7,7 +7,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-avg.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/aggregation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-avg.html",
     "source_path": "references/cql/aggregation.md"
   },
   {
@@ -18,7 +18,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-bucket.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/aggregation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-bucket.html",
     "source_path": "references/cql/aggregation.md"
   },
   {
@@ -29,7 +29,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-collect.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/aggregation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-collect.html",
     "source_path": "references/cql/aggregation.md"
   },
   {
@@ -41,7 +41,7 @@
       "https://library.humio.com/crowdstrike-query-language/functions-count.html",
       "https://library.humio.com/crowdstrike-query-language/functions-groupby.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/aggregation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-count.html",
     "source_path": "references/cql/aggregation.md"
   },
   {
@@ -53,7 +53,7 @@
       "https://library.humio.com/crowdstrike-query-language/functions-groupby.html",
       "https://library.humio.com/crowdstrike-query-language/query-operation-limits.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/aggregation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-groupby.html",
     "source_path": "references/cql/aggregation.md"
   },
   {
@@ -64,7 +64,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-max.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/aggregation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-max.html",
     "source_path": "references/cql/aggregation.md"
   },
   {
@@ -75,7 +75,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-min.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/aggregation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-min.html",
     "source_path": "references/cql/aggregation.md"
   },
   {
@@ -86,7 +86,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-selectfrommax.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/aggregation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-selectfrommax.html",
     "source_path": "references/cql/aggregation.md"
   },
   {
@@ -97,7 +97,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-selectfrommin.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/aggregation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-selectfrommin.html",
     "source_path": "references/cql/aggregation.md"
   },
   {
@@ -108,7 +108,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-selectlast.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/aggregation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-selectlast.html",
     "source_path": "references/cql/aggregation.md"
   },
   {
@@ -119,7 +119,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-stats.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/aggregation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-stats.html",
     "source_path": "references/cql/aggregation.md"
   },
   {
@@ -130,7 +130,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-sum.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/aggregation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-sum.html",
     "source_path": "references/cql/aggregation.md"
   },
   {
@@ -141,18 +141,18 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-timechart.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/aggregation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-timechart.html",
     "source_path": "references/cql/aggregation.md"
   },
   {
     "id": "cql:function:top",
     "title": "top() lists the most frequent values of a field",
     "topic": "aggregation",
-    "body": "_function_\n\nReturns the most frequent values of a field with their counts - a concise but approximate shortcut for groupBy() + count() + sort() + head(). limit controls how many top values are returned; sum= ranks by a summed field instead of by event count.\n\nSyntax:\n\n```\ntop([as], [error], field, [limit], [max], [percent], [rest], [sum])\n```\n\n- `error` (number, optional, default '5') \u2014 Percentage threshold for the precision warning: a warning is issued when the guaranteed precision falls below it.\n- `field` (array of strings, required) \u2014 The field or fields whose values are counted.\n- `limit` (integer, optional, default '10') \u2014 How many top values to return, from 1 to 24,576 for historical queries.\n- `sum` (string, optional) \u2014 Rank by the sum of this field instead of by event count; the same as groupBy with sum() followed by sort().\n- `percent` (boolean, optional, default 'false') \u2014 Adds a percent column with each value's share of the total.\n- `rest` (string, optional, default 'false') \u2014 Use true to include a remainder row or false to omit it. A string such as rest=\"Other categories\" labels the remainder row.\n\n- Caveat: top() is approximate. The docs describe a sketch-based algorithm (DataSketches) that is guaranteed exact only up to 0.75 x maxMapSize distinct items; the page lists 32,768 for historical queries and 8,192 for live queries (read 2026-10-25). Beyond that, counts and even which values appear can be off, with no error.\n- Caveat: For an exact ranking over a field with many values, use groupBy([field], limit=max) | sort(_count, limit=N, order=desc). The docs present top() as shorthand for that pattern, not as an exact equivalent.\n- Caveat: Like sort(), top() only returns the first N rows; it does not undo any upstream groupBy truncation.\n- Caveat: top() itself performs the aggregation - do not pre-aggregate the same field.\n\nExample (valid):\n\n```\n#event_simpleName=ProcessRollup2 | top(FileName, limit=20)\n```\n20 most common process names with counts.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:function:groupBy`, `cql:function:sort`, `cql:performance:result-caps`, `cql:performance:groupby-explicit-limit`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-top.html (reviewed 2026-10-25)",
+    "body": "_function_\n\nReturns the most frequent values of a field with their counts - a concise but approximate shortcut for groupBy() + count() + sort() + head(). limit controls how many top values are returned; sum= ranks by a summed field instead of by event count.\n\nSyntax:\n\n```\ntop([as], [error], field, [limit], [max], [percent], [rest], [sum])\n```\n\n- `error` (number, optional, default '5') \u2014 Percentage threshold for the precision warning, from 0 to 100: a warning is issued when the guaranteed precision falls below it. A value outside this range is a compile-time error from version 1.269.0.\n- `field` (array of strings, required) \u2014 The field or fields whose values are counted.\n- `limit` (integer, optional, default '10') \u2014 How many top values to return, from 1 through 2,147,483,647.\n- `sum` (string, optional) \u2014 Rank by the sum of this field instead of by event count; the same as groupBy with sum() followed by sort().\n- `percent` (boolean, optional, default 'false') \u2014 Adds a percent column with each value's share of the total.\n- `rest` (string, optional, default 'false') \u2014 Use true to include a remainder row or false to omit it. A string such as rest=\"Other categories\" labels the remainder row.\n\n- Caveat: top() is approximate. The docs describe a sketch-based algorithm (DataSketches) that is guaranteed exact up to 0.75 \u00d7 maxMapSize distinct items. This is 24,576 distinct items at the historical default map size of 32,768 and 6,144 at the live default map size of 8,192. Beyond that, counts and even which values appear can be off, with no error.\n- Caveat: For an exact ranking over a field with many values, use groupBy([field], limit=max) | sort(_count, limit=N, order=desc). The docs present top() as shorthand for that pattern, not as an exact equivalent.\n- Caveat: Like sort(), top() only returns the first N rows; it does not undo any upstream groupBy truncation.\n- Caveat: top() itself performs the aggregation - do not pre-aggregate the same field.\n\nExample (valid):\n\n```\n#event_simpleName=ProcessRollup2 | top(FileName, limit=20)\n```\n20 most common process names with counts.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:function:groupBy`, `cql:function:sort`, `cql:performance:result-caps`, `cql:performance:groupby-explicit-limit`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-top.html (reviewed 2026-12-25)",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-top.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/aggregation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-top.html",
     "source_path": "references/cql/aggregation.md"
   },
   {
@@ -160,8 +160,10 @@
     "title": "bucket() leaves only the fields you carry through it",
     "topic": "aggregation",
     "body": "Profile guidance\n\nReview the fields available after aggregation. The profile tracks bucket keys and aggregate outputs separately from incoming fields. Include a field explicitly when a later stage needs it, and review the selected span and time window.\n\nAnti-pattern \u2014 do not use:\n\n```\n... | bucket(span=1h, function=count(as=n)) | groupBy([host], function=count())\n```\n\nExample:\n\n```\n... | bucket(span=1h, field=host, function=count(as=n))\n```",
-    "sources": [],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/aggregation.md",
+    "sources": [
+      "https://library.humio.com/crowdstrike-query-language/functions-bucket.html"
+    ],
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-bucket.html",
     "source_path": "references/cql/aggregation.md"
   },
   {
@@ -169,8 +171,10 @@
     "title": "Choose a missing-group-key policy",
     "topic": "aggregation",
     "body": "Profile guidance\n\nAn event leaves a groupBy result only when it lacks every grouping field; an event that has some grouping fields forms its own group with the other key absent.\n\nChoose an explicit policy for missing group keys. Compare whole-stream and grouped totals when completeness matters, and use an explicit fallback value when the intended analysis groups missing values together. Static acceptance does not establish deployment completeness.\n\nExample:\n\n```\n... | groupBy([ip], function=count(as=n))\n```\n\nExample:\n\n```\n... | default(field=ip, value=\"(none)\") | groupBy([ip], function=count(as=n))\n```\n\nAnti-pattern \u2014 do not use:\n\n```\n... | groupBy([], function=count(as=n))\n```",
-    "sources": [],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/aggregation.md",
+    "sources": [
+      "https://library.humio.com/crowdstrike-query-language/functions-groupby.html"
+    ],
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-groupby.html",
     "source_path": "references/cql/aggregation.md"
   },
   {
@@ -182,18 +186,18 @@
       "https://library.humio.com/crowdstrike-query-language/cql.html",
       "https://library.humio.com/crowdstrike-query-language/syntax.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/core.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/cql.html",
     "source_path": "references/cql/core.md"
   },
   {
     "id": "cql:function:correlate",
     "title": "correlate() finds linked event constellations across named queries",
     "topic": "correlation",
-    "body": "_function_\n\nRuns several named query blocks and returns constellations: sets of events from different blocks linked by field equality (<=>), optionally in order (sequence) and within a time span. Output is one row per constellation.\n\nSyntax:\n\n```\ncorrelate(aggregation, globalConstraints, includeConstraintValues, includeMatchesOnceOnly, iterationLimit, jitterTolerance, maxPerRoot, query, root, sequence, sequenceBy, within)\n```\n\n- `query` (query, required) \u2014 The named query blocks to execute, written NAME: { QUERY [| LINK]* }.\n- `sequence` (boolean, optional, default 'false') \u2014 If true, events must occur in the order the queries are declared.\n- `within` (relative time, optional) \u2014 Maximum time span between the earliest and latest events in a constellation.\n- `globalConstraints` (array of strings, optional) \u2014 Fields that all events in a constellation must agree on.\n- `sequenceBy` (array of fieldnames, optional, default 'timestamp') \u2014 Fields used for ordering when sequence is true.\n- `root` (string, optional, default 'first query') \u2014 The query used as the root node.\n- `maxPerRoot` (integer, optional, default '1') \u2014 How many matches from the root query to use.\n- `iterationLimit` (integer, optional, default '5 (max 10)') \u2014 Limits iterations over events; returns a partial result if the candidate set does not fit in memory.\n- `jitterTolerance` (relative time, optional) \u2014 Tolerance for small timestamp differences; only relevant when sequence is true; must be <= within.\n- `includeConstraintValues` (boolean, optional, default 'true') \u2014 Whether linked constraint fields appear in the output.\n- `includeMatchesOnceOnly` (boolean, optional, default 'false') \u2014 If true, an event matches only once per constellation.\n- `aggregation` (array, optional) \u2014 Aggregation queries that add aggregated data to constellations without affecting whether they are found.\n\n- Caveat: Not allowed after an aggregator, inside the arguments of another function (subqueries such as defineTable() excepted), or after a source function like createEvents() or readFile().\n- Caveat: Incompatible with filter alerts, joins and join().\n- Caveat: Queries inside correlate() cannot contain aggregate functions; use filter functions only.\n- Caveat: <=> is the only operator for linking events across blocks.\n- Caveat: Each aggregation must yield a single row and have a unique name; if an aggregation matches no events the constellation is still emitted.\n- Caveat: Temporal offsets such as +5m with a custom sequenceBy field produce a validation error.\n- Caveat: The result set is expected to be moderately small; the function is not designed to build statistics over events.\n- Caveat: Steps after correlate() can filter, sort or further process the constellations, but aggregation values cannot be filtered inside correlate() itself, and a correlate() made only of aggregation queries is not allowed.\n- Caveat: Process-level linking needs a process-id field present on both event types. The examples link on aid (host level) instead; confirm a process-id field exists on both event types in your data before linking at process level.\n\nExample (valid):\n\n```\ncorrelate(\n  Exec: { #repo=base_sensor #event_simpleName=ProcessRollup2 FileName=powershell.exe },\n  Net: { #repo=base_sensor #event_simpleName=NetworkConnectIP4 | aid <=> Exec.aid },\n  sequence=true, within=10m\n)\n```\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\n#repo=base_sensor #event_simpleName=ProcessRollup2\n| groupBy([aid])\n| correlate(A: { FileName=powershell.exe }, B: { aid <=> A.aid })\n```\n\ncorrelate() cannot follow an aggregator such as groupBy().\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\ncorrelate(\n  A: { #event_simpleName=ProcessRollup2 | groupBy([aid]) },\n  B: { #event_simpleName=NetworkConnectIP4 | aid <=> A.aid },\n  within=10m\n)\n```\n\nQuery blocks inside correlate() cannot contain aggregate functions; keep them filter-only.\n\nApplicability: CrowdStrike Query Language / The docs list availability from version 1.192.0; compatible with queries, live queries and legacy alerts, incompatible with filter alerts and joins. Scheduled-search behavior is not stated.\n\nSee also: `cql:function:join`, `cql:function:defineTable`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-correlate.html",
+    "body": "_function_\n\nRuns several named query blocks and returns constellations: sets of events from different blocks linked by field equality (<=>), optionally in order (sequence) and within a time span. Output is one row per constellation.\n\nSyntax:\n\n```\ncorrelate([aggregation], [globalConstraints], [includeConstraintValues], [includeMatchesOnceOnly], [iterationLimit], [jitterTolerance], [maxPerRoot], query, [root], [sequence], [sequenceBy], [within])\n```\n\n- `query` (query, required) \u2014 The named query blocks to execute, written NAME: { QUERY [| LINK]* }.\n- `sequence` (boolean, optional, default 'false') \u2014 If true, events must occur in the order the queries are declared.\n- `within` (relative time, optional) \u2014 Maximum time span between the earliest and latest events in a constellation.\n- `globalConstraints` (array of strings, optional) \u2014 Fields that all events in a constellation must agree on.\n- `sequenceBy` (array of fieldnames, optional, default 'timestamp') \u2014 Fields used for ordering when sequence is true.\n- `root` (string, optional, default 'first query') \u2014 The query used as the root node.\n- `maxPerRoot` (integer, optional, default '1') \u2014 How many matches from the root query to use.\n- `iterationLimit` (integer, optional, default '5 (max 10)') \u2014 Limits iterations over events; returns a partial result if the candidate set does not fit in memory.\n- `jitterTolerance` (relative time, optional) \u2014 Tolerance for small timestamp differences; only relevant when sequence is true; must be <= within.\n- `includeConstraintValues` (boolean, optional, default 'true') \u2014 Whether linked constraint fields appear in the output.\n- `includeMatchesOnceOnly` (boolean, optional, default 'false') \u2014 If true, an event matches only once per constellation.\n- `aggregation` (array, optional) \u2014 Aggregation queries that add aggregated data to constellations without affecting whether they are found.\n\n- Caveat: Not allowed after an aggregator, inside the arguments of another function (subqueries such as defineTable() excepted), or after a source function like createEvents() or readFile().\n- Caveat: Incompatible with filter alerts, joins and join().\n- Caveat: Queries inside correlate() cannot contain aggregate functions; use filter functions only.\n- Caveat: <=> is the only operator for linking events across blocks.\n- Caveat: Each aggregation must yield a single row and have a unique name; if an aggregation matches no events the constellation is still emitted.\n- Caveat: Temporal offsets such as +5m with a custom sequenceBy field produce a validation error.\n- Caveat: The result set is expected to be moderately small; the function is not designed to build statistics over events.\n- Caveat: Steps after correlate() can filter, sort or further process the constellations, but aggregation values cannot be filtered inside correlate() itself, and a correlate() made only of aggregation queries is not allowed.\n- Caveat: Process-level linking needs a process-id field present on both event types. The examples link on aid (host level) instead; confirm a process-id field exists on both event types in your data before linking at process level.\n\nExample (valid):\n\n```\ncorrelate(\n  Exec: { #repo=base_sensor #event_simpleName=ProcessRollup2 FileName=powershell.exe },\n  Net: { #repo=base_sensor #event_simpleName=NetworkConnectIP4 | aid <=> Exec.aid },\n  sequence=true, within=10m\n)\n```\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\n#repo=base_sensor #event_simpleName=ProcessRollup2\n| groupBy([aid])\n| correlate(A: { FileName=powershell.exe }, B: { aid <=> A.aid })\n```\n\ncorrelate() cannot follow an aggregator such as groupBy().\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\ncorrelate(\n  A: { #event_simpleName=ProcessRollup2 | groupBy([aid]) },\n  B: { #event_simpleName=NetworkConnectIP4 | aid <=> A.aid },\n  within=10m\n)\n```\n\nQuery blocks inside correlate() cannot contain aggregate functions; keep them filter-only.\n\nApplicability: CrowdStrike Query Language / The docs list availability from version 1.192.0; compatible with queries, live queries and legacy alerts, incompatible with filter alerts and joins. Scheduled-search behavior is not stated.\n\nSee also: `cql:function:join`, `cql:function:defineTable`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-correlate.html",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-correlate.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/correlation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-correlate.html",
     "source_path": "references/cql/correlation.md"
   },
   {
@@ -204,7 +208,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-neighbor.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/correlation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-neighbor.html",
     "source_path": "references/cql/correlation.md"
   },
   {
@@ -215,7 +219,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-series.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/correlation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-series.html",
     "source_path": "references/cql/correlation.md"
   },
   {
@@ -226,7 +230,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-session.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/correlation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-session.html",
     "source_path": "references/cql/correlation.md"
   },
   {
@@ -234,8 +238,10 @@
     "title": "A per-event field in the group key means a count threshold never fires",
     "topic": "detection-logic",
     "body": "Profile guidance\n\nA key unique to each event separates those events into distinct groups. Choose keys that match the intended entity and aggregation level before applying a count threshold. Review high-cardinality keys and result caps.\n\nAnti-pattern \u2014 do not use:\n\n```\n... | groupBy([src, eid], function=count(as=n)) | n>=3\n```\n\nExample:\n\n```\n... | groupBy([src], function=[count(as=n), collect([eid])]) | n>=3\n```",
-    "sources": [],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/detection-logic.md",
+    "sources": [
+      "https://library.humio.com/crowdstrike-query-language/functions-groupby.html"
+    ],
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-groupby.html",
     "source_path": "references/cql/detection-logic.md"
   },
   {
@@ -246,7 +252,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-asn.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/enrichment.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-asn.html",
     "source_path": "references/cql/enrichment.md"
   },
   {
@@ -257,7 +263,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-ioc-lookup.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/enrichment.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-ioc-lookup.html",
     "source_path": "references/cql/enrichment.md"
   },
   {
@@ -268,7 +274,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-iplocation.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/enrichment.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-iplocation.html",
     "source_path": "references/cql/enrichment.md"
   },
   {
@@ -279,7 +285,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-readfile.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/enrichment.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-readfile.html",
     "source_path": "references/cql/enrichment.md"
   },
   {
@@ -290,16 +296,18 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/syntax.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/filtering.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/syntax.html",
     "source_path": "references/cql/filtering.md"
   },
   {
     "id": "cql:troubleshooting:regex-glob-and-substring",
     "title": "A regex literal is not a glob and is not anchored",
     "topic": "filtering",
-    "body": "Profile guidance\n\nLiteral text, glob wildcards and regular expressions have different meanings. Select the intended matching mode explicitly, escape literals, and choose anchors when matching an entire value. A regex quantifier repeats the preceding expression; it is not a glob wildcard.\n\nAnti-pattern \u2014 do not use:\n\n```\ngid=/S-1-5-21-*-512/\n```\n\nExample:\n\n```\ngid=/^S-1-5-21-[0-9]+(-[0-9]+)*-512$/\n```\n\nExample:\n\n```\ngid=\"S-1-5-21-*-512\"\n```",
-    "sources": [],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/filtering.md",
+    "body": "Profile guidance\n\nLiteral text, glob wildcards and regular expressions have different meanings. Select the intended matching mode explicitly, escape literals, and choose anchors when matching an entire value. A regex quantifier repeats the preceding expression; it is not a glob wildcard.\n\nExample (valid, with a pitfall):\n\n```\ngid=/S-1-5-21-*-512/\n```\n\nExample:\n\n```\ngid=/^S-1-5-21-[0-9]+(-[0-9]+)*-512$/\n```\n\nExample:\n\n```\ngid=\"S-1-5-21-*-512\"\n```",
+    "sources": [
+      "https://library.humio.com/crowdstrike-query-language/syntax-regex.html"
+    ],
+    "reference": "https://library.humio.com/crowdstrike-query-language/syntax-regex.html",
     "source_path": "references/cql/filtering.md"
   },
   {
@@ -307,8 +315,10 @@
     "title": "strict=false keeps every event; it does not filter",
     "topic": "filtering",
     "body": "Profile guidance\n\nChoose filtering versus extraction deliberately. When downstream logic requires a capture, express that requirement explicitly rather than inferring it from a non-filtering extraction stage. The profile keeps nullable capture outputs uncertain.\n\nAnti-pattern \u2014 do not use:\n\n```\n... | regex(\"failed (?<reason>\\\\w+)\", field=@rawstring, strict=false) | count()\n```\n\nExample:\n\n```\n... | regex(\"failed (?<reason>\\\\w+)\", field=@rawstring, strict=false) | reason=* | count()\n```",
-    "sources": [],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/filtering.md",
+    "sources": [
+      "https://library.humio.com/crowdstrike-query-language/functions-regex.html"
+    ],
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-regex.html",
     "source_path": "references/cql/filtering.md"
   },
   {
@@ -320,7 +330,7 @@
       "https://library.humio.com/crowdstrike-query-language/functions-definetable.html",
       "https://library.humio.com/crowdstrike-query-language/functions-correlate.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/joins.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-definetable.html",
     "source_path": "references/cql/joins.md"
   },
   {
@@ -332,20 +342,20 @@
       "https://library.humio.com/crowdstrike-query-language/functions-join.html",
       "https://library.humio.com/crowdstrike-query-language/functions-definetable.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/joins.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-join.html",
     "source_path": "references/cql/joins.md"
   },
   {
     "id": "cql:performance:groupby-explicit-limit",
     "title": "An explicit groupBy(limit=N) below the true cardinality corrupts a later ranking",
     "topic": "limits",
-    "body": "_performance_\n\nlimit= on groupBy() caps the number of groups kept. If N is lower than the real number of distinct keys, groups are dropped inside groupBy, before any sort(), head() or top-N step sees them. The docs describe the result as incomplete; the ranking is then computed over a subset and comes out wrong, with no error. A sort(limit=) or head() placed after it cannot restore the lost groups.\n\nSyntax:\n\n```\ngroupBy([field, ...], limit=<integer>|max)\n```\n\n- `limit` (integer or max, optional, default '20000') \u2014 Caps the number of groups. The default comes from the GroupDefaultLimit setting; limit=max uses GroupMaxLimit, documented as 1,000,000 by default. GroupDefaultLimit cannot exceed GroupMaxLimit.\n\n- Caveat: Setting limit= is not needed to get 'top N' rows: sort(limit=N) or head(N) after the groupBy returns N rows. Put N on the row cap, not on groupBy.\n- Caveat: Fixes, in order: for a top-N ranking over a field with many values, use limit=max before sort() (the default of 20,000 groups still truncates silently when more exist); omit limit= only when the group count is known to be below the default; narrow the filter or time window so fewer groups exist. top() is an approximation, not a substitute for an exact ranking (see cql:function:top).\n- Caveat: Raising or omitting limit= does not remove the ceiling: the default and maximum still truncate, and a reached memory limit stops new groups being added. Treat the numbers as product defaults, not a statement about any deployment's settings.\n- Caveat: The docs do not say which groups survive a truncation, so do not assume the kept groups are the highest-count ones.\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\n#repo=example_repo | groupBy([source.ip], limit=20) | sort(_count, order=desc, limit=10)\n```\nAnti-pattern: groupBy keeps at most 20 source IPs, so the top-10 is ranked over a subset when more than 20 exist. No error is raised.\n\nExample (valid):\n\n```\n#repo=example_repo | groupBy([source.ip]) | sort(_count, order=desc, limit=10)\n```\nOmit limit= on groupBy and cap returned rows with sort(limit=10). Safe only when fewer than 20,000 source IPs exist; otherwise use limit=max.\n\nExample (valid):\n\n```\n#repo=example_repo | top(source.ip, limit=10)\n```\ntop() is the shortest form but approximate on high-cardinality fields; do not use it where the exact rank matters.\n\nExample (valid):\n\n```\n#repo=example_repo | groupBy([source.ip], limit=max) | sort(_count, order=desc, limit=10)\n```\nRaise the group cap to GroupMaxLimit when the full, exact ranking is needed.\n\nApplicability: CrowdStrike Query Language / Defaults and maximums are the documented product values (GroupDefaultLimit, GroupMaxLimit); the docs state the 1,000,000 maximum applies 'starting from version 1.127'. No deployment's configured values are asserted.\n\nSee also: `cql:function:groupBy`, `cql:function:top`, `cql:function:sort`, `cql:performance:result-caps`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-groupby.html (reviewed 2026-09-15); https://library.humio.com/crowdstrike-query-language/query-operation-limits.html (reviewed 2026-09-15); https://library.humio.com/crowdstrike-query-language/functions-top.html (reviewed 2026-10-25)",
+    "body": "_performance_\n\nlimit= on groupBy() caps the number of groups kept. If N is lower than the real number of distinct keys, groups are dropped inside groupBy, before any sort(), head() or top-N step sees them. The docs describe the result as incomplete; the ranking is then computed over a subset and comes out wrong, with no error. A sort(limit=) or head() placed after it cannot restore the lost groups.\n\nSyntax:\n\n```\ngroupBy([field, ...], limit=<integer>|max)\n```\n\n- `limit` (integer or max, optional, default '20000') \u2014 Caps the number of groups. The default comes from the GroupDefaultLimit setting; limit=max uses GroupMaxLimit, documented as 1,000,000 by default. GroupDefaultLimit cannot exceed GroupMaxLimit.\n\n- Caveat: Setting limit= is not needed to get 'top N' rows: sort(limit=N) or head(N) after the groupBy returns N rows. Put N on the row cap, not on groupBy.\n- Caveat: Fixes, in order: for a top-N ranking over a field with many values, use limit=max before sort() (the default of 20,000 groups still truncates silently when more exist); omit limit= only when the group count is known to be below the default; narrow the filter or time window so fewer groups exist. top() is an approximation, not a substitute for an exact ranking (see cql:function:top).\n- Caveat: Raising or omitting limit= does not remove the ceiling: the default and maximum still truncate, and a reached memory limit stops new groups being added. Treat the numbers as product defaults, not a statement about any deployment's settings.\n- Caveat: When the group limit is reached, groupBy prioritizes series by the highest numerical value produced by the subquery across fields. A reached memory limit can prevent new groups from being admitted. Check the group cap and execution warnings before relying on an exact ranking.\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\n#repo=example_repo | groupBy([source.ip], limit=20) | sort(_count, order=desc, limit=10)\n```\nAnti-pattern: groupBy keeps at most 20 source IPs, so the top-10 is ranked over a subset when more than 20 exist. No error is raised.\n\nExample (valid):\n\n```\n#repo=example_repo | groupBy([source.ip]) | sort(_count, order=desc, limit=10)\n```\nOmit limit= on groupBy and cap returned rows with sort(limit=10). Safe only when fewer than 20,000 source IPs exist; otherwise use limit=max.\n\nExample (valid):\n\n```\n#repo=example_repo | top(source.ip, limit=10)\n```\ntop() is the shortest form but approximate on high-cardinality fields; do not use it where the exact rank matters.\n\nExample (valid):\n\n```\n#repo=example_repo | groupBy([source.ip], limit=max) | sort(_count, order=desc, limit=10)\n```\nRaise the group cap to GroupMaxLimit when the full, exact ranking is needed.\n\nApplicability: CrowdStrike Query Language / Defaults and maximums are the documented product values (GroupDefaultLimit, GroupMaxLimit); the docs state the 1,000,000 maximum applies 'starting from version 1.127'. No deployment's configured values are asserted.\n\nSee also: `cql:function:groupBy`, `cql:function:top`, `cql:function:sort`, `cql:performance:result-caps`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-groupby.html (reviewed 2026-09-15); https://library.humio.com/crowdstrike-query-language/query-operation-limits.html (reviewed 2026-09-15); https://library.humio.com/crowdstrike-query-language/functions-top.html (reviewed 2026-10-25)",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-groupby.html",
       "https://library.humio.com/crowdstrike-query-language/query-operation-limits.html",
       "https://library.humio.com/crowdstrike-query-language/functions-top.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/limits.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-groupby.html",
     "source_path": "references/cql/limits.md"
   },
   {
@@ -357,19 +367,19 @@
       "https://library.humio.com/crowdstrike-query-language/query-operation-limits.html",
       "https://library.humio.com/crowdstrike-query-language/writing-queries-write-best-practice.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/limits.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/query-operation-limits.html",
     "source_path": "references/cql/limits.md"
   },
   {
     "id": "cql:function:cidr",
     "title": "cidr() filters an IP field by CIDR subnet",
     "topic": "matching",
-    "body": "_function_\n\nFilter function that keeps events whose IP field falls inside the listed CIDR ranges, given inline via subnet or loaded from a lookup file via file and column. It can be negated to keep events outside the ranges.\n\nSyntax:\n\n```\ncidr([column], field, [file], [negate], [subnet])\n```\n\n- `column` (string / fieldname, optional) \u2014 With file, loads the subnet list from a lookup file.\n- `field` (string / fieldname, required) \u2014 The field the CIDR check runs against. The name field can be omitted.\n- `file` (string / filename, optional) \u2014 With column, loads the subnet list from a lookup file.\n- `negate` (boolean, optional, default 'false') \u2014 Deprecated since 1.100. Use negation instead.\n- `subnet` (array of strings, optional) \u2014 The IP ranges to match against.\n\n- Caveat: negate is deprecated as of 1.100; use !cidr(...) (or not cidr(...)) instead.\n- Caveat: !cidr(...) also lets events that lack the assigned field pass through.\n- Caveat: The function is a filter and is negatable with ! or not.\n- Caveat: A file from another view can be referenced, e.g. file=\"file://anotherView:cidrfile.csv\".\n- Caveat: RFC1918 is only part of the non-public space. The IANA IPv4 Special-Purpose Address Registry also marks 0.0.0.0/8, 100.64.0.0/10 (shared/CGNAT), 127.0.0.0/8, 169.254.0.0/16, 192.0.0.0/24, 192.0.2.0/24, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 240.0.0.0/4 and 255.255.255.255/32 as not globally reachable. 192.0.0.9/32 and 192.0.0.10/32 inside 192.0.0.0/24 are reachable, and multicast 224.0.0.0/4 is in a separate registry.\n\nExample (valid):\n\n```\n#repo=example_repo | cidr(destination.ip, subnet=[\"10.0.0.0/8\", \"172.16.0.0/12\", \"192.168.0.0/16\"])\n```\n\nInternal destinations only.\n\nExample (valid):\n\n```\n#repo=example_repo | !cidr(destination.ip, subnet=[\"10.0.0.0/8\", \"172.16.0.0/12\", \"192.168.0.0/16\"])\n```\n\nExternal destinations only via negation; events with no destination.ip also pass.\n\nExample (valid):\n\n```\n#repo=example_repo destination.ip=*\n| !cidr(destination.ip, subnet=[\"0.0.0.0/8\", \"10.0.0.0/8\", \"100.64.0.0/10\", \"127.0.0.0/8\", \"169.254.0.0/16\", \"172.16.0.0/12\", \"192.0.0.0/24\", \"192.0.2.0/24\", \"192.168.0.0/16\", \"198.18.0.0/15\", \"198.51.100.0/24\", \"203.0.113.0/24\", \"224.0.0.0/4\", \"240.0.0.0/4\"])\n```\n\nGlobally reachable destinations only: excludes the registry's non-global blocks plus multicast. destination.ip=* first, because !cidr() also passes events that lack the field.\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\n#repo=example_repo | cidr(destination.ip, negate=true, subnet=[\"10.0.0.0/8\"])\n```\n\nnegate is deprecated since 1.100; write !cidr(...) instead.\n\nApplicability: CrowdStrike Query Language / negate deprecated since 1.100.\n\nSee also: `cql:function:in`, `cql:syntax:missing-fields`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-cidr.html; https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml",
+    "body": "_function_\n\nFilter function that keeps events whose IP field falls inside the listed CIDR ranges, given inline via subnet or loaded from a lookup file via file and column. It can be negated to keep events outside the ranges.\n\nSyntax:\n\n```\ncidr([column], field, [file], [negate], [subnet])\n```\n\n- `column` (string / fieldname, optional) \u2014 With file, loads the subnet list from a lookup file.\n- `field` (string / fieldname, required) \u2014 The field the CIDR check runs against. The name field can be omitted.\n- `file` (string / filename, optional) \u2014 With `column`, loads the subnet list from a lookup file or a defined table. `table` is an alias for `file`.\n- `negate` (boolean, optional, default 'false') \u2014 Deprecated since 1.100. Use negation instead.\n- `subnet` (array of strings, optional) \u2014 The IP ranges to match against.\n\n- Caveat: negate is deprecated as of 1.100; use !cidr(...) (or not cidr(...)) instead.\n- Caveat: !cidr(...) also lets events that lack the assigned field pass through.\n- Caveat: The function is a filter and is negatable with ! or not.\n- Caveat: A file from another view can be referenced, e.g. file=\"file://anotherView:cidrfile.csv\".\n- Caveat: RFC1918 is only part of the non-public space. The IANA IPv4 Special-Purpose Address Registry also marks 0.0.0.0/8, 100.64.0.0/10 (shared/CGNAT), 127.0.0.0/8, 169.254.0.0/16, 192.0.0.0/24, 192.0.2.0/24, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 240.0.0.0/4 and 255.255.255.255/32 as not globally reachable. 192.0.0.9/32 and 192.0.0.10/32 inside 192.0.0.0/24 are reachable, and multicast 224.0.0.0/4 is in a separate registry.\n\nExample (valid):\n\n```\n#repo=example_repo | cidr(destination.ip, subnet=[\"10.0.0.0/8\", \"172.16.0.0/12\", \"192.168.0.0/16\"])\n```\n\nInternal destinations only.\n\nExample (valid):\n\n```\n#repo=example_repo | !cidr(destination.ip, subnet=[\"10.0.0.0/8\", \"172.16.0.0/12\", \"192.168.0.0/16\"])\n```\n\nExternal destinations only via negation; events with no destination.ip also pass.\n\nExample (valid):\n\n```\n#repo=example_repo destination.ip=*\n| !cidr(destination.ip, subnet=[\"0.0.0.0/8\", \"10.0.0.0/8\", \"100.64.0.0/10\", \"127.0.0.0/8\", \"169.254.0.0/16\", \"172.16.0.0/12\", \"192.0.0.0/24\", \"192.0.2.0/24\", \"192.168.0.0/16\", \"198.18.0.0/15\", \"198.51.100.0/24\", \"203.0.113.0/24\", \"224.0.0.0/4\", \"240.0.0.0/4\"])\n```\n\nGlobally reachable destinations only: excludes the registry's non-global blocks plus multicast. destination.ip=* first, because !cidr() also passes events that lack the field.\n\nExample (valid, with a pitfall):\n\n```\n#repo=example_repo | cidr(destination.ip, negate=true, subnet=[\"10.0.0.0/8\"])\n```\n\nnegate is deprecated since 1.100; write !cidr(...) instead.\n\nApplicability: CrowdStrike Query Language / negate deprecated since 1.100.\n\nSee also: `cql:function:in`, `cql:syntax:missing-fields`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-cidr.html; https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-cidr.html",
       "https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/matching.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-cidr.html",
     "source_path": "references/cql/matching.md"
   },
   {
@@ -380,7 +390,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-in.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/matching.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-in.html",
     "source_path": "references/cql/matching.md"
   },
   {
@@ -391,7 +401,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-match.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/matching.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-match.html",
     "source_path": "references/cql/matching.md"
   },
   {
@@ -402,7 +412,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-regex.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/matching.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-regex.html",
     "source_path": "references/cql/matching.md"
   },
   {
@@ -413,7 +423,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-wildcard.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/matching.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-wildcard.html",
     "source_path": "references/cql/matching.md"
   },
   {
@@ -426,7 +436,7 @@
       "https://library.humio.com/crowdstrike-query-language/syntax-operators.html",
       "https://library.humio.com/crowdstrike-query-language/functions-iplocation.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/misconceptions.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-match.html",
     "source_path": "references/cql/misconceptions.md"
   },
   {
@@ -438,51 +448,51 @@
       "https://library.humio.com/crowdstrike-query-language/syntax.html",
       "https://library.humio.com/crowdstrike-query-language/cql.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/misconceptions.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/syntax.html",
     "source_path": "references/cql/misconceptions.md"
   },
   {
     "id": "cql:function:array.contains",
     "title": "array:contains() filters events whose array holds a value",
     "topic": "parsing",
-    "body": "_function_\n\nFilter that keeps events where the named array contains the exact value. Array fields are stored as indexed fields (name[0], name[1], ...). Docs convention: for incidents[0], incidents[1], ... write the array as incidents[].\n\nSyntax:\n\n```\narray:contains(array, value)\n```\n\n- `array` (string, required) \u2014 The array to search; an identifier, an identifier followed by . and another identifier, or an array followed by an index in square brackets. The name array can be omitted.\n- `value` (string, required) \u2014 The exact value to search for in the array.\n\n- Caveat: Events are excluded when the value matches none of the array's values.\n- Caveat: Matching is exact: similar values such as 'Cozy Bear' vs 'Cozy Bears' do not match.\n- Caveat: Negatable: !array:contains() or not array:contains() inverts the result.\n- Caveat: For nested arrays (arrays of objects or arrays) the docs recommend objectArray:exists(); for flat arrays, array:exists() if this function is not flexible enough.\n\nExample (valid):\n\n```\ncreateEvents([\"{\\\"tags\\\":[\\\"x\\\",\\\"y\\\"]}\"]) | parseJson() | array:contains(\"tags[]\", value=\"x\")\n```\n\nparseJson creates tags[0], tags[1]; the array is addressed as tags[].\n\nExample (valid):\n\n```\ncreateEvents([\"{\\\"tags\\\":[\\\"x\\\",\\\"y\\\"]}\"]) | parseJson() | !array:contains(\"tags[]\", value=\"z\")\n```\n\nNegated form keeps events whose array lacks z.\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\ncreateEvents([\"{\\\"tags\\\":[\\\"Cozy Bear\\\"]}\"]) | parseJson() | array:contains(\"tags[]\", value=\"Cozy\")\n```\n\nExact match only: a partial value does not match, so no events return.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:function:parseJson`, `cql:function:array.length`, `cql:function:objectArray.exists`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-array-contains.html",
+    "body": "_function_\n\nFilter that keeps events where the named array contains the exact value. Array fields are stored as indexed fields (name[0], name[1], ...). Docs convention: for incidents[0], incidents[1], ... write the array as incidents[].\n\nSyntax:\n\n```\narray:contains(array, value)\n```\n\n- `array` (string, required) \u2014 The array to search, written with a trailing `[]`, such as `tags[]`. The argument name may be omitted.\n- `value` (string, required) \u2014 The exact value to search for in the array.\n\n- Caveat: Events are excluded when the value matches none of the array's values.\n- Caveat: Matching is exact: similar values such as 'Cozy Bear' vs 'Cozy Bears' do not match.\n- Caveat: Negatable: !array:contains() or not array:contains() inverts the result.\n- Caveat: For nested arrays (arrays of objects or arrays) the docs recommend objectArray:exists(); for flat arrays, array:exists() if this function is not flexible enough.\n\nExample (valid):\n\n```\ncreateEvents([\"{\\\"tags\\\":[\\\"x\\\",\\\"y\\\"]}\"]) | parseJson() | array:contains(\"tags[]\", value=\"x\")\n```\n\nparseJson creates tags[0], tags[1]; the array is addressed as tags[].\n\nExample (valid):\n\n```\ncreateEvents([\"{\\\"tags\\\":[\\\"x\\\",\\\"y\\\"]}\"]) | parseJson() | !array:contains(\"tags[]\", value=\"z\")\n```\n\nNegated form keeps events whose array lacks z.\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\ncreateEvents([\"{\\\"tags\\\":[\\\"Cozy Bear\\\"]}\"]) | parseJson() | array:contains(\"tags[]\", value=\"Cozy\")\n```\n\nExact match only: a partial value does not match, so no events return.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:function:parseJson`, `cql:function:array.length`, `cql:function:objectArray.exists`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-array-contains.html",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-array-contains.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/parsing.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-array-contains.html",
     "source_path": "references/cql/parsing.md"
   },
   {
     "id": "cql:function:array.eval",
     "title": "array:eval() computes a new value for each array element",
     "topic": "parsing",
-    "body": "_function_\n\nTransformation that applies a non-aggregate function to every element of a flat array and writes the results to an output array. Array fields are stored as indexed fields (name[0], name[1], ...). Docs convention: for incidents[0], incidents[1], ... write the array as incidents[].\n\nSyntax:\n\n```\narray:eval(array, [asArray], function, [var])\n```\n\n- `array` (string, required) \u2014 Input array, written in CrowdStrike CQL array syntax; the argument name may be omitted.\n- `asArray` (string, optional, default 'value of array') \u2014 The output array.\n- `function` (non-aggregate function, required) \u2014 Applied to each element; it must write a value to a field with the same name as the output array.\n- `var` (string, optional, default 'input array name') \u2014 The variable name used inside function.\n\n- Caveat: Overwrites the input array unless asArray is supplied; asArray overwrites any existing array of that name.\n- Caveat: The resulting array is compacted, so its indexes run without gaps.\n- Caveat: function must write to a field named like the output array.\n\nExample (valid):\n\n```\ncreateEvents([\"{\\\"v\\\":[2,3,4]}\"]) | parseJson() | array:eval(\"v[]\", asArray=\"sq[]\", var=\"x\", function={sq := x*x})\n```\n\nAdapted from the docs' squaring example; sq[] holds 4, 9, 16.\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\ncreateEvents([\"{\\\"v\\\":[2,3]}\"]) | parseJson() | array:eval(\"v[]\", asArray=\"sq[]\", var=\"x\", function={other := x*x})\n```\n\nfunction writes to other, not to the output array name sq.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:function:array.filter`, `cql:function:objectArray.eval`, `cql:function:eval`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-array-eval.html",
+    "body": "_function_\n\nTransformation that applies a non-aggregate function to every element of a flat array and writes the results to an output array. Array fields are stored as indexed fields (name[0], name[1], ...). Docs convention: for incidents[0], incidents[1], ... write the array as incidents[].\n\nSyntax:\n\n```\narray:eval(array, [asArray], function, [var])\n```\n\n- `array` (string, required) \u2014 Input array, written with a trailing `[]`, such as `tags[]`; the argument name may be omitted.\n- `asArray` (string, optional, default 'value of array') \u2014 The output array, written with a trailing `[]`, such as `tags[]`.\n- `function` (non-aggregate function, required) \u2014 Applied to each element; it must write a value to a field with the same name as the output array.\n- `var` (string, optional, default 'input array name') \u2014 The variable name used inside function.\n\n- Caveat: Overwrites the input array unless asArray is supplied; asArray overwrites any existing array of that name.\n- Caveat: The resulting array is compacted, so its indexes run without gaps.\n- Caveat: function must write to a field named like the output array.\n\nExample (valid):\n\n```\ncreateEvents([\"{\\\"v\\\":[2,3,4]}\"]) | parseJson() | array:eval(\"v[]\", asArray=\"sq[]\", var=\"x\", function={sq := x*x})\n```\n\nAdapted from the docs' squaring example; sq[] holds 4, 9, 16.\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\ncreateEvents([\"{\\\"v\\\":[2,3]}\"]) | parseJson() | array:eval(\"v[]\", asArray=\"sq[]\", var=\"x\", function={other := x*x})\n```\n\nfunction writes to other, not to the output array name sq.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:function:array.filter`, `cql:function:objectArray.eval`, `cql:function:eval`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-array-eval.html",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-array-eval.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/parsing.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-array-eval.html",
     "source_path": "references/cql/parsing.md"
   },
   {
     "id": "cql:function:array.filter",
     "title": "array:filter() keeps array elements that pass a function",
     "topic": "parsing",
-    "body": "_function_\n\nTransformation that filters the elements of an array with a non-aggregate function and writes the survivors to an output array, preserving order. Array fields are stored as indexed fields (name[0], name[1], ...). Docs convention: for incidents[0], incidents[1], ... write the array as incidents[].\n\nSyntax:\n\n```\narray:filter(array, [asArray], function, [var])\n```\n\n- `array` (string, required) \u2014 The array to filter, written in array syntax with a trailing [].\n- `asArray` (string, optional, default 'value of array') \u2014 The output array name.\n- `function` (non-aggregate function, required) \u2014 The function used to filter events in the array.\n- `var` (string, optional, default 'input array name') \u2014 The variable name used in the function argument.\n\n- Caveat: Element order is preserved in the output array.\n- Caveat: Output is zero or one event per input event.\n\nExample (valid):\n\n```\ncreateEvents([\"{\\\"m\\\":[\\\"foo@example.com\\\",\\\"bar@example.com\\\"]}\"]) | parseJson() | array:filter(array=\"m[]\", var=\"addr\", function={addr=ba*@example.com}, asArray=\"out[]\")\n```\n\nAdapted from the docs' mailto example; out[] receives the matching elements.\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\ncreateEvents([\"{\\\"m\\\":[\\\"a\\\"]}\"]) | parseJson() | array:filter(array=\"m\", var=\"v\", function={v=a*})\n```\n\narray must be written with trailing [] (m[]).\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:function:array.eval`, `cql:function:parseJson`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-array-filter.html",
+    "body": "_function_\n\nTransformation that filters the elements of an array with a non-aggregate function and writes the survivors to an output array, preserving order. Array fields are stored as indexed fields (name[0], name[1], ...). Docs convention: for incidents[0], incidents[1], ... write the array as incidents[].\n\nSyntax:\n\n```\narray:filter(array, [asArray], function, [var])\n```\n\n- `array` (string, required) \u2014 The array to filter, written with a trailing `[]`, such as `tags[]`.\n- `asArray` (string, optional, default 'value of array') \u2014 The output array name, written with a trailing `[]`, such as `tags[]`.\n- `function` (non-aggregate function, required) \u2014 The function used to filter events in the array.\n- `var` (string, optional, default 'input array name') \u2014 The variable name used in the function argument.\n\n- Caveat: Element order is preserved in the output array.\n- Caveat: Output is zero or one event per input event.\n\nExample (valid):\n\n```\ncreateEvents([\"{\\\"m\\\":[\\\"foo@example.com\\\",\\\"bar@example.com\\\"]}\"]) | parseJson() | array:filter(array=\"m[]\", var=\"addr\", function={addr=ba*@example.com}, asArray=\"out[]\")\n```\n\nAdapted from the docs' mailto example; out[] receives the matching elements.\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\ncreateEvents([\"{\\\"m\\\":[\\\"a\\\"]}\"]) | parseJson() | array:filter(array=\"m\", var=\"v\", function={v=a*})\n```\n\narray must be written with trailing [] (m[]).\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:function:array.eval`, `cql:function:parseJson`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-array-filter.html",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-array-filter.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/parsing.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-array-filter.html",
     "source_path": "references/cql/parsing.md"
   },
   {
     "id": "cql:function:array.length",
     "title": "array:length() counts elements in a flat array",
     "topic": "parsing",
-    "body": "_function_\n\nCounts the elements of a flat array and stores the count in a field. Array fields are stored as indexed fields (name[0], name[1], ...). Docs convention: for incidents[0], incidents[1], ... write the array as incidents[].\n\nSyntax:\n\n```\narray:length(array, [as])\n```\n\n- `array` (string, required) \u2014 Array to measure, for example incidents[]; the argument name may be omitted.\n- `as` (string, optional, default '_length') \u2014 The name of the field that receives the output length.\n\n- Caveat: Counts only sequential indexes: a gap in the indexes is treated as the end of the array.\n- Caveat: If the input is not an array, the result is 0.\n- Caveat: Works only on flat arrays; for arrays of objects the docs use a workaround with objectArray:eval() and array:drop().\n- Caveat: Temporary arrays need a unique name per event, or existing fields may be overwritten (docs).\n\nExample (valid):\n\n```\ncreateEvents([\"{\\\"tags\\\":[\\\"x\\\",\\\"y\\\"]}\"]) | parseJson() | array:length(\"tags[]\", as=n)\n```\n\nn is 2.\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\ncreateEvents([\"{\\\"tags\\\":[\\\"x\\\",\\\"y\\\"]}\"]) | parseJson() | array:length(\"tags\")\n```\n\nWithout [] the name is not the array form the docs show; a non-array input yields 0, not an error.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:function:array.contains`, `cql:function:objectArray.eval`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-array-length.html",
+    "body": "_function_\n\nCounts the elements of a flat array and stores the count in a field. Array fields are stored as indexed fields (name[0], name[1], ...). Docs convention: for incidents[0], incidents[1], ... write the array as incidents[].\n\nSyntax:\n\n```\narray:length(array, [as])\n```\n\n- `array` (string, required) \u2014 The array to measure, written with a trailing `[]`, such as `tags[]`; the argument name may be omitted.\n- `as` (string, optional, default '_length') \u2014 The name of the field that receives the output length.\n\n- Caveat: Counts only sequential indexes: a gap in the indexes is treated as the end of the array.\n- Caveat: Works only on flat arrays; for arrays of objects the docs use a workaround with objectArray:eval() and array:drop().\n- Caveat: Temporary arrays need a unique name per event, or existing fields may be overwritten (docs).\n\nExample (valid):\n\n```\ncreateEvents([\"{\\\"tags\\\":[\\\"x\\\",\\\"y\\\"]}\"]) | parseJson() | array:length(\"tags[]\", as=n)\n```\n\nn is 2.\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\ncreateEvents([\"{\\\"tags\\\":[\\\"x\\\",\\\"y\\\"]}\"]) | parseJson() | array:length(\"tags\")\n```\n\nUse the trailing [] to identify the flat array. A bare field name causes an argument error.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:function:array.contains`, `cql:function:objectArray.eval`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-array-length.html",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-array-length.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/parsing.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-array-length.html",
     "source_path": "references/cql/parsing.md"
   },
   {
@@ -493,7 +503,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-kvparse.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/parsing.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-kvparse.html",
     "source_path": "references/cql/parsing.md"
   },
   {
@@ -504,7 +514,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-objectarray-eval.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/parsing.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-objectarray-eval.html",
     "source_path": "references/cql/parsing.md"
   },
   {
@@ -515,7 +525,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-objectarray-exists.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/parsing.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-objectarray-exists.html",
     "source_path": "references/cql/parsing.md"
   },
   {
@@ -526,16 +536,18 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-parsejson.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/parsing.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-parsejson.html",
     "source_path": "references/cql/parsing.md"
   },
   {
     "id": "cql:troubleshooting:array-field-zero-count",
     "title": "An array field counts as zero by its bare name",
     "topic": "parsing",
-    "body": "Profile guidance\n\nLogical array names and physical indexed field names are distinct in the profile. Inspect the actual member names and use explicit indexed fields where required. A logical marker does not establish scalar presence or a whole-array projection.\n\nAnti-pattern \u2014 do not use:\n\n```\n... | count(field=\"event.category\")\n```\n\nExample:\n\n```\n... | event.category[0]=\"authentication\"\n```\n\nA completed search with zero results shows no matches only after a positive control: run the query again without the selective filter or field and confirm a non-zero count. Keep the original source, window and authorized limits. A non-zero control count shows data exists there; check the original field name and value next.",
-    "sources": [],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/parsing.md",
+    "body": "Profile guidance\n\nLogical array names and physical indexed field names are distinct in the profile. Inspect the actual member names and use explicit indexed fields where required. A logical marker does not establish scalar presence or a whole-array projection.\n\nExample (valid, with a pitfall):\n\n```\ncount(field=\"event.category\")\n```\n\nExample:\n\n```\nevent.category[0]=\"authentication\"\n```\n\nA completed search with zero results shows no matches only after a positive control: run the query again without the selective filter or field and confirm a non-zero count. Keep the original source, window and authorized limits. A non-zero control count shows data exists there; check the original field name and value next.",
+    "sources": [
+      "https://library.humio.com/crowdstrike-query-language/syntax-array.html"
+    ],
+    "reference": "https://library.humio.com/crowdstrike-query-language/syntax-array.html",
     "source_path": "references/cql/parsing.md"
   },
   {
@@ -549,7 +561,7 @@
       "https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_pwsh",
       "https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_powershell_exe"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/patterns.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-base64decode.html",
     "source_path": "references/cql/patterns.md"
   },
   {
@@ -557,8 +569,10 @@
     "title": "Use the current NG-SIEM search repository contract",
     "topic": "patterns",
     "body": "Profile guidance\n\nInspect the selected client's target contract. A searchable target and a CQL source tag are separate namespaces; do not infer one from the other. Require explicit authorization, target and time window before execution.\n\nExample:\n\n```\n#repo=example_repo\n| head(10)\n```",
-    "sources": [],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/patterns.md",
+    "sources": [
+      "https://library.humio.com/crowdstrike-query-language/query-operation-eventsource.html"
+    ],
+    "reference": "https://library.humio.com/crowdstrike-query-language/query-operation-eventsource.html",
     "source_path": "references/cql/patterns.md"
   },
   {
@@ -566,8 +580,10 @@
     "title": "Interpret NG-SIEM execution metadata before reporting results",
     "topic": "patterns",
     "body": "Profile guidance\n\nInspect completion, errors, warnings, truncation, skipped results, returned columns and cleanup status. A successful start or done flag alone does not establish complete results. Distinguish static acceptance from execution and from an answer satisfying the analytic intent.",
-    "sources": [],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/patterns.md",
+    "sources": [
+      "https://library.humio.com/crowdstrike-query-language/query-operation-limits.html"
+    ],
+    "reference": "https://library.humio.com/crowdstrike-query-language/query-operation-limits.html",
     "source_path": "references/cql/patterns.md"
   },
   {
@@ -575,21 +591,23 @@
     "title": "Pass NG-SIEM time windows as external search arguments",
     "topic": "patterns",
     "body": "Profile guidance\n\nRequire explicit time boundaries and timezone for the selected client. Keep search windows distinct from timestamp predicates inside the query. Preserve the intended interval and do not infer omitted boundaries.",
-    "sources": [],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/patterns.md",
+    "sources": [
+      "https://library.humio.com/crowdstrike-query-language/functions-settimeinterval.html"
+    ],
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-settimeinterval.html",
     "source_path": "references/cql/patterns.md"
   },
   {
     "id": "cql:pattern:field-presence-vs-total",
     "title": "Pair a field-presence count with a bare total in one query",
     "topic": "patterns",
-    "body": "_pattern_\n\nA zero from count(field=X) is ambiguous: the field may be absent, or no events matched at all. Compute the bare event count and the field-presence count in the same query so a zero presence next to a non-zero total reads unambiguously as 'field absent'. count(field=X) counts only events that contain X; count() counts every event; stats() runs both in one pass.\n\nSyntax:\n\n```\nstats([count(as=total), count(field=<field>, as=with_field)])\n```\n\n- Caveat: A tag must be referenced with its # prefix; count(field=\"event.dataset\") returns 0 wherever that name is a tag, which looks like an absent field (see cql:syntax:tags-not-fields).\n- Caveat: A non-zero presence count says the field exists on some events, not that it is populated on all of them; compare with_field to total.\n- Caveat: Run it over a narrow window first; it describes only the events in the window searched.\n\nExample (valid):\n\n```\n#repo=example_repo | stats([count(as=total), count(field=example_field, as=with_field)])\n```\ntotal shows the events searched; with_field=0 and total>0 means the field is absent, total=0 requires a positive control before concluding no matches.\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\n#repo=example_repo example_field=* | count()\n```\nAnti-pattern for diagnosis: a 0 cannot distinguish 'field absent' from 'no events in scope'.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:function:count`, `cql:function:stats`, `cql:syntax:missing-fields`, `cql:syntax:tags-not-fields`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-count.html (reviewed 2026-09-15); https://library.humio.com/crowdstrike-query-language/functions-stats.html (reviewed 2026-09-15); https://library.humio.com/crowdstrike-query-language/syntax-operators.html (reviewed 2026-09-15)\n\nA completed search with zero results shows no matches only after a positive control: run the query again without the selective filter or field and confirm a non-zero count. Keep the original source, window and authorized limits. A non-zero control count shows data exists there; check the original field name and value next.",
+    "body": "_pattern_\n\nA zero from count(field=X) is ambiguous: the field may be absent, or no events matched at all. Compute the bare event count and the field-presence count in the same query so a zero presence next to a non-zero total reads unambiguously as 'field absent'. count(field=X) counts only events that contain X; count() counts every event; stats() runs both in one pass.\n\nSyntax:\n\n```\nstats([count(as=total), count(field=<field>, as=with_field)])\n```\n\n- Caveat: A tag must be referenced with its # prefix; count(field=\"event.dataset\") returns 0 wherever that name is a tag, which looks like an absent field (see cql:syntax:tags-not-fields).\n- Caveat: A non-zero presence count says the field exists on some events, not that it is populated on all of them; compare with_field to total.\n- Caveat: Run it over a narrow window first; it describes only the events in the window searched.\n\nExample (valid):\n\n```\n#repo=example_repo | stats([count(as=total), count(field=example_field, as=with_field)])\n```\ntotal shows the events searched; with_field=0 and total>0 means the field is absent, total=0 requires a positive control before concluding no matches.\n\nExample (valid, with a pitfall):\n\n```\n#repo=example_repo example_field=* | count()\n```\nPitfall: a 0 cannot distinguish 'field absent' from 'no events in scope'.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:function:count`, `cql:function:stats`, `cql:syntax:missing-fields`, `cql:syntax:tags-not-fields`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-count.html (reviewed 2026-09-15); https://library.humio.com/crowdstrike-query-language/functions-stats.html (reviewed 2026-09-15); https://library.humio.com/crowdstrike-query-language/syntax-operators.html (reviewed 2026-09-15)\n\nA completed search with zero results shows no matches only after a positive control: run the query again without the selective filter or field and confirm a non-zero count. Keep the original source, window and authorized limits. A non-zero control count shows data exists there; check the original field name and value next.",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-count.html",
       "https://library.humio.com/crowdstrike-query-language/functions-stats.html",
       "https://library.humio.com/crowdstrike-query-language/syntax-operators.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/patterns.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-count.html",
     "source_path": "references/cql/patterns.md"
   },
   {
@@ -600,7 +618,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/writing-queries-write-best-practice.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/performance.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/writing-queries-write-best-practice.html",
     "source_path": "references/cql/performance.md"
   },
   {
@@ -611,7 +629,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-fieldset.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/selection.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-fieldset.html",
     "source_path": "references/cql/selection.md"
   },
   {
@@ -622,7 +640,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-head.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/selection.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-head.html",
     "source_path": "references/cql/selection.md"
   },
   {
@@ -633,7 +651,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-select.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/selection.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-select.html",
     "source_path": "references/cql/selection.md"
   },
   {
@@ -644,7 +662,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-sort.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/selection.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-sort.html",
     "source_path": "references/cql/selection.md"
   },
   {
@@ -655,7 +673,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-table.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/selection.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-table.html",
     "source_path": "references/cql/selection.md"
   },
   {
@@ -666,7 +684,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-tail.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/selection.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-tail.html",
     "source_path": "references/cql/selection.md"
   },
   {
@@ -677,18 +695,18 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-base64decode.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/strings.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-base64decode.html",
     "source_path": "references/cql/strings.md"
   },
   {
     "id": "cql:function:concat",
     "title": "concat() joins the values of several fields",
     "topic": "strings",
-    "body": "_function_\n\nConcatenates the values of the listed fields into one output field. It only joins fields, not string literals; use format() to mix literals and fields.\n\nSyntax:\n\n```\nconcat([as], field)\n```\n\n- `field` (array of strings (fieldnames), required) \u2014 Fields to concatenate. The argument name can be omitted.\n- `as` (string (fieldname), optional, default '_concat') \u2014 Name of the field that receives the result.\n\n- Caveat: Cannot combine arbitrary strings, or strings and fields; use format(\"%s/%s\", field=[a,b], as=out) for that.\n- Caveat: The page recommends a consistent format and a separator so the parts can be split apart later.\n\nExample (valid):\n\n```\n#event_simpleName=ProcessRollup2 | concat([ComputerName, FileName], as=host_file)\n```\nJoin two fields into host_file.\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\n#event_simpleName=ProcessRollup2 | concat([ComputerName, \"|\", FileName], as=host_file)\n```\nconcat() cannot mix string literals and fields; use format(\"%s|%s\", field=[ComputerName,FileName], as=host_file).\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:function:format`, `cql:function:lower`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-concat.html (reviewed 2026-10-21)",
+    "body": "_function_\n\nConcatenates the values of the listed fields into one output field. It only joins fields, not string literals; use format() to mix literals and fields.\n\nSyntax:\n\n```\nconcat([as], field)\n```\n\n- `field` (array of strings (fieldnames), required) \u2014 Fields to concatenate. The argument name can be omitted.\n- `as` (string (fieldname), optional, default '_concat') \u2014 Name of the field that receives the result.\n\n- Caveat: Cannot combine arbitrary strings, or strings and fields; use format(\"%s/%s\", field=[a,b], as=out) for that.\n- Caveat: The page recommends a consistent format and a separator so the parts can be split apart later.\n\nExample (valid):\n\n```\n#event_simpleName=ProcessRollup2 | concat([ComputerName, FileName], as=host_file)\n```\nJoin two fields into host_file.\n\nExample (valid, with a pitfall):\n\n```\n#event_simpleName=ProcessRollup2 | concat([ComputerName, \"|\", FileName], as=host_file)\n```\nconcat() cannot mix string literals and fields; use format(\"%s|%s\", field=[ComputerName,FileName], as=host_file).\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:function:format`, `cql:function:lower`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-concat.html (reviewed 2026-10-21)",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-concat.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/strings.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-concat.html",
     "source_path": "references/cql/strings.md"
   },
   {
@@ -699,19 +717,19 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-length.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/strings.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-length.html",
     "source_path": "references/cql/strings.md"
   },
   {
     "id": "cql:function:lower",
     "title": "lower() / upper() change the case of a field",
     "topic": "strings",
-    "body": "_function_\n\nlower() writes the lowercase form of a field's value to an output field; upper() does the same in uppercase. The result goes to a new field (_lower / _upper) unless as= names one, so a later filter must reference that output field.\n\nSyntax:\n\n```\nlower([as], field, [locale], [type])\n```\n\n- `field` (string (fieldname), required) \u2014 Input field whose value is converted to lower case. The argument name can be omitted.\n- `as` (string (fieldname), optional, default '_lower') \u2014 Name of the output field.\n- `locale` (string, optional, default 'system locale') \u2014 ISO 639 language with optional ISO 3166 country, e.g. en or en_US.\n- `type` (string, optional) \u2014 Documented with the same description as locale (ISO 639 language and ISO 3166 country); the page does not say how it differs.\n\n- Caveat: upper([as], field, [locale]) has the same shape with as defaulting to _upper; upper() has no type parameter.\n- Caveat: Output goes to as (default _lower / _upper), not back into the input field; filter on the output field name, not the original.\n- Caveat: Without locale the system locale is used; the page says the locale matters most for non-Latin alphabets.\n- Caveat: field may be passed positionally: lower(FileName) is equivalent to lower(field=FileName).\n\nExample (valid):\n\n```\n#event_simpleName=ProcessRollup2 | lower(FileName, as=fn_lower) | fn_lower=\"powershell.exe\" | groupBy([fn_lower], function=count())\n```\nNormalize case into a named field, then filter on that field.\n\nExample (valid):\n\n```\n#event_simpleName=ProcessRollup2 | upper(FileName, as=fn_upper) | fn_upper=\"CMD.EXE\"\n```\nupper() with the same as= pattern.\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\n#event_simpleName=ProcessRollup2 | lower(FileName) | FileName=\"powershell.exe\"\n```\nlower() without as= writes to _lower; FileName is unchanged, so this is still a case-sensitive match on the original field. Filter on _lower or set as=.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:troubleshooting:case-sensitive-equality`, `cql:syntax:regex-literals`, `cql:function:format`, `cql:function:eval`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-lower.html (reviewed 2026-10-21); https://library.humio.com/crowdstrike-query-language/functions-upper.html (reviewed 2026-10-21)",
+    "body": "_function_\n\nlower() writes the lowercase form of a field's value to an output field; upper() does the same in uppercase. The result goes to a new field (_lower / _upper) unless as= names one, so a later filter must reference that output field.\n\nSyntax:\n\n```\nlower([as], field, [locale], [type])\n```\n\n- `field` (string (fieldname), required) \u2014 Input field whose value is converted to lower case. The argument name can be omitted.\n- `as` (string (fieldname), optional, default '_lower') \u2014 Name of the output field.\n- `locale` (string, optional, default 'system locale') \u2014 ISO 639 language with optional ISO 3166 country, e.g. en or en_US.\n- `type` (string, optional) \u2014 Documented with the same description as locale (ISO 639 language and ISO 3166 country); the page does not say how it differs.\n\n- Caveat: upper([as], field, [locale]) has the same shape with as defaulting to _upper; upper() has no type parameter.\n- Caveat: Output goes to as (default _lower / _upper), not back into the input field; filter on the output field name, not the original.\n- Caveat: Without locale the system locale is used; the page says the locale matters most for non-Latin alphabets.\n- Caveat: field may be passed positionally: lower(FileName) is equivalent to lower(field=FileName).\n\nExample (valid):\n\n```\n#event_simpleName=ProcessRollup2 | lower(FileName, as=fn_lower) | fn_lower=\"powershell.exe\" | groupBy([fn_lower], function=count())\n```\nNormalize case into a named field, then filter on that field.\n\nExample (valid):\n\n```\n#event_simpleName=ProcessRollup2 | upper(FileName, as=fn_upper) | fn_upper=\"CMD.EXE\"\n```\nupper() with the same as= pattern.\n\nExample (valid, with a pitfall):\n\n```\n#event_simpleName=ProcessRollup2 | lower(FileName) | FileName=\"powershell.exe\"\n```\nlower() without as= writes to _lower; FileName is unchanged, so this is still a case-sensitive match on the original field. Filter on _lower or set as=.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:troubleshooting:case-sensitive-equality`, `cql:syntax:regex-literals`, `cql:function:format`, `cql:function:eval`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-lower.html (reviewed 2026-10-21); https://library.humio.com/crowdstrike-query-language/functions-upper.html (reviewed 2026-10-21)",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-lower.html",
       "https://library.humio.com/crowdstrike-query-language/functions-upper.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/strings.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-lower.html",
     "source_path": "references/cql/strings.md"
   },
   {
@@ -722,7 +740,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-shannonentropy.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/strings.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-shannonentropy.html",
     "source_path": "references/cql/strings.md"
   },
   {
@@ -733,7 +751,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-splitstring.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/strings.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-splitstring.html",
     "source_path": "references/cql/strings.md"
   },
   {
@@ -744,7 +762,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-urldecode.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/strings.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-urldecode.html",
     "source_path": "references/cql/strings.md"
   },
   {
@@ -755,7 +773,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/syntax.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/syntax.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/syntax.html",
     "source_path": "references/cql/syntax.md"
   },
   {
@@ -768,7 +786,7 @@
       "https://library.humio.com/crowdstrike-query-language/query-operation-troubleshooting.html",
       "https://library.humio.com/lql-grammar.pdf"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/syntax.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/syntax-operators.html",
     "source_path": "references/cql/syntax.md"
   },
   {
@@ -780,18 +798,19 @@
       "https://library.humio.com/crowdstrike-query-language/syntax-operators.html",
       "https://library.humio.com/crowdstrike-query-language/functions-test.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/syntax.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/syntax-operators.html",
     "source_path": "references/cql/syntax.md"
   },
   {
     "id": "cql:syntax:field-assignment",
     "title": "Create or overwrite fields with := (or as=)",
     "topic": "syntax",
-    "body": "_syntax_\n\nNew fields are added with the := assignment shorthand (name := expression), with a function's as= parameter, via regex named capture groups, or with eval(). Assigning to an existing name overwrites it. =~ assigns the result of a function such as join().\n\nExample (valid):\n\n```\n#event_simpleName=ProcessRollup2 | ratio := RssBytes / 1024\n```\nInline computed field.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:function:eval`, `cql:function:rename`\n\nSources: https://library.humio.com/crowdstrike-query-language/syntax.html (reviewed 2026-09-15)",
+    "body": "_syntax_\n\nNew fields are added with the := assignment shorthand (name := expression), with a function's as= parameter, via regex named capture groups, or with eval(). Assigning to an existing name overwrites it. The =~ operator passes the field on its left to the function on its right, as in host =~ join(query={...}).\n\nExample (valid):\n\n```\n#event_simpleName=ProcessRollup2 | ratio := RssBytes / 1024\n```\nInline computed field.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:function:eval`, `cql:function:rename`\n\nSources: https://library.humio.com/crowdstrike-query-language/syntax.html (reviewed 2026-09-15); https://library.humio.com/crowdstrike-query-language/syntax-operators.html",
     "sources": [
-      "https://library.humio.com/crowdstrike-query-language/syntax.html"
+      "https://library.humio.com/crowdstrike-query-language/syntax.html",
+      "https://library.humio.com/crowdstrike-query-language/syntax-operators.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/syntax.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/syntax.html",
     "source_path": "references/cql/syntax.md"
   },
   {
@@ -802,7 +821,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/syntax-operators.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/syntax.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/syntax-operators.html",
     "source_path": "references/cql/syntax.md"
   },
   {
@@ -813,29 +832,29 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/syntax-operators.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/syntax.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/syntax-operators.html",
     "source_path": "references/cql/syntax.md"
   },
   {
     "id": "cql:syntax:tags-not-fields",
     "title": "Tags are not fields - reference a tag with its prefix",
     "topic": "syntax",
-    "body": "_syntax_\n\nA parser promotes some of its fields to tags (its fields_to_tag set), and a tag is a different namespace from a parsed field: it is referenced by its prefixed name (#event.dataset, #repo, #type) or, for CrowdStrike CQL's own metadata tags, by the @-prefixed name (@sourcetype). The unprefixed spelling of a tagged field does not exist, so count(field=\"event.dataset\") returns 0 and groupBy([event.dataset]) yields nothing - with no error, because an absent field is a legal thing to ask about. Reference a tag exactly as the parser's documentation spells it; an environment reference, when one exists, marks tagged fields [tag].\n\n- Caveat: This fails silently and looks like empty data rather than a mistake: the query is valid CQL, the field genuinely is absent under that name, and the result is a confident zero.\n- Caveat: Which fields are tags is per-parser, not universal - one source may tag event.dataset while another carries it as an ordinary field. Check the parser's documented tag list (or an environment reference, if one exists) instead of assuming.\n- Caveat: Filtering on a tag is the cheapest way to scope a search, so lead with the tag filter (#repo=..., #type=...) before any field predicate.\n\nExample (valid):\n\n```\n#repo=example_repo\n| groupBy([#event.dataset], function=count())\n```\n\nGroup on the tag, using its # prefix.\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\n#repo=example_repo\n| count(field=\"event.dataset\")\n```\n\nAnti-pattern: returns 0 wherever event.dataset is a tag. No error is raised - the unprefixed name simply does not exist.\n\nApplicability: CrowdStrike NG-SIEM / CrowdStrike CQL / The rule is universal; the tag set is parser-specific and comes from each parser's declared fields_to_tag list.\n\nSee also: `cql:syntax:missing-fields`, `cql:troubleshooting:dataset-tag-unset`, `cql:function:groupBy`\n\nSources: https://library.humio.com/crowdstrike-query-language/syntax.html\n\nA completed search with zero results shows no matches only after a positive control: run the query again without the selective filter or field and confirm a non-zero count. Keep the original source, window and authorized limits. A non-zero control count shows data exists there; check the original field name and value next.",
+    "body": "_syntax_\n\nA parser promotes some of its fields to tags (its fields_to_tag set), and a tag is a different namespace from a parsed field: it is referenced by its prefixed name (#event.dataset, #repo, #type) or, for CrowdStrike CQL's own metadata tags, by the @-prefixed name (@sourcetype). The unprefixed spelling of a tagged field does not exist, so count(field=\"event.dataset\") returns 0 and groupBy([event.dataset]) yields nothing - with no error, because an absent field is a legal thing to ask about. Reference a tag exactly as the parser's documentation spells it; an environment reference, when one exists, marks tagged fields [tag].\n\n- Caveat: This fails silently and looks like empty data rather than a mistake: the query is valid CQL, the field genuinely is absent under that name, and the result is a confident zero.\n- Caveat: Which fields are tags is per-parser, not universal - one source may tag event.dataset while another carries it as an ordinary field. Check the parser's documented tag list (or an environment reference, if one exists) instead of assuming.\n- Caveat: Filtering on a tag is the cheapest way to scope a search, so lead with the tag filter (#repo=..., #type=...) before any field predicate.\n\nExample (valid):\n\n```\n#repo=example_repo\n| groupBy([#event.dataset], function=count())\n```\n\nGroup on the tag, using its # prefix.\n\nExample (valid, with a pitfall):\n\n```\n#repo=example_repo\n| count(field=\"event.dataset\")\n```\n\nPitfall: returns 0 wherever event.dataset is a tag. No error is raised - the unprefixed name simply does not exist.\n\nApplicability: CrowdStrike NG-SIEM / CrowdStrike CQL / The rule is universal; the tag set is parser-specific and comes from each parser's declared fields_to_tag list.\n\nSee also: `cql:syntax:missing-fields`, `cql:troubleshooting:dataset-tag-unset`, `cql:function:groupBy`\n\nSources: https://library.humio.com/crowdstrike-query-language/syntax.html\n\nA completed search with zero results shows no matches only after a positive control: run the query again without the selective filter or field and confirm a non-zero count. Keep the original source, window and authorized limits. A non-zero control count shows data exists there; check the original field name and value next.",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/syntax.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/syntax.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/syntax.html",
     "source_path": "references/cql/syntax.md"
   },
   {
     "id": "cql:syntax:wildcard-and-like",
     "title": "Wildcards, like, and the wildcard() function",
     "topic": "syntax",
-    "body": "_syntax_\n\n* is the wildcard character. Under bare =, a value that contains * is a glob that must match the whole field value, whether or not it is quoted: gid=\"S-1-5-21-*-512\". The like operator matches the pattern anywhere inside the value (a substring match) and also understands *. The wildcard() function adds options such as ignoreCase. Inside a /regex/ literal * is a quantifier, not a glob.\n\n- Caveat: Do not write a glob inside a regex literal: * repeats the preceding regex expression rather than acting as a glob wildcard. See cql:troubleshooting:regex-glob-and-substring.\n\nExample (valid):\n\n```\nFileName like \"*.exe\"\n```\n\nMatches anywhere in the value.\n\nExample (valid):\n\n```\ngid=\"S-1-5-21-*-512\"\n```\n\nWhole-value glob under =; the * can match several characters.\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\ngid=/S-1-5-21-*-512/\n```\n\nAnti-pattern: a regex literal. The * repeats the preceding hyphen, so this matches S-1-5-21-512 and misses S-1-5-21-111-222-333-512.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:syntax:comparison-operators`, `cql:function:regex`, `cql:troubleshooting:regex-glob-and-substring`\n\nSources: https://library.humio.com/crowdstrike-query-language/syntax-operators.html",
+    "body": "_syntax_\n\n* is the wildcard character. Under bare =, a value that contains * is a glob that must match the whole field value, whether or not it is quoted: gid=\"S-1-5-21-*-512\". The like operator matches the pattern anywhere inside the value (a substring match) and also understands *. The wildcard() function adds options such as ignoreCase. Inside a /regex/ literal * is a quantifier, not a glob.\n\n- Caveat: Do not write a glob inside a regex literal: * repeats the preceding regex expression rather than acting as a glob wildcard. See cql:troubleshooting:regex-glob-and-substring.\n\nExample (valid):\n\n```\nFileName like \"*.exe\"\n```\n\nMatches anywhere in the value.\n\nExample (valid):\n\n```\ngid=\"S-1-5-21-*-512\"\n```\n\nWhole-value glob under =; the * can match several characters.\n\nExample (valid, with a pitfall):\n\n```\ngid=/S-1-5-21-*-512/\n```\n\nPitfall: a regex literal. The * repeats the preceding hyphen, so this matches S-1-5-21-512 and misses S-1-5-21-111-222-333-512.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:syntax:comparison-operators`, `cql:function:regex`, `cql:troubleshooting:regex-glob-and-substring`\n\nSources: https://library.humio.com/crowdstrike-query-language/syntax-operators.html",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/syntax-operators.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/syntax.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/syntax-operators.html",
     "source_path": "references/cql/syntax.md"
   },
   {
@@ -846,7 +865,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-createevents.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/testing.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-createevents.html",
     "source_path": "references/cql/testing.md"
   },
   {
@@ -858,7 +877,7 @@
       "https://library.humio.com/crowdstrike-query-language/functions-createevents.html",
       "https://library.humio.com/crowdstrike-query-language/functions-definetable.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/testing.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-createevents.html",
     "source_path": "references/cql/testing.md"
   },
   {
@@ -869,27 +888,29 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-findtimestamp.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/time.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-findtimestamp.html",
     "source_path": "references/cql/time.md"
   },
   {
     "id": "cql:function:formatTime",
     "title": "formatTime() renders a timestamp as a formatted string",
     "topic": "time",
-    "body": "_function_\n\nFormats an epoch value (default @timestamp) into a string using Java Formatter-style date/time escapes, in a chosen timezone and locale. unit controls whether the input is read as seconds or milliseconds.\n\nSyntax:\n\n```\nformatTime(as, [field], format, [locale], [timezone], [unit])\n```\n\n- `as` (fieldname, required) \u2014 Name of the output field.\n- `field` (double, optional, default '@timestamp') \u2014 64-bit integer since the Unix epoch, read as seconds or milliseconds depending on unit.\n- `format` (string, required) \u2014 Date/time format string built from a limited set of Java conversions; the argument name may be left out.\n- `locale` (string, optional) \u2014 Locale such as US or en_GB.\n- `timezone` (timezone, optional, default 'UTC') \u2014 Zone to render in, for example GMT, EST or Europe/London; UTC when not given.\n- `unit` (fixed values, optional, default 'auto') \u2014 Whether field is read as seconds or milliseconds: auto, milliseconds, seconds.\n\n- Caveat: Format strings support only part of the Java Formatter's date and time conversions (the docs link the Java 11 Formatter); listed symbols include %H, %M, %S, %L, %s, %Q, %F, %T, %z, %Z.\n- Caveat: unit=auto reads values up to 100,000,000,000 as seconds and larger values as milliseconds; unit=milliseconds and unit=seconds force the reading.\n- Caveat: When unit is set, the input must be an integer (long), not a float; for fractional values, extract the integer digits with regex() first, as the docs suggest.\n- Caveat: If no timezone is given UTC is used.\n- Caveat: Millisecond precision is dropped from ISO 8601 output unless the format includes a millisecond specifier.\n\nExample (valid):\n\n```\n#event_simpleName=ProcessRollup2 | ts := formatTime(\"%Y-%m-%d %H:%M:%S\", field=@timestamp, timezone=UTC)\n```\nHuman-readable event time; @timestamp is the grounded timestamp field.\n\nExample (valid):\n\n```\n#event_simpleName=ProcessRollup2 | formatTime(\"%FT%T%z\", as=iso, field=@timestamp, unit=milliseconds)\n```\nISO 8601 output with explicit millisecond input.\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\n#event_simpleName=ProcessRollup2 | ts := formatTime(\"yyyy-MM-dd HH:mm:ss\", field=@timestamp)\n```\nFormat uses Java Formatter %-escapes, not SimpleDateFormat letters.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:function:timeChart`, `cql:function:bucket`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-formattime.html (reviewed 2026-10-21)",
+    "body": "_function_\n\nFormats an epoch value (default @timestamp) into a string using Java Formatter-style date/time escapes, in a chosen timezone and locale. unit controls whether the input is read as seconds or milliseconds.\n\nSyntax:\n\n```\nformatTime(as, [field], format, [locale], [timezone], [unit])\n```\n\n- `as` (fieldname, required) \u2014 Name of the output field.\n- `field` (double, optional, default '@timestamp') \u2014 64-bit integer since the Unix epoch, read as seconds or milliseconds depending on unit.\n- `format` (string, required) \u2014 Date/time format string built from a limited set of Java conversions; the argument name may be left out.\n- `locale` (string, optional) \u2014 Locale such as US or en_GB.\n- `timezone` (timezone, optional, default 'UTC') \u2014 Zone to render in, for example GMT, EST or Europe/London; UTC when not given.\n- `unit` (fixed values, optional, default 'auto') \u2014 Whether field is read as seconds or milliseconds: auto, milliseconds, seconds.\n\n- Caveat: Format strings support only part of the Java Formatter's date and time conversions (the docs link the Java 11 Formatter); listed symbols include %H, %M, %S, %L, %s, %Q, %F, %T, %z, %Z.\n- Caveat: unit=auto reads values up to 100,000,000,000 as seconds and larger values as milliseconds; unit=milliseconds and unit=seconds force the reading.\n- Caveat: When unit is set, the input must be an integer (long), not a float; for fractional values, extract the integer digits with regex() first, as the docs suggest.\n- Caveat: If no timezone is given UTC is used.\n- Caveat: Millisecond precision is dropped from ISO 8601 output unless the format includes a millisecond specifier.\n\nExample (valid):\n\n```\n#event_simpleName=ProcessRollup2 | ts := formatTime(\"%Y-%m-%d %H:%M:%S\", field=@timestamp, timezone=UTC)\n```\nHuman-readable event time; @timestamp is the grounded timestamp field.\n\nExample (valid):\n\n```\n#event_simpleName=ProcessRollup2 | formatTime(\"%FT%T%z\", as=iso, field=@timestamp, unit=milliseconds)\n```\nISO 8601 output with explicit millisecond input.\n\nExample (valid, with a pitfall):\n\n```\n#event_simpleName=ProcessRollup2 | ts := formatTime(\"yyyy-MM-dd HH:mm:ss\", field=@timestamp)\n```\nFormat uses Java Formatter %-escapes, not SimpleDateFormat letters.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:function:timeChart`, `cql:function:bucket`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-formattime.html (reviewed 2026-10-21)",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-formattime.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/time.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-formattime.html",
     "source_path": "references/cql/time.md"
   },
   {
     "id": "cql:troubleshooting:timestamp-is-milliseconds",
     "title": "@timestamp and _bucket are epoch milliseconds",
     "topic": "time",
-    "body": "Profile guidance\n\nVerify timestamp units before subtracting, scaling, comparing or formatting values. Use explicit unit arguments where available. The profile checks signed-long literals for explicit seconds/milliseconds arguments and retains uncertainty for dynamic expressions.\n\nAnti-pattern \u2014 do not use:\n\n```\n... | test((t2-t1)*1000 <= 3600000)\n```\n\nExample:\n\n```\n... | test(t2-t1 <= 3600000)\n```",
-    "sources": [],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/time.md",
+    "body": "Profile guidance\n\nVerify timestamp units before subtracting, scaling, comparing or formatting values. Use explicit unit arguments where available. The profile checks signed-long literals for explicit seconds/milliseconds arguments and retains uncertainty for dynamic expressions.\n\nExample (valid, with a pitfall):\n\n```\ntest((t2-t1)*1000 <= 3600000)\n```\n\nExample:\n\n```\ntest(t2-t1 <= 3600000)\n```",
+    "sources": [
+      "https://library.humio.com/crowdstrike-query-language/events-timestamps.html"
+    ],
+    "reference": "https://library.humio.com/crowdstrike-query-language/events-timestamps.html",
     "source_path": "references/cql/time.md"
   },
   {
@@ -901,7 +922,7 @@
       "https://library.humio.com/crowdstrike-query-language/syntax-conditional.html",
       "https://library.humio.com/crowdstrike-query-language/functions-if.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/transformation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/syntax-conditional.html",
     "source_path": "references/cql/transformation.md"
   },
   {
@@ -912,7 +933,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-coalesce.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/transformation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-coalesce.html",
     "source_path": "references/cql/transformation.md"
   },
   {
@@ -923,19 +944,19 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-default.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/transformation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-default.html",
     "source_path": "references/cql/transformation.md"
   },
   {
     "id": "cql:function:eval",
     "title": "eval() computes a new field from an expression",
     "topic": "transformation",
-    "body": "_function_\n\nComputes a new field from an expression. The expression must start with an assignment (name=expr); the shorthand `name := expr` means the same. It can read other fields, use arithmetic and comparison operators, and call functions.\n\nSyntax:\n\n```\neval()\n```\n\n- Caveat: The eval string must start with an assignment; use := as the inline shorthand.\n- Caveat: Assigning to an existing field name overwrites it.\n- Caveat: round() takes a field name, not an expression, and has no decimals parameter; use format(\"%.2f\", field=x) for fixed decimals.\n\nExample (valid):\n\n```\n#event_simpleName=ProcessRollup2 | eval(cmd_len := length(CommandLine)) | sort(cmd_len, order=desc, limit=50)\n```\n\nDerive a numeric field, then rank by it.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:function:if`, `cql:syntax:field-assignment`, `cql:troubleshooting:eval-missing-input`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-eval.html; https://library.humio.com/crowdstrike-query-language/functions-format.html",
+    "body": "_function_\n\nComputes a new field from an expression. The expression must start with an assignment (name=expr); the shorthand `name := expr` means the same. It can read other fields, use arithmetic and comparison operators, and call functions.\n\nSyntax:\n\n```\neval()\n```\n\n- Caveat: Use name=expression inside eval(). Use name := expression as a standalone stage.\n- Caveat: Assigning to an existing field name overwrites it.\n- Caveat: round() takes a field name, not an expression, and has no decimals parameter; use format(\"%.2f\", field=x) for fixed decimals.\n\nExample (valid):\n\n```\n#event_simpleName=ProcessRollup2 | eval(cmd_len = length(CommandLine)) | sort(cmd_len, order=desc, limit=50)\n```\n\nDerive a numeric field, then rank by it.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:function:if`, `cql:syntax:field-assignment`, `cql:troubleshooting:eval-missing-input`\n\nSources: https://library.humio.com/crowdstrike-query-language/functions-eval.html; https://library.humio.com/crowdstrike-query-language/functions-format.html",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-eval.html",
       "https://library.humio.com/crowdstrike-query-language/functions-format.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/transformation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-eval.html",
     "source_path": "references/cql/transformation.md"
   },
   {
@@ -946,7 +967,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-format.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/transformation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-format.html",
     "source_path": "references/cql/transformation.md"
   },
   {
@@ -957,7 +978,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-if.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/transformation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-if.html",
     "source_path": "references/cql/transformation.md"
   },
   {
@@ -968,7 +989,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-rename.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/transformation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-rename.html",
     "source_path": "references/cql/transformation.md"
   },
   {
@@ -979,16 +1000,18 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-replace.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/transformation.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-replace.html",
     "source_path": "references/cql/transformation.md"
   },
   {
     "id": "cql:troubleshooting:eval-missing-input",
     "title": "eval() skips the target when an input field is missing",
     "topic": "transformation",
-    "body": "Profile guidance\n\nformat() writes the word null for a missing field; if() takes its else branch when the tested field is missing or not numeric.\n\nResolve missing-input policy before scalar computation. The profile treats nullable outputs conservatively and does not infer target presence from an expression alone. Use an explicit default or coalescing rule when the intended analysis needs a fallback.\n\nAnti-pattern \u2014 do not use:\n\n```\n... | eval(c=a+1)\n```\n\nExample:\n\n```\n... | default(field=a, value=0) | eval(c=a+1)\n```",
-    "sources": [],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/transformation.md",
+    "body": "Profile guidance\n\nformat() writes the word null for a missing field; if() takes its else branch when the tested field is missing or not numeric.\n\nResolve missing-input policy before scalar computation. The profile treats nullable outputs conservatively and does not infer target presence from an expression alone. Use an explicit default or coalescing rule when the intended analysis needs a fallback.\n\nExample (valid, with a pitfall):\n\n```\neval(c=a+1)\n```\n\nExample:\n\n```\ndefault(field=a, value=0) | eval(c=a+1)\n```",
+    "sources": [
+      "https://library.humio.com/crowdstrike-query-language/functions-eval.html"
+    ],
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-eval.html",
     "source_path": "references/cql/transformation.md"
   },
   {
@@ -999,7 +1022,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/syntax-operators.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/troubleshooting.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/syntax-operators.html",
     "source_path": "references/cql/troubleshooting.md"
   },
   {
@@ -1010,7 +1033,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/query-operation-troubleshooting.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/troubleshooting.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/query-operation-troubleshooting.html",
     "source_path": "references/cql/troubleshooting.md"
   },
   {
@@ -1022,19 +1045,19 @@
       "https://library.humio.com/crowdstrike-query-language/functions-count.html",
       "https://library.humio.com/crowdstrike-query-language/functions-groupby.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/troubleshooting.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-count.html",
     "source_path": "references/cql/troubleshooting.md"
   },
   {
     "id": "cql:troubleshooting:guessed-tag-value",
     "title": "A guessed tag value returns a silent zero",
     "topic": "troubleshooting",
-    "body": "_troubleshooting_\n\nTag filters such as #type=<value> are exact. A value that is guessed rather than read from the data matches nothing and returns zero rows with no error. Treat that zero as inconclusive. Discover the real values first by grouping on the tag in the repository, then rerun the original query changing only the tag value, so the comparison is controlled.\n\n- Caveat: Change one thing per run: if the filter, window and repository change together, a non-zero result no longer shows the guessed value was the cause.\n- Caveat: Which tag values exist is per-repository and per-source; read them from the data (or an environment reference, if one exists) instead of inferring them from another repository.\n- Caveat: Run the discovery over a narrow window; it lists only the values present in that window.\n\nExample (valid):\n\n```\n#repo=example_repo | groupBy([#type], function=count())\n```\nDiscovery step: list the real #type values and their counts.\n\nExample (valid):\n\n```\n#repo=example_repo #type=<value_from_discovery> | count()\n```\nControlled rerun: same query, only the tag value replaced by one observed above.\n\nExample (ANTI-PATTERN \u2014 do not use):\n\n```\n#repo=example_repo #type=guessed-value | count()\n```\nAnti-pattern: a guessed exact tag value; a 0 here proves nothing.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:syntax:tags-not-fields`, `cql:troubleshooting:case-sensitive-equality`, `cql:pattern:field-presence-vs-total`\n\nSources: https://library.humio.com/crowdstrike-query-language/syntax.html (reviewed 2026-09-15); https://library.humio.com/crowdstrike-query-language/syntax-operators.html (reviewed 2026-09-15)\n\nA completed search with zero results shows no matches only after a positive control: run the query again without the selective filter or field and confirm a non-zero count. Keep the original source, window and authorized limits. A non-zero control count shows data exists there; check the original field name and value next.",
+    "body": "_troubleshooting_\n\nTag filters such as #type=<value> are exact. A value that is guessed rather than read from the data matches nothing and returns zero rows with no error. Treat that zero as inconclusive. Discover the real values first by grouping on the tag in the repository, then rerun the original query changing only the tag value, so the comparison is controlled.\n\n- Caveat: Change one thing per run: if the filter, window and repository change together, a non-zero result no longer shows the guessed value was the cause.\n- Caveat: Which tag values exist is per-repository and per-source; read them from the data (or an environment reference, if one exists) instead of inferring them from another repository.\n- Caveat: Run the discovery over a narrow window; it lists only the values present in that window.\n\nExample (valid):\n\n```\n#repo=example_repo | groupBy([#type], function=count())\n```\nDiscovery step: list the real #type values and their counts.\n\nExample (valid):\n\n```\n#repo=example_repo #type=example_type | count()\n```\nUse example_type as a placeholder for a value observed in the discovery step. Keep the rest of the query the same.\n\nExample (valid, with a pitfall):\n\n```\n#repo=example_repo #type=guessed-value | count()\n```\nPitfall: a guessed exact tag value; a 0 here proves nothing.\n\nApplicability: CrowdStrike Query Language\n\nSee also: `cql:syntax:tags-not-fields`, `cql:troubleshooting:case-sensitive-equality`, `cql:pattern:field-presence-vs-total`\n\nSources: https://library.humio.com/crowdstrike-query-language/syntax.html (reviewed 2026-09-15); https://library.humio.com/crowdstrike-query-language/syntax-operators.html (reviewed 2026-09-15)\n\nA completed search with zero results shows no matches only after a positive control: run the query again without the selective filter or field and confirm a non-zero count. Keep the original source, window and authorized limits. A non-zero control count shows data exists there; check the original field name and value next.",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/syntax.html",
       "https://library.humio.com/crowdstrike-query-language/syntax-operators.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/troubleshooting.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/syntax.html",
     "source_path": "references/cql/troubleshooting.md"
   },
   {
@@ -1045,7 +1068,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/syntax-operators.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/troubleshooting.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/syntax-operators.html",
     "source_path": "references/cql/troubleshooting.md"
   },
   {
@@ -1057,7 +1080,7 @@
       "https://library.humio.com/crowdstrike-query-language/functions-regex.html",
       "https://library.humio.com/crowdstrike-query-language/functions-groupby.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/troubleshooting.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-regex.html",
     "source_path": "references/cql/troubleshooting.md"
   },
   {
@@ -1068,7 +1091,7 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-regex.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/troubleshooting.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-regex.html",
     "source_path": "references/cql/troubleshooting.md"
   },
   {
@@ -1079,14 +1102,14 @@
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-timechart.html"
     ],
-    "reference": "https://github.com/mychaelconnolly/ngsiem-query-engine/blob/2158f99fc529e234d5fd6fd4d4af899d7d83a848/references/cql/troubleshooting.md",
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-timechart.html",
     "source_path": "references/cql/troubleshooting.md"
   },
   {
     "id": "cql:function:drop",
     "title": "drop()",
     "topic": "selection",
-    "body": "Removes the selected field names from each input event. Pass the fields as an array.",
+    "body": "Removes the selected field names from each input event. Pass the fields as an array.\n\nSignature: `drop(fields, [mode])`\n\n`mode` is `exact` (the default) or `glob`. With `mode=glob` each entry is a pattern, for example `drop([\"error_*\"], mode=glob)`. `*` ends at the first character that equals the one after it and does not try again further on: `err_*_code` removes `err_internal_code` and keeps `err_external_reference_code`. `errors[*]` removes every entry of the array `errors[]`. Without `mode=glob` a name with `*` is taken literally.\n\nDocumented availability: the `mode` argument needs version 1.267 or newer.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-drop.html (reviewed 2026-12-25).",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-drop.html"
     ],
@@ -1141,7 +1164,7 @@
     "id": "cql:function:array:contains",
     "title": "array:contains()",
     "topic": "filtering",
-    "body": "Filters events using membership of a supplied value in a named array.",
+    "body": "Filters events using membership of a supplied value in an array. The array name is written with a trailing `[]`, such as `tags[]`.",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-array-contains.html"
     ],
@@ -1152,7 +1175,7 @@
     "id": "cql:function:array:length",
     "title": "array:length()",
     "topic": "transformation",
-    "body": "Counts flat array elements and optionally names the output field with as.",
+    "body": "Counts flat array elements and optionally names the output field with `as`. The array name is written with a trailing `[]`, such as `tags[]`.",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-array-length.html"
     ],
@@ -1546,6 +1569,39 @@
     "source_path": "cqlmatic/profile/core-v3"
   },
   {
+    "id": "cql:function:math:iqrOutliers",
+    "title": "math:iqrOutliers() \u2014 Keeps events whose value lies outside the range that the quartiles and a factor describe",
+    "topic": "math",
+    "body": "_function_\n\nKeeps events whose value lies outside the range that the quartiles and a factor describe.\n\nReference signature:\n\n```text\nmath:iqrOutliers([factor], [lowerQuartile], [upperQuartile], value)\n```\n\nParameter facts:\n\n- `factor`; documented default `1.5`.\n- `lowerQuartile`; documented default `_25`.\n- `upperQuartile`; documented default `_75`.\n- `value`; its argument name may be omitted in the documented form.\n\nOperation and prerequisites:\n\n- Every argument is an expression: a number, a field, arithmetic or a function call. The function only filters; it adds and changes no field.\n- The range runs from lowerQuartile - factor * IQR to upperQuartile + factor * IQR, where IQR is upperQuartile - lowerQuartile.\n- Without quartile arguments it reads `_25` and `_75`, the columns of `percentile(percentiles=[25, 75])`. Without these fields on the event it keeps nothing.\n- An event whose value or bounds are missing or not numeric is undecided: the function drops it, and the negated form keeps it.\n\nExample (valid):\n\n```\ngroupBy([host], function=[percentile(latency, percentiles=[25, 75]), max(latency, as=peak)], limit=max)\n| math:iqrOutliers(peak)\n```\nHosts whose highest latency is far above their own usual range.\n\nDocumented availability: version 1.268.0 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog math:iqrOutliers --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-math-iqroutliers.html (reviewed 2026-12-25).",
+    "sources": [
+      "https://library.humio.com/crowdstrike-query-language/functions-math-iqroutliers.html"
+    ],
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-math-iqroutliers.html",
+    "source_path": "cqlmatic/profile/core-v3"
+  },
+  {
+    "id": "cql:function:math:rangeOutliers",
+    "title": "math:rangeOutliers() \u2014 Keeps events whose value lies below a lower bound or above an upper bound",
+    "topic": "math",
+    "body": "_function_\n\nKeeps events whose value lies below a lower bound or above an upper bound.\n\nReference signature:\n\n```text\nmath:rangeOutliers(high, low, value)\n```\n\nParameter facts:\n\n- `high`.\n- `low`.\n- `value`; its argument name may be omitted in the documented form.\n\nOperation and prerequisites:\n\n- Every argument is an expression: a number, a field, arithmetic or a function call. The function only filters; it adds and changes no field.\n- Both bounds belong to the normal range: a value equal to a bound is dropped.\n- An event whose value or bounds are missing or not numeric is undecided: the function drops it, and the negated form keeps it.\n\nExample (valid):\n\n```\nmath:rangeOutliers(latency, low=0, high=500)\n```\nEvents with a latency below 0 or above 500.\n\nDocumented availability: version 1.268.0 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog math:rangeOutliers --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-math-rangeoutliers.html (reviewed 2026-12-25).",
+    "sources": [
+      "https://library.humio.com/crowdstrike-query-language/functions-math-rangeoutliers.html"
+    ],
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-math-rangeoutliers.html",
+    "source_path": "cqlmatic/profile/core-v3"
+  },
+  {
+    "id": "cql:function:math:stdDevOutliers",
+    "title": "math:stdDevOutliers() \u2014 Keeps events whose value is more than a number of standard deviations away from an average",
+    "topic": "math",
+    "body": "_function_\n\nKeeps events whose value is more than a number of standard deviations away from an average.\n\nReference signature:\n\n```text\nmath:stdDevOutliers([average], [factor], [standardDeviation], value)\n```\n\nParameter facts:\n\n- `average`; documented default `_avg`.\n- `factor`; documented default `1`.\n- `standardDeviation`; documented default `_stddev`.\n- `value`; its argument name may be omitted in the documented form.\n\nOperation and prerequisites:\n\n- Every argument is an expression: a number, a field, arithmetic or a function call. The function only filters; it adds and changes no field.\n- Without average and standardDeviation it reads `_avg` and `_stddev`, the columns of `avg()` and `stdDev()`.\n- The default factor is 1, which also keeps many ordinary values. Set it to the distance that you call unusual.\n- An event whose value or bounds are missing or not numeric is undecided: the function drops it, and the negated form keeps it.\n\nExample (valid):\n\n```\ngroupBy([host], function=[avg(latency), stdDev(latency), max(latency, as=peak)], limit=max)\n| math:stdDevOutliers(peak, factor=3)\n```\nHosts whose highest latency is more than three standard deviations above their average.\n\nDocumented availability: version 1.268.0 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog math:stdDevOutliers --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-math-stddevoutliers.html (reviewed 2026-12-25).",
+    "sources": [
+      "https://library.humio.com/crowdstrike-query-language/functions-math-stddevoutliers.html"
+    ],
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-math-stddevoutliers.html",
+    "source_path": "cqlmatic/profile/core-v3"
+  },
+  {
     "id": "cql:function:text:contains",
     "title": "text:contains()",
     "topic": "function",
@@ -1637,7 +1693,7 @@
     "id": "cql:function:text:editDistanceAsArray",
     "title": "text:editDistanceAsArray()",
     "topic": "function",
-    "body": "text:editDistanceAsArray([allowTranspositions], [asArray], [ignoreCase], maxDistance, references, target)\n\nComputes distances from target to 1 through 100 reference expressions. All arguments must be named. maxDistance is an integer from 1 through 100; larger distances return that bound. allowTranspositions defaults to true and ignoreCase to false. asArray must end in [], and defaults to _distance[], producing indexed distance and reference members. Invalid references can omit members. The object-array result is supported in pipelines, not scalar expressions. Unicode case conversion has documented limitations.\n\nOffline acceptance does not establish runtime value validity or target execution.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-text-editdistanceasarray.html",
+    "body": "text:editDistanceAsArray([allowTranspositions], [asArray], [ignoreCase], maxDistance, references, target)\n\nComputes distances from target to 1 through 100 reference expressions. All arguments must be named. maxDistance is an integer from 1 through 100; larger distances return that bound. allowTranspositions defaults to true and ignoreCase to false. `asArray` is written with a trailing `[]`, such as `tags[]`. It defaults to `_distance[]` and produces indexed distance and reference members. Invalid references can omit members. The object-array result is supported in pipelines, not scalar expressions. Unicode case conversion has documented limitations.\n\nOffline acceptance does not establish runtime value validity or target execution.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-text-editdistanceasarray.html",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-text-editdistanceasarray.html"
     ],
@@ -1802,7 +1858,7 @@
     "id": "cql:function:array:append",
     "title": "array:append() \u2014 Adds expression values to an existing flat array or creates that array",
     "topic": "function",
-    "body": "_function_\n\nAdds expression values to an existing flat array or creates that array.\n\nReference signature:\n\n```text\narray:append(array, values)\n```\n\nParameter facts:\n\n- `array`; its argument name may be omitted in the documented form.\n- `values`.\n\nOperation and prerequisites:\n\n- Sparse input arrays can cause insertion at the first gap and overwrite later indices.\n\nDocumented availability: version 1.145 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog array:append --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-array-append.html (reviewed 2026-11-14).",
+    "body": "_function_\n\nAdds expression values to an existing flat array or creates that array.\n\nReference signature:\n\n```text\narray:append(array, values)\n```\n\nParameter facts:\n\n- `array`, written with a trailing `[]`, such as `tags[]`; its argument name may be omitted in the documented form.\n- `values`.\n\nOperation and prerequisites:\n\n- Sparse input arrays can cause insertion at the first gap and overwrite later indices.\n\nDocumented availability: version 1.145 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog array:append --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-array-append.html (reviewed 2026-11-14).",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-array-append.html"
     ],
@@ -1813,7 +1869,7 @@
     "id": "cql:function:array:dedup",
     "title": "array:dedup() \u2014 Removes repeated flat-array values while keeping first-occurrence order",
     "topic": "function",
-    "body": "_function_\n\nRemoves repeated flat-array values while keeping first-occurrence order.\n\nReference signature:\n\n```text\narray:dedup(array, [asArray])\n```\n\nParameter facts:\n\n- `array`; its argument name may be omitted in the documented form.\n- `asArray`; documented default `input array`.\n\nOperation and prerequisites:\n\n- Preserves the first occurrence of each unique element.\n\nDocumented availability: version 1.169 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog array:dedup --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-array-dedup.html (reviewed 2026-11-14).",
+    "body": "_function_\n\nRemoves repeated flat-array values while keeping first-occurrence order.\n\nReference signature:\n\n```text\narray:dedup(array, [asArray])\n```\n\nParameter facts:\n\n- `array`, written with a trailing `[]`, such as `tags[]`; its argument name may be omitted in the documented form.\n- `asArray`, written with a trailing `[]`, such as `tags[]`; documented default `input array`.\n\nOperation and prerequisites:\n\n- Preserves the first occurrence of each unique element.\n\nDocumented availability: version 1.169 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog array:dedup --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-array-dedup.html (reviewed 2026-11-14).",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-array-dedup.html"
     ],
@@ -1824,7 +1880,7 @@
     "id": "cql:function:array:drop",
     "title": "array:drop() \u2014 Deletes fields belonging to a contiguous indexed array",
     "topic": "function",
-    "body": "_function_\n\nDeletes fields belonging to a contiguous indexed array.\n\nReference signature:\n\n```text\narray:drop(array)\n```\n\nParameter facts:\n\n- `array`; its argument name may be omitted in the documented form.\n\nOperation and prerequisites:\n\n- Traversal starts at index zero and stops at the first gap.\n\nDocumented availability: version 1.159 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog array:drop --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-array-drop.html (reviewed 2026-11-14).",
+    "body": "_function_\n\nDeletes fields belonging to a contiguous indexed array.\n\nReference signature:\n\n```text\narray:drop(array)\n```\n\nParameter facts:\n\n- `array`, written with a trailing `[]`, such as `tags[]`; its argument name may be omitted in the documented form.\n\nOperation and prerequisites:\n\n- Traversal starts at index zero and stops at the first gap.\n\nDocumented availability: version 1.159 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog array:drop --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-array-drop.html (reviewed 2026-11-14).",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-array-drop.html"
     ],
@@ -1835,7 +1891,7 @@
     "id": "cql:function:array:exists",
     "title": "array:exists() \u2014 Keeps an event when a predicate succeeds for at least one flat-array element",
     "topic": "function",
-    "body": "_function_\n\nKeeps an event when a predicate succeeds for at least one flat-array element.\n\nReference signature:\n\n```text\narray:exists(array, condition, [var])\n```\n\nParameter facts:\n\n- `array`; its argument name may be omitted in the documented form.\n- `condition`.\n- `var`; documented default `input array name.`.\n\nOperation and prerequisites:\n\n- Use objectArray:exists for nested object/array structures; a condition can reference other event values.\n\nDocumented availability: version 1.175 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog array:exists --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-array-exists.html (reviewed 2026-11-14).",
+    "body": "_function_\n\nKeeps an event when a predicate succeeds for at least one flat-array element.\n\nReference signature:\n\n```text\narray:exists(array, condition, [var])\n```\n\nParameter facts:\n\n- `array`, written with a trailing `[]`, such as `tags[]`; its argument name may be omitted in the documented form.\n- `condition`.\n- `var`; documented default `input array name.`.\n\nOperation and prerequisites:\n\n- Use objectArray:exists for nested object/array structures; a condition can reference other event values.\n\nDocumented availability: version 1.175 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog array:exists --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-array-exists.html (reviewed 2026-11-14).",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-array-exists.html"
     ],
@@ -1857,7 +1913,7 @@
     "id": "cql:function:array:reduceAll",
     "title": "array:reduceAll() \u2014 Aggregates every element of a named flat array across the entire input event set",
     "topic": "function",
-    "body": "_function_\n\nAggregates every element of a named flat array across the entire input event set.\n\nReference signature:\n\n```text\narray:reduceAll(array, function, var)\n```\n\nParameter facts:\n\n- `array`; its argument name may be omitted in the documented form.\n- `function`.\n- `var`.\n\nOperation and prerequisites:\n\n- The supplied aggregator must return a single event with a single field.\n\nDocumented availability: version 1.77 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog array:reduceAll --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-array-reduceall.html (reviewed 2026-11-14).",
+    "body": "_function_\n\nAggregates every element of a named flat array across the entire input event set.\n\nReference signature:\n\n```text\narray:reduceAll(array, function, var)\n```\n\nParameter facts:\n\n- `array`, written with a trailing `[]`, such as `tags[]`; its argument name may be omitted in the documented form.\n- `function`.\n- `var`.\n\nOperation and prerequisites:\n\n- The supplied aggregator must return a single event with a single field.\n\nDocumented availability: version 1.77 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog array:reduceAll --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-array-reduceall.html (reviewed 2026-11-14).",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-array-reduceall.html"
     ],
@@ -1890,7 +1946,7 @@
     "id": "cql:function:array:regex",
     "title": "array:regex() \u2014 Keeps events when a regular expression matches at least one flat-array value",
     "topic": "function",
-    "body": "_function_\n\nKeeps events when a regular expression matches at least one flat-array value.\n\nReference signature:\n\n```text\narray:regex(array, [flags], regex)\n```\n\nParameter facts:\n\n- `array`; its argument name may be omitted in the documented form.\n- `flags`.\n- `regex`.\n\nDocumented availability: version 1.62 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog array:regex --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-array-regex.html (reviewed 2026-11-14).",
+    "body": "_function_\n\nKeeps events when a regular expression matches at least one flat-array value.\n\nReference signature:\n\n```text\narray:regex(array, [flags], regex)\n```\n\nParameter facts:\n\n- `array`, written with a trailing `[]`, such as `tags[]`; its argument name may be omitted in the documented form.\n- `flags`.\n- `regex`.\n\nDocumented availability: version 1.62 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog array:regex --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-array-regex.html (reviewed 2026-11-14).",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-array-regex.html"
     ],
@@ -1901,7 +1957,7 @@
     "id": "cql:function:array:rename",
     "title": "array:rename() \u2014 Moves a contiguous indexed array to another field prefix",
     "topic": "function",
-    "body": "_function_\n\nMoves a contiguous indexed array to another field prefix.\n\nReference signature:\n\n```text\narray:rename(array, asArray)\n```\n\nParameter facts:\n\n- `array`; its argument name may be omitted in the documented form.\n- `asArray`.\n\nOperation and prerequisites:\n\n- Traversal starts at zero and stops at the first gap.\n- An existing destination array is overwritten.\n\nDocumented availability: version 1.160 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog array:rename --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-array-rename.html (reviewed 2026-11-14).",
+    "body": "_function_\n\nMoves a contiguous indexed array to another field prefix.\n\nReference signature:\n\n```text\narray:rename(array, asArray)\n```\n\nParameter facts:\n\n- `array`, written with a trailing `[]`, such as `tags[]`; its argument name may be omitted in the documented form.\n- `asArray`, written with a trailing `[]`, such as `tags[]`.\n\nOperation and prerequisites:\n\n- Traversal starts at zero and stops at the first gap.\n- An existing destination array is overwritten.\n\nDocumented availability: version 1.160 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog array:rename --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-array-rename.html (reviewed 2026-11-14).",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-array-rename.html"
     ],
@@ -1912,7 +1968,7 @@
     "id": "cql:function:array:sort",
     "title": "array:sort() \u2014 Sorts a flat array with the requested comparison type and direction",
     "topic": "function",
-    "body": "_function_\n\nSorts a flat array with the requested comparison type and direction.\n\nReference signature:\n\n```text\narray:sort(array, [asArray], [order], [type])\n```\n\nParameter facts:\n\n- `array`; its argument name may be omitted in the documented form.\n- `asArray`; documented default `input array`.\n- `order`; documented default `asc`.\n- `type`: documented values `number`, `string`; documented default `string`.\n\nOperation and prerequisites:\n\n- String comparison is case insensitive, and equal values differing only by case have unspecified relative order.\n- With numeric comparison, non-numbers follow numbers regardless of direction.\n\nDocumented availability: version 1.173 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog array:sort --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-array-sort.html (reviewed 2026-11-14).",
+    "body": "_function_\n\nSorts a flat array with the requested comparison type and direction.\n\nReference signature:\n\n```text\narray:sort(array, [asArray], [order], [type])\n```\n\nParameter facts:\n\n- `array`, written with a trailing `[]`, such as `tags[]`; its argument name may be omitted in the documented form.\n- `asArray`, written with a trailing `[]`, such as `tags[]`; documented default `input array`.\n- `order`; documented default `asc`.\n- `type`: documented values `number`, `string`; documented default `string`.\n\nOperation and prerequisites:\n\n- String comparison is case insensitive, and equal values differing only by case have unspecified relative order.\n- With numeric comparison, non-numbers follow numbers regardless of direction.\n\nDocumented availability: version 1.173 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog array:sort --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-array-sort.html (reviewed 2026-11-14).",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-array-sort.html"
     ],
@@ -1978,7 +2034,7 @@
     "id": "cql:function:bitfield:extractFlagsAsArray",
     "title": "bitfield:extractFlagsAsArray() \u2014 Writes labels of selected set bits into an array ordered by bit index",
     "topic": "function",
-    "body": "_function_\n\nWrites labels of selected set bits into an array ordered by bit index.\n\nReference signature:\n\n```text\nbitfield:extractFlagsAsArray([asArray], field, flagNames)\n```\n\nParameter facts:\n\n- `asArray`; documented default `_flags[]`.\n- `field`.\n- `flagNames`.\n\nOperation and prerequisites:\n\n- Uses the lowest 64 bits and overwrites the destination array.\n- A missing input field has no effect.\n\nDocumented availability: version 1.165 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog bitfield:extractFlagsAsArray --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-bitfield-extractflagsasarray.html (reviewed 2026-11-14).",
+    "body": "_function_\n\nWrites labels of selected set bits into an array ordered by bit index.\n\nReference signature:\n\n```text\nbitfield:extractFlagsAsArray([asArray], field, flagNames)\n```\n\nParameter facts:\n\n- `asArray`, written with a trailing `[]`, such as `tags[]`; documented default `_flags[]`.\n- `field`.\n- `flagNames`.\n\nOperation and prerequisites:\n\n- Uses the lowest 64 bits and overwrites the destination array.\n- A missing input field has no effect.\n\nDocumented availability: version 1.165 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog bitfield:extractFlagsAsArray --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-bitfield-extractflagsasarray.html (reviewed 2026-11-14).",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-bitfield-extractflagsasarray.html"
     ],
@@ -2264,7 +2320,7 @@
     "id": "cql:function:matchAsArray",
     "title": "matchAsArray() \u2014 Adds matching lookup rows as structured array entries within each input event",
     "topic": "function",
-    "body": "_function_\n\nAdds matching lookup rows as structured array entries within each input event.\n\nReference signature:\n\n```text\nmatchAsArray([asArray], [column], field, file, [ignoreCase], [include], nrows, [strict])\n```\n\nParameter facts:\n\n- `asArray`.\n- `column`; documented default `field parameter`.\n- `field`.\n- `file`; its argument name may be omitted in the documented form.\n- `ignoreCase`: documented values `false`, `true`; documented default `false`.\n- `include`.\n- `nrows`; minimum 1, maximum 10.\n- `strict`: documented values `false`, `true`; documented default `true`.\n\nOperation and prerequisites:\n\n- Supports exact matching only.\n- nrows is required and bounded from 1 to 10.\n- Multiple matches add structured array entries to the original event and keep only the latest nrows entries.\n\nDocumented availability: version 1.210 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog matchAsArray --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-matchasarray.html (reviewed 2026-11-14).",
+    "body": "_function_\n\nAdds matching lookup rows as structured array entries within each input event.\n\nReference signature:\n\n```text\nmatchAsArray([asArray], [column], field, file, [ignoreCase], [include], nrows, [strict])\n```\n\nParameter facts:\n\n- `asArray`, written with a trailing `[]`, such as `tags[]`.\n- `column`; documented default `field parameter`.\n- `field`.\n- `file`; its argument name may be omitted in the documented form.\n- `ignoreCase`: documented values `false`, `true`; documented default `false`.\n- `include`.\n- `nrows`; minimum 1, maximum 10.\n- `strict`: documented values `false`, `true`; documented default `true`.\n\nOperation and prerequisites:\n\n- Supports exact matching only.\n- nrows is required and bounded from 1 to 10.\n- Multiple matches add structured array entries to the original event and keep only the latest nrows entries.\n\nDocumented availability: version 1.210 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog matchAsArray --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-matchasarray.html (reviewed 2026-11-14).",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-matchasarray.html"
     ],
@@ -2297,7 +2353,7 @@
     "id": "cql:function:parseCsv",
     "title": "parseCsv() \u2014 Extracts delimiter-separated columns, with quoting, whitespace, and empty-value controls",
     "topic": "function",
-    "body": "_function_\n\nExtracts delimiter-separated columns, with quoting, whitespace, and empty-value controls.\n\nReference signature:\n\n```text\nparseCsv(columns, [delimiter], [excludeEmpty], field, [trim])\n```\n\nParameter facts:\n\n- `columns`.\n- `delimiter`; documented default `,`.\n- `excludeEmpty`: documented values `false`, `true`; documented default `false`.\n- `field`; documented default `@rawstring`; its argument name may be omitted in the documented form.\n- `trim`: documented values `false`, `true`; documented default `false`.\n\nOperation and prerequisites:\n\n- Column count and delimiter/quoting rules determine extraction; trim preserves quoted whitespace.\n\nUse `catalog parseCsv --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-parsecsv.html (reviewed 2026-11-14).",
+    "body": "_function_\n\nExtracts delimiter-separated columns, with quoting, whitespace, and empty-value controls.\n\nSignature (the documented example can omit field):\n\n```text\nparseCsv(columns, [delimiter], [excludeEmpty], [field], [trim])\n```\n\nParameter facts:\n\n- `columns`.\n- `delimiter`; documented default `,`.\n- `excludeEmpty`: documented values `false`, `true`; documented default `false`.\n- `field`; defaults to `@rawstring` when omitted. To choose another field, supply `field=` or pass a field positionally.\n- `trim`: documented values `false`, `true`; documented default `false`.\n\nOperation and prerequisites:\n\n- Column count and delimiter/quoting rules determine extraction; trim preserves quoted whitespace.\n\nUse `catalog parseCsv --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-parsecsv.html (reviewed 2026-12-25).",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-parsecsv.html"
     ],
@@ -2385,7 +2441,7 @@
     "id": "cql:function:parseXml",
     "title": "parseXml() \u2014 Extracts XML content into fields with configurable behavior for non-XML input",
     "topic": "function",
-    "body": "_function_\n\nExtracts XML content into fields with configurable behavior for non-XML input.\n\nReference signature:\n\n```text\nparseXml(field, [prefix], [strict])\n```\n\nParameter facts:\n\n- `field`; documented default `@rawstring`; its argument name may be omitted in the documented form.\n- `prefix`.\n- `strict`: documented values `false`, `true`; documented default `false`.\n\nOperation and prerequisites:\n\n- Missing source fields are skipped; invalid source text follows strict behavior.\n\nUse `catalog parseXml --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-parsexml.html (reviewed 2026-11-14).",
+    "body": "_function_\n\nExtracts XML content into fields with configurable behavior for non-XML input.\n\nSignature (the documented example can omit field):\n\n```text\nparseXml([field], [prefix], [strict])\n```\n\nParameter facts:\n\n- `field`; defaults to `@rawstring` when omitted. To choose another field, supply `field=` or pass a field positionally.\n- `prefix`.\n- `strict`: documented values `false`, `true`; documented default `false`.\n\nOperation and prerequisites:\n\n- Missing source fields are skipped; invalid source text follows strict behavior.\n\nUse `catalog parseXml --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-parsexml.html (reviewed 2026-12-25).",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-parsexml.html"
     ],
@@ -2440,11 +2496,22 @@
     "id": "cql:function:readPersistedAggregation",
     "title": "readPersistedAggregation() \u2014 Reads stored result rows or rolls up stored first-aggregator state from an existing persisted aggregation",
     "topic": "function",
-    "body": "_function_\n\nReads stored result rows or rolls up stored first-aggregator state from an existing persisted aggregation.\n\nReference signature:\n\n```text\nreadPersistedAggregation([end], [span], [start], tag, [timezone], [view])\n```\n\nParameter facts:\n\n- `end`; documented default `Same as the primary query`.\n- `span`.\n- `start`; documented default `Same as the primary query`.\n- `tag`; its argument name may be omitted in the documented form.\n- `timezone`.\n- `view`; documented default `Same as the primary query`.\n\nOperation and prerequisites:\n\n- Requires an existing tagged aggregation in the selected view.\n- Stored results and rollup state are distinct forms with different minimum versions.\n- Like readFile, replaces earlier input; span/timezone affect rollup state rather than arbitrary historical reaggregation.\n\nDocumented availability: version 1.252 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog readPersistedAggregation --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-readpersistedaggregation.html (reviewed 2026-11-14).",
+    "body": "_function_\n\nReads stored result rows or rolls up stored first-aggregator state from an existing persisted aggregation.\n\nReference signature:\n\n```text\nreadPersistedAggregation([end], [include], [span], [start], tag, [timezone], view)\n```\n\nParameter facts:\n\n- `end`; documented default `Same as the primary query`.\n- `include`; documented default `All fields`.\n- `span`.\n- `start`; documented default `Same as the primary query`.\n- `tag`; its argument name may be omitted in the documented form.\n- `timezone`.\n- `view`.\n\nOperation and prerequisites:\n\n- Requires an existing tagged aggregation in the view that `view` names. The view is required.\n- `include` needs version 1.271.0 or newer. It lists distinct, exact names of stored fields, and other fields are not available. An empty list, a name with an asterisk or a repeated name makes the query fail.\n- Stored results and rollup state are distinct forms with different minimum versions.\n- Like readFile, replaces earlier input; rollup combines stored aggregator state. Supply both `span` and `timezone` for an aggregation with rollup support, and omit both otherwise. Use a positive fixed duration and UTC or another zone with a fixed zero offset. Check the span against the aggregation schedule.\n\nDocumented availability: version 1.252 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog readPersistedAggregation --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-readpersistedaggregation.html (reviewed 2026-12-25).",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-readpersistedaggregation.html"
     ],
     "reference": "https://library.humio.com/crowdstrike-query-language/functions-readpersistedaggregation.html",
+    "source_path": "cqlmatic/profile/core-v3"
+  },
+  {
+    "id": "cql:function:persistedAggregationTable",
+    "title": "persistedAggregationTable() \u2014 Reads the stored result of a persisted aggregation into an ad-hoc table",
+    "topic": "function",
+    "body": "_function_\n\nReads the stored result of a persisted aggregation into an ad-hoc table.\n\nReference signature:\n\n```text\npersistedAggregationTable([end], [include], name, [span], [start], tag, [timezone], view)\n```\n\nParameter facts:\n\n- `end`; documented default `The end time of the primary query`.\n- `include`; documented default `All fields`.\n- `name`.\n- `span`.\n- `start`; documented default `The start time of the primary query`.\n- `tag`; its argument name may be omitted in the documented form.\n- `timezone`.\n- `view`.\n\nOperation and prerequisites:\n\n- Requires an existing persisted aggregation with this tag in the named view.\n- Declare the table at the start of the query, before any filter or aggregate, and read it later by its name with `match`, `readFile`, `cidr` or in a `defineTable` subquery. The primary query keeps its own events. An unread table is an error.\n- The name is unique among the ad-hoc tables of the query, has at most 100 characters and contains no asterisk. The table counts toward the limit for ad-hoc tables.\n- `include` needs version 1.271.0 or newer. It lists distinct, exact names of stored fields; other fields are not available. `@persistedAggregation.repository.name` and `@persistedAggregation.repository.id` stay in the rows.\n- Supply both `span` and `timezone` for an aggregation with rollup support, and omit both otherwise. Use a positive fixed duration and UTC or another zone with a fixed zero offset. Check the span against the aggregation schedule.\n- It cannot be used in alerts, parsers or streaming queries, nor inside `groupBy`, `join` or other cross-products.\n\nExample (valid):\n\n```\npersistedAggregationTable(\"hourly-baseline\", view=\"synthetic_repo\", name=\"baseline\", include=[host, typical])\n| groupBy([host], function=count(as=events), limit=max)\n| match(file=\"baseline\", field=host, strict=true)\n| test(events > typical * 2)\n```\nHosts with more than twice the events of their stored baseline.\n\nDocumented availability: version 1.270.0 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog persistedAggregationTable --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-persistedaggregationtable.html (reviewed 2026-12-25).",
+    "sources": [
+      "https://library.humio.com/crowdstrike-query-language/functions-persistedaggregationtable.html"
+    ],
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-persistedaggregationtable.html",
     "source_path": "cqlmatic/profile/core-v3"
   },
   {
@@ -2528,7 +2595,7 @@
     "id": "cql:function:slidingTimeWindow",
     "title": "slidingTimeWindow() \u2014 Applies a single-row aggregate over a preceding time span in an ordered sequence",
     "topic": "function",
-    "body": "_function_\n\nApplies a single-row aggregate over a preceding time span in an ordered sequence.\n\nReference signature:\n\n```text\nslidingTimeWindow([current], function, span, [timestampfield])\n```\n\nParameter facts:\n\n- `current`: documented values `exclude`, `include`; documented default `include`.\n- `function`; its argument name may be omitted in the documented form.\n- `span`.\n- `timestampfield`; documented default `Either @timestamp or @ingestTimestamp depending on what is selected for the query.`.\n\nOperation and prerequisites:\n\n- Requires ordered events after an aggregator and a single-row nested aggregation.\n- Contains at most 10000 events; current defaults to include.\n\nDocumented availability: version 1.174 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog slidingTimeWindow --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-slidingtimewindow.html (reviewed 2026-11-14).",
+    "body": "_function_\n\nApplies a single-row aggregate over a preceding time span in an ordered sequence.\n\nReference signature:\n\n```text\nslidingTimeWindow([current], function, span, [timestampField])\n```\n\nParameter facts:\n\n- `current`: documented values `exclude`, `include`; documented default `include`.\n- `function`; its argument name may be omitted in the documented form.\n- `span`.\n- `timestampField`; documented default `Either @timestamp or @ingestTimestamp depending on what is selected for the query.`.\n\nOperation and prerequisites:\n\n- Requires ordered events after an aggregator and a single-row nested aggregation.\n- Contains at most 10000 events; current defaults to include.\n\nDocumented availability: version 1.174 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog slidingTimeWindow --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-slidingtimewindow.html (reviewed 2026-11-14).",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-slidingtimewindow.html"
     ],
@@ -2569,10 +2636,21 @@
     "source_path": "cqlmatic/profile/core-v3"
   },
   {
+    "id": "cql:function:statistics:holtWinters",
+    "title": "statistics:holtWinters() \u2014 Predicts the next values of a series with a repeating pattern",
+    "topic": "function",
+    "body": "_function_\n\nPredicts the next values of a series with a repeating pattern.\n\nReference signature:\n\n```text\nstatistics:holtWinters([as], [baselineConstant], cycleLength, field, [forecastLength], [seasonalityConstant], [seasonalityMode], [slopeConstant])\n```\n\nParameter facts:\n\n- `as`; documented default `_prediction`.\n- `baselineConstant`; minimum 0, maximum 1; documented default `0.3`.\n- `cycleLength`; minimum 2.\n- `field`; its argument name may be omitted in the documented form.\n- `forecastLength`; minimum 1; documented default `1`.\n- `seasonalityConstant`; minimum 0, maximum 1; documented default `0.1`.\n- `seasonalityMode`: documented values `additive`, `multiplicative`; documented default `multiplicative`.\n- `slopeConstant`; minimum 0, maximum 1; documented default `0.1`.\n\nOperation and prerequisites:\n\n- Place it after an aggregate function that sorts the events, with exactly one event for each step of the series. The function reads events in the order in which they arrive and does not look at their distance in time.\n- cycleLength and forecastLength count events, not time.\n- The first 2 * cycleLength events come back unchanged and have no prediction. Later events get the field that `as` names. After the last event the function adds forecastLength events with this field and a timestamp when it can calculate one.\n- Events without a numeric value in the input field are removed and shift the cycle. With fewer than 2 * cycleLength events there is no prediction.\n- A query fails when the function shares `stats` with other functions that each return several events.\n\nExample (valid):\n\n```\nbucket(span=1h, function=count(as=requests))\n| sort(_bucket, order=asc, limit=max)\n| statistics:holtWinters(requests, cycleLength=24)\n| math:rangeOutliers(requests, low=_prediction * 0.8, high=_prediction * 1.2)\n```\nHours whose request count differs by more than 20 percent from the prediction for that hour of the day.\n\nDocumented availability: version 1.269.0 or newer, subject to the form, product and feature/resource conditions above.\n\nUse `catalog statistics:holtWinters --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-statistics-holtwinters.html (reviewed 2026-12-25).",
+    "sources": [
+      "https://library.humio.com/crowdstrike-query-language/functions-statistics-holtwinters.html"
+    ],
+    "reference": "https://library.humio.com/crowdstrike-query-language/functions-statistics-holtwinters.html",
+    "source_path": "cqlmatic/profile/core-v3"
+  },
+  {
     "id": "cql:function:stripAnsiCodes",
     "title": "stripAnsiCodes() \u2014 Removes ANSI formatting and movement escape sequences from text",
     "topic": "function",
-    "body": "_function_\n\nRemoves ANSI formatting and movement escape sequences from text.\n\nReference signature:\n\n```text\nstripAnsiCodes([as], field)\n```\n\nParameter facts:\n\n- `as`.\n- `field`; documented default `@rawstring`; its argument name may be omitted in the documented form.\n\nUse `catalog stripAnsiCodes --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-stripansicodes.html (reviewed 2026-11-14).",
+    "body": "_function_\n\nRemoves ANSI formatting and movement escape sequences from text.\n\nSignature (the documented example can omit field):\n\n```text\nstripAnsiCodes([as], [field])\n```\n\nParameter facts:\n\n- `as`.\n- `field`; defaults to `@rawstring` when omitted. To choose another field, supply `field=` or pass a field positionally.\n\nUse `catalog stripAnsiCodes --functions` for the current CQLmatic argument contract and `check` for composition restrictions. Reference signatures and parameter defaults do not establish that every documented form is supported or that a deployment provides its prerequisites.\n\nSource: https://library.humio.com/crowdstrike-query-language/functions-stripansicodes.html (reviewed 2026-12-25).",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions-stripansicodes.html"
     ],
@@ -2682,7 +2760,7 @@
     "id": "cql:qualification:core-v3",
     "title": "Core v3 function coverage and reference boundaries",
     "topic": "profile",
-    "body": "The official function-page ledger contains 196 names: 193 current Query candidates, deprecated Query use of lowercase, parser-only copyEvent, and unreleased math:spherical2cartesian. The first two groups form 194 Query candidates. Deprecation does not make lowercase an alias for lower.\n\nThe executable profile has a bounded contract for each candidate name. Inspect catalog --functions for current argument roles, required values, effects and prerequisites. Lookup guidance, typed construction, raw-CQL parsing, static validation, field grounding, optional target capability observations and saved-result assessment are separate checks. No catalog count or ready result proves full vendor grammar parity, deployment availability, execution, completeness or analytic correctness.\n\nThe published grammar subset is intended for generating queries and explicitly is not a complete parser specification. Individual operation forms qualify generic signatures and context summaries. Named argument omission is separate from omitting a required value; output assignment cannot also specify as. Arrays of fields, scalar expressions, nested queries, and imported resource columns retain distinct roles.\n\nSource references: https://library.humio.com/crowdstrike-query-language/functions.html; https://library.humio.com/crowdstrike-query-language/function-operation-type.html; https://library.humio.com/crowdstrike-query-language/function-operation-parameters.html; https://library.humio.com/crowdstrike-query-language/query-operation-context.html; https://library.humio.com/lql-grammar/syntax-grammar-guide.html",
+    "body": "The official function-page ledger contains 201 names: 198 current Query candidates, deprecated Query use of lowercase, parser-only copyEvent, and unreleased math:spherical2cartesian. The first two groups form 199 Query candidates. Deprecation does not make lowercase an alias for lower.\n\nThe executable profile has a bounded contract for each candidate name. Inspect catalog --functions for current argument roles, required values, effects and prerequisites. Lookup guidance, typed construction, raw-CQL parsing, static validation, field grounding, optional target capability observations and saved-result assessment are separate checks. No catalog count or ready result proves full vendor grammar parity, deployment availability, execution, completeness or analytic correctness.\n\nThe published grammar subset is intended for generating queries and explicitly is not a complete parser specification. Individual operation forms qualify generic signatures and context summaries. Named argument omission is separate from omitting a required value; output assignment cannot also specify as. Arrays of fields, scalar expressions, nested queries, and imported resource columns retain distinct roles.\n\nSource references: https://library.humio.com/crowdstrike-query-language/functions.html; https://library.humio.com/crowdstrike-query-language/function-operation-type.html; https://library.humio.com/crowdstrike-query-language/function-operation-parameters.html; https://library.humio.com/crowdstrike-query-language/query-operation-context.html; https://library.humio.com/lql-grammar/syntax-grammar-guide.html",
     "sources": [
       "https://library.humio.com/crowdstrike-query-language/functions.html",
       "https://library.humio.com/crowdstrike-query-language/function-operation-type.html",
@@ -2692,7 +2770,7 @@
       "https://library.humio.com/deployment/configuration-enabling-features.html",
       "https://library.humio.com/deployment/configuration-ioc.html",
       "https://library.humio.com/deployment/configuration-maxmind.html",
-      "https://library.humio.com/data-analysis-1.266.0/query-joins-methods-adhoc-tables.html"
+      "https://library.humio.com/crowdstrike-query-language/functions-definetable.html"
     ],
     "reference": "https://library.humio.com/crowdstrike-query-language/functions.html",
     "source_path": "cqlmatic/profile/core-v3"

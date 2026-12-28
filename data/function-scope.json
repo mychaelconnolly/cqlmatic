@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
   "scope": "official_function_pages",
-  "reviewed_at": "2026-11-14",
+  "reviewed_at": "2026-12-25",
   "source": {
     "publisher": "CrowdStrike",
     "title": "CrowdStrike Query Language: Query Functions",
     "index_url": "https://library.humio.com/crowdstrike-query-language/functions.html",
     "enumeration": "Unique linked function pages, including navigation links omitted from the index table.",
     "attribution": "Function identifiers, URLs, context classifications, and availability facts are attributed to the linked official documentation. Reasons are independent factual summaries.",
-    "index_table_rows": 189,
+    "index_table_rows": 194,
     "linked_functions_outside_index_table": [
       "array:intersection",
       "array:reduceColumn",
@@ -20,9 +20,9 @@
     ]
   },
   "counts": {
-    "linked_function_pages": 196,
-    "query_candidates": 194,
-    "current_query_candidates": 193,
+    "linked_function_pages": 201,
+    "query_candidates": 199,
+    "current_query_candidates": 198,
     "deprecated_query_candidates": 1,
     "excluded": 2
   },
@@ -2011,12 +2011,12 @@
           "conditions": [
             {
               "kind": "resource",
-              "value": "lookup_file",
-              "reason": "The named CSV or supported JSON lookup file and subnet column must exist and be accessible."
+              "value": "lookup_file_or_table",
+              "reason": "The subnet column must exist in the declared table or an accessible CSV or supported JSON lookup file."
             }
           ],
           "constraints": [
-            "file and column are used together to read the subnet list.",
+            "Use file or its table alias with column to read the subnet list.",
             "Cross-view file references additionally require access to the referenced view.",
             "The deprecated negate argument is separate from the documented !cidr(...) negation."
           ],
@@ -2373,7 +2373,7 @@
     {
       "canonical_name": "correlate",
       "official_url": "https://library.humio.com/crowdstrike-query-language/functions-correlate.html",
-      "reviewed_at": "2026-11-14",
+      "reviewed_at": "2026-12-25",
       "query_applicability": "current",
       "status": "query_candidate",
       "reason": "The official function page documents Query use.",
@@ -2392,7 +2392,7 @@
       "forms": [
         {
           "id": "documented_signature",
-          "signature": "correlate(aggregation, globalConstraints, includeConstraintValues, includeMatchesOnceOnly, iterationLimit, jitterTolerance, maxPerRoot, query, root, sequence, sequenceBy, within)",
+          "signature": "correlate([aggregation], [globalConstraints], [includeConstraintValues], [includeMatchesOnceOnly], [iterationLimit], [jitterTolerance], [maxPerRoot], query, [root], [sequence], [sequenceBy], [within])",
           "conditions": [],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
@@ -3007,7 +3007,7 @@
     {
       "canonical_name": "drop",
       "official_url": "https://library.humio.com/crowdstrike-query-language/functions-drop.html",
-      "reviewed_at": "2026-11-14",
+      "reviewed_at": "2026-12-25",
       "query_applicability": "current",
       "status": "query_candidate",
       "reason": "The official function page documents Query use.",
@@ -3015,7 +3015,7 @@
       "forms": [
         {
           "id": "documented_signature",
-          "signature": "drop(fields)",
+          "signature": "drop(fields, [mode])",
           "conditions": [],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
@@ -3025,6 +3025,33 @@
               "kind": "fixture",
               "file": "tests/fixtures/function-coverage.json",
               "case_id": "drop",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
+        },
+        {
+          "id": "field_patterns",
+          "signature": "drop(fields, mode=glob)",
+          "conditions": [
+            {
+              "kind": "minimum_version",
+              "value": "1.267",
+              "reason": "The function page lists the mode argument as added in this version."
+            }
+          ],
+          "constraints": [
+            "mode is exact, the default, or glob.",
+            "In glob mode each entry of fields is a pattern. An asterisk ends at the first character that equals the one after it and does not backtrack.",
+            "The page describes no other wildcard character."
+          ],
+          "assessment_status": "offline_tested",
+          "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
+          "qualification": "Only the exact linked synthetic argument shapes and placement are checked. Which fields a pattern removes from an event is decided on the target.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "drop-patterns",
               "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
             }
           ]
@@ -6198,6 +6225,77 @@
       "catalog_id": "cql:function:math:floor"
     },
     {
+      "canonical_name": "math:iqrOutliers",
+      "official_url": "https://library.humio.com/crowdstrike-query-language/functions-math-iqroutliers.html",
+      "reviewed_at": "2026-12-25",
+      "query_applicability": "current",
+      "status": "query_candidate",
+      "reason": "The official function page documents Query use.",
+      "conditions": [
+        {
+          "kind": "minimum_version",
+          "value": "1.268.0",
+          "reason": "This is the availability version listed on the function page."
+        }
+      ],
+      "forms": [
+        {
+          "id": "documented_signature",
+          "signature": "math:iqrOutliers([factor], [lowerQuartile], [upperQuartile], value)",
+          "conditions": [],
+          "assessment_status": "offline_tested",
+          "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
+          "qualification": "Only the argument values, nesting and placement of the linked synthetic cases are exercised; other optional-argument combinations and overloads are not implied.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "math-iqrOutliers",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
+        },
+        {
+          "id": "omitted_argument_name",
+          "conditions": [],
+          "constraints": [
+            "The documented argument name may be omitted: value.",
+            "This is named-argument omission, not permission to omit a required value or add arbitrary positional values."
+          ],
+          "assessment_status": "offline_tested",
+          "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
+          "qualification": "Only omission of the documented argument name in the linked shapes is checked; its value is retained, and arbitrary additional unnamed arguments are not inferred.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "math-iqrOutliers",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
+        },
+        {
+          "id": "negated",
+          "conditions": [],
+          "constraints": [
+            "The page documents !math:iqrOutliers(...) and not math:iqrOutliers(...); the negated form also keeps events whose value or bounds are missing or not numeric."
+          ],
+          "assessment_status": "offline_tested",
+          "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
+          "qualification": "Only the linked filtering argument shapes are checked.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "math-iqrOutliers-negated",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
+        }
+      ],
+      "catalog_id": "cql:function:math:iqrOutliers"
+    },
+    {
       "canonical_name": "math:log",
       "official_url": "https://library.humio.com/crowdstrike-query-language/functions-math-log.html",
       "reviewed_at": "2026-11-14",
@@ -6748,6 +6846,77 @@
       "catalog_id": "cql:function:math:rad2deg"
     },
     {
+      "canonical_name": "math:rangeOutliers",
+      "official_url": "https://library.humio.com/crowdstrike-query-language/functions-math-rangeoutliers.html",
+      "reviewed_at": "2026-12-25",
+      "query_applicability": "current",
+      "status": "query_candidate",
+      "reason": "The official function page documents Query use.",
+      "conditions": [
+        {
+          "kind": "minimum_version",
+          "value": "1.268.0",
+          "reason": "This is the availability version listed on the function page."
+        }
+      ],
+      "forms": [
+        {
+          "id": "documented_signature",
+          "signature": "math:rangeOutliers(high, low, value)",
+          "conditions": [],
+          "assessment_status": "offline_tested",
+          "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
+          "qualification": "Only the argument values, nesting and placement of the linked synthetic cases are exercised; other optional-argument combinations and overloads are not implied.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "math-rangeOutliers",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
+        },
+        {
+          "id": "omitted_argument_name",
+          "conditions": [],
+          "constraints": [
+            "The documented argument name may be omitted: value.",
+            "This is named-argument omission, not permission to omit a required value or add arbitrary positional values."
+          ],
+          "assessment_status": "offline_tested",
+          "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
+          "qualification": "Only omission of the documented argument name in the linked shapes is checked; its value is retained, and arbitrary additional unnamed arguments are not inferred.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "math-rangeOutliers",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
+        },
+        {
+          "id": "negated",
+          "conditions": [],
+          "constraints": [
+            "The page documents !math:rangeOutliers(...) and not math:rangeOutliers(...); the negated form also keeps events whose value or bounds are missing or not numeric."
+          ],
+          "assessment_status": "offline_tested",
+          "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
+          "qualification": "Only the linked filtering argument shapes are checked.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "math-rangeOutliers-negated",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
+        }
+      ],
+      "catalog_id": "cql:function:math:rangeOutliers"
+    },
+    {
       "canonical_name": "math:sin",
       "official_url": "https://library.humio.com/crowdstrike-query-language/functions-math-sin.html",
       "reviewed_at": "2026-11-14",
@@ -6984,6 +7153,77 @@
         }
       ],
       "catalog_id": "cql:function:math:sqrt"
+    },
+    {
+      "canonical_name": "math:stdDevOutliers",
+      "official_url": "https://library.humio.com/crowdstrike-query-language/functions-math-stddevoutliers.html",
+      "reviewed_at": "2026-12-25",
+      "query_applicability": "current",
+      "status": "query_candidate",
+      "reason": "The official function page documents Query use.",
+      "conditions": [
+        {
+          "kind": "minimum_version",
+          "value": "1.268.0",
+          "reason": "This is the availability version listed on the function page."
+        }
+      ],
+      "forms": [
+        {
+          "id": "documented_signature",
+          "signature": "math:stdDevOutliers([average], [factor], [standardDeviation], value)",
+          "conditions": [],
+          "assessment_status": "offline_tested",
+          "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
+          "qualification": "Only the argument values, nesting and placement of the linked synthetic cases are exercised; other optional-argument combinations and overloads are not implied.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "math-stdDevOutliers",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
+        },
+        {
+          "id": "omitted_argument_name",
+          "conditions": [],
+          "constraints": [
+            "The documented argument name may be omitted: value.",
+            "This is named-argument omission, not permission to omit a required value or add arbitrary positional values."
+          ],
+          "assessment_status": "offline_tested",
+          "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
+          "qualification": "Only omission of the documented argument name in the linked shapes is checked; its value is retained, and arbitrary additional unnamed arguments are not inferred.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "math-stdDevOutliers",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
+        },
+        {
+          "id": "negated",
+          "conditions": [],
+          "constraints": [
+            "The page documents !math:stdDevOutliers(...) and not math:stdDevOutliers(...); the negated form also keeps events whose value or bounds are missing or not numeric."
+          ],
+          "assessment_status": "offline_tested",
+          "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
+          "qualification": "Only the linked filtering argument shapes are checked.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "math-stdDevOutliers-negated",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
+        }
+      ],
+      "catalog_id": "cql:function:math:stdDevOutliers"
     },
     {
       "canonical_name": "math:tan",
@@ -7585,7 +7825,7 @@
     {
       "canonical_name": "parseCsv",
       "official_url": "https://library.humio.com/crowdstrike-query-language/functions-parsecsv.html",
-      "reviewed_at": "2026-11-14",
+      "reviewed_at": "2026-12-25",
       "query_applicability": "current",
       "status": "query_candidate",
       "reason": "The official function page documents Query use.",
@@ -7593,11 +7833,11 @@
       "forms": [
         {
           "id": "documented_signature",
-          "signature": "parseCsv(columns, [delimiter], [excludeEmpty], field, [trim])",
+          "signature": "parseCsv(columns, [delimiter], [excludeEmpty], [field], [trim])",
           "conditions": [],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
-          "qualification": "Only the argument values, nesting and placement of the linked synthetic cases are exercised; other optional-argument combinations and overloads are not implied.",
+          "qualification": "Only the argument values, nesting and placement of the linked synthetic cases are exercised; other optional-argument combinations and overloads are not implied. The summary table labels field required. The article shows a call without it that reads @rawstring.",
           "assessment_evidence": [
             {
               "kind": "fixture",
@@ -8154,7 +8394,7 @@
     {
       "canonical_name": "parseXml",
       "official_url": "https://library.humio.com/crowdstrike-query-language/functions-parsexml.html",
-      "reviewed_at": "2026-11-14",
+      "reviewed_at": "2026-12-25",
       "query_applicability": "current",
       "status": "query_candidate",
       "reason": "The official function page documents Query use.",
@@ -8162,11 +8402,11 @@
       "forms": [
         {
           "id": "documented_signature",
-          "signature": "parseXml(field, [prefix], [strict])",
+          "signature": "parseXml([field], [prefix], [strict])",
           "conditions": [],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
-          "qualification": "Only the argument values, nesting and placement of the linked synthetic cases are exercised; other optional-argument combinations and overloads are not implied.",
+          "qualification": "Only the argument values, nesting and placement of the linked synthetic cases are exercised; other optional-argument combinations and overloads are not implied. The summary table labels field required. The article shows a call without it that reads @rawstring.",
           "assessment_evidence": [
             {
               "kind": "fixture",
@@ -8410,6 +8650,123 @@
       "catalog_id": "cql:function:percentile"
     },
     {
+      "canonical_name": "persistedAggregationTable",
+      "official_url": "https://library.humio.com/crowdstrike-query-language/functions-persistedaggregationtable.html",
+      "reviewed_at": "2026-12-25",
+      "query_applicability": "current",
+      "status": "query_candidate",
+      "reason": "The official function page documents Query use.",
+      "conditions": [
+        {
+          "kind": "minimum_version",
+          "value": "1.270.0",
+          "reason": "This is the availability version listed on the function page."
+        },
+        {
+          "kind": "resource",
+          "value": "persisted_aggregation",
+          "reason": "An existing persisted aggregation identified by tag and view is required."
+        },
+        {
+          "kind": "placement",
+          "value": "top_level_preamble",
+          "reason": "The page places the table at the start of the query, before any filter or aggregate, and names groupBy, join and other cross-products as unsupported places."
+        }
+      ],
+      "forms": [
+        {
+          "id": "documented_signature",
+          "signature": "persistedAggregationTable([end], [include], name, [span], [start], tag, [timezone], view)",
+          "conditions": [],
+          "assessment_status": "offline_tested",
+          "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
+          "qualification": "The table name has at most 100 characters and no asterisk. Only the argument values, nesting and placement of the linked synthetic cases are exercised; other optional-argument combinations and overloads are not implied.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "persistedAggregationTable",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
+        },
+        {
+          "id": "selected_fields",
+          "signature": "persistedAggregationTable(include, name, tag, view)",
+          "conditions": [
+            {
+              "kind": "minimum_version",
+              "value": "1.271.0",
+              "reason": "The function page lists the include argument as added in this version."
+            }
+          ],
+          "constraints": [
+            "include lists the stored result fields to read, by their output names; fields that it does not list are not available.",
+            "An empty list, a name with an asterisk and a repeated name are refused.",
+            "The @persistedAggregation.repository.name and @persistedAggregation.repository.id fields stay in the table rows."
+          ],
+          "assessment_status": "offline_tested",
+          "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
+          "qualification": "Only the exact linked synthetic argument shapes and placement are checked; other documented variants are not implied. Resource availability, access, returned data and target prerequisites remain unverified.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "persistedAggregationTable-include",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
+        },
+        {
+          "id": "rollup",
+          "query_applicability": "current",
+          "conditions": [
+            {
+              "kind": "resource",
+              "value": "rollup_enabled_persisted_aggregation",
+              "reason": "The referenced aggregation must contain rollup state."
+            }
+          ],
+          "assessment_status": "offline_tested",
+          "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
+          "qualification": "Only the exact linked synthetic argument shapes and placement are checked; other documented variants are not implied. Resource availability, access, returned data and target prerequisites remain unverified.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "persistedAggregationTable-rollup",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ],
+          "constraints": [
+            "span and timezone are both required for an aggregation with rollup support and are left out otherwise.",
+            "span is a positive fixed duration.",
+            "timezone is UTC or an equivalent zone with a fixed zero offset."
+          ]
+        },
+        {
+          "id": "omitted_argument_name",
+          "conditions": [],
+          "constraints": [
+            "The documented argument name may be omitted: tag.",
+            "This is named-argument omission, not permission to omit a required value or add arbitrary positional values."
+          ],
+          "assessment_status": "offline_tested",
+          "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
+          "qualification": "Only omission of the documented argument name in the linked shapes is checked; its value is retained, and arbitrary additional unnamed arguments are not inferred.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "persistedAggregationTable",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
+        }
+      ],
+      "catalog_id": "cql:function:persistedAggregationTable"
+    },
+    {
       "canonical_name": "range",
       "official_url": "https://library.humio.com/crowdstrike-query-language/functions-range.html",
       "reviewed_at": "2026-11-14",
@@ -8616,7 +8973,7 @@
     {
       "canonical_name": "readPersistedAggregation",
       "official_url": "https://library.humio.com/crowdstrike-query-language/functions-readpersistedaggregation.html",
-      "reviewed_at": "2026-11-14",
+      "reviewed_at": "2026-12-25",
       "query_applicability": "current",
       "status": "query_candidate",
       "reason": "The official function page documents Query use.",
@@ -8635,7 +8992,7 @@
       "forms": [
         {
           "id": "documented_signature",
-          "signature": "readPersistedAggregation([end], [span], [start], tag, [timezone], [view])",
+          "signature": "readPersistedAggregation([end], [include], [span], [start], tag, [timezone], view)",
           "conditions": [],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
@@ -8694,6 +9051,37 @@
               "kind": "fixture",
               "file": "tests/fixtures/function-coverage.json",
               "case_id": "readPersistedAggregation-rollup",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ],
+          "constraints": [
+            "span and timezone are both required for an aggregation with rollup support and are left out otherwise.",
+            "span is a positive fixed duration.",
+            "timezone is UTC or an equivalent zone with a fixed zero offset."
+          ]
+        },
+        {
+          "id": "selected_fields",
+          "signature": "readPersistedAggregation(include, tag, view)",
+          "conditions": [
+            {
+              "kind": "minimum_version",
+              "value": "1.271.0",
+              "reason": "The function page lists the include argument as added in this version."
+            }
+          ],
+          "constraints": [
+            "include lists the stored result fields to read, by their output names; fields that it does not list are not available.",
+            "An empty list, a name with an asterisk and a repeated name are refused."
+          ],
+          "assessment_status": "offline_tested",
+          "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
+          "qualification": "Only the exact linked synthetic argument shapes and placement are checked; other documented variants are not implied. Resource availability, access, returned data and target prerequisites remain unverified.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "readPersistedAggregation-include",
               "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
             }
           ]
@@ -10087,7 +10475,7 @@
       "forms": [
         {
           "id": "documented_signature",
-          "signature": "slidingTimeWindow([current], function, span, [timestampfield])",
+          "signature": "slidingTimeWindow([current], function, span, [timestampField])",
           "conditions": [],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
@@ -10435,6 +10823,92 @@
       "catalog_id": "cql:function:start"
     },
     {
+      "canonical_name": "statistics:holtWinters",
+      "official_url": "https://library.humio.com/crowdstrike-query-language/functions-statistics-holtwinters.html",
+      "reviewed_at": "2026-12-25",
+      "query_applicability": "current",
+      "status": "query_candidate",
+      "reason": "The official function page documents Query use.",
+      "conditions": [
+        {
+          "kind": "minimum_version",
+          "value": "1.269.0",
+          "reason": "This is the availability version listed on the function page."
+        },
+        {
+          "kind": "placement",
+          "value": "ordered_sequence_after_aggregate",
+          "reason": "The page places the function after another aggregate function and requires sorted, evenly spaced events."
+        },
+        {
+          "kind": "compatibility",
+          "value": "no_multirow_stats_siblings",
+          "reason": "The page states that a query fails when the function is part of a Cartesian product, such as stats with several functions that each return multiple events."
+        }
+      ],
+      "forms": [
+        {
+          "id": "documented_signature",
+          "signature": "statistics:holtWinters([as], [baselineConstant], cycleLength, field, [forecastLength], [seasonalityConstant], [seasonalityMode], [slopeConstant])",
+          "conditions": [],
+          "assessment_status": "offline_tested",
+          "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
+          "qualification": "Only the argument values, nesting and placement of the linked synthetic cases are exercised; other optional-argument combinations and overloads are not implied.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "statistics-holtWinters",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
+        },
+        {
+          "id": "omitted_argument_name",
+          "conditions": [],
+          "constraints": [
+            "The documented argument name may be omitted: field.",
+            "This is named-argument omission, not permission to omit a required value or add arbitrary positional values."
+          ],
+          "assessment_status": "offline_tested",
+          "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
+          "qualification": "Only omission of the documented argument name in the linked shapes is checked; its value is retained, and arbitrary additional unnamed arguments are not inferred.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "statistics-holtWinters",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
+        },
+        {
+          "id": "output_assignment",
+          "conditions": [
+            {
+              "kind": "syntax",
+              "value": "field_assignment",
+              "reason": "The general parameter documentation permits output assignment for functions that support as."
+            }
+          ],
+          "constraints": [
+            "An output assignment and an explicit as argument cannot both designate the output in one invocation."
+          ],
+          "assessment_status": "unqualified",
+          "reason": "The function returns the input events and adds forecast events. The as option names one field and does not establish scalar assignment of that full result.",
+          "qualification": "The function-specific output shape or execution context must be resolved before scalar assignment can be qualified; acceptance of a different call shape is not evidence for this form.",
+          "assessment_evidence": [
+            {
+              "kind": "reference",
+              "url": "https://library.humio.com/crowdstrike-query-language/functions-statistics-holtwinters.html",
+              "fact": "Added forecast events contain a prediction and may include a calculated timestamp."
+            }
+          ]
+        }
+      ],
+      "catalog_id": "cql:function:statistics:holtWinters"
+    },
+    {
       "canonical_name": "stats",
       "official_url": "https://library.humio.com/crowdstrike-query-language/functions-stats.html",
       "reviewed_at": "2026-11-14",
@@ -10561,7 +11035,7 @@
     {
       "canonical_name": "stripAnsiCodes",
       "official_url": "https://library.humio.com/crowdstrike-query-language/functions-stripansicodes.html",
-      "reviewed_at": "2026-11-14",
+      "reviewed_at": "2026-12-25",
       "query_applicability": "current",
       "status": "query_candidate",
       "reason": "The official function page documents Query use.",
@@ -10569,11 +11043,11 @@
       "forms": [
         {
           "id": "documented_signature",
-          "signature": "stripAnsiCodes([as], field)",
+          "signature": "stripAnsiCodes([as], [field])",
           "conditions": [],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
-          "qualification": "Only the argument values, nesting and placement of the linked synthetic cases are exercised; other optional-argument combinations and overloads are not implied.",
+          "qualification": "Only the argument values, nesting and placement of the linked synthetic cases are exercised; other optional-argument combinations and overloads are not implied. The summary table labels field required. The article shows a call without it that reads @rawstring.",
           "assessment_evidence": [
             {
               "kind": "fixture",
@@ -12520,7 +12994,7 @@
     {
       "canonical_name": "top",
       "official_url": "https://library.humio.com/crowdstrike-query-language/functions-top.html",
-      "reviewed_at": "2026-11-14",
+      "reviewed_at": "2026-12-25",
       "query_applicability": "current",
       "status": "query_candidate",
       "reason": "The official function page documents Query use.",
@@ -12532,7 +13006,7 @@
           "conditions": [],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
-          "qualification": "The limit is an integer from 1 to 24576. Only the argument values, nesting and placement of the linked synthetic cases are exercised; other optional-argument combinations and overloads are not implied.",
+          "qualification": "The limit is an integer from 1 through 2,147,483,647. The sketch guarantees exact ranking up to 24,576 distinct items at the default historical map size. The error is a percentage from 0 to 100. The page lists a value outside this range as a compile-time error from version 1.269.0. Only the argument values, nesting and placement of the linked synthetic cases are exercised. Other optional-argument combinations and overloads are not implied.",
           "assessment_evidence": [
             {
               "kind": "fixture",
@@ -13299,10 +13773,10 @@
     }
   ],
   "assessment_summary": {
-    "forms": 519,
-    "offline_tested": 495,
+    "forms": 537,
+    "offline_tested": 512,
     "runtime_pending": 7,
-    "unqualified": 14,
+    "unqualified": 15,
     "unsupported": 3
   }
 }

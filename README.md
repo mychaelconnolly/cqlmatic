@@ -211,7 +211,7 @@ Recipes, typed plans, and bounded English share one deterministic construction p
 
 Bundled CQL guidance and CPS/ECS field references are also searchable offline through the [catalog](USAGE.md#look-up-syntax-and-fields).
 
-The source profile covers 193 current Query candidates plus deprecated `lowercase`; the [reference ledger](data/function-scope.json) separately excludes parser-only `copyEvent` and unreleased `math:spherical2cartesian`. Reference lookup, typed construction and raw checking each have bounded coverage. Unresolved dashboard parameters and saved-query helpers have no binding/substitution interface and remain unsupported.
+The source profile covers 198 current Query candidates plus deprecated `lowercase`; the [reference ledger](data/function-scope.json) separately excludes parser-only `copyEvent` and unreleased `math:spherical2cartesian`. Reference lookup, typed construction and raw checking each have bounded coverage. Unresolved dashboard parameters and saved-query helpers have no binding/substitution interface and remain unsupported.
 
 Use `--require-observed` to require qualifying snapshot evidence for referenced deployment fields. Keep matching modes, missing-field choices, and exact versus estimated distinct counts explicit. Supported hazards include grouping ceilings even with `limit=max`.
 

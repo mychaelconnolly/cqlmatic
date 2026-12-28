@@ -154,13 +154,15 @@ Changes to bundled reference material must preserve authorship, licenses and sou
 
 ### Function-reference membership
 
-The [primary function index](https://library.humio.com/crowdstrike-query-language/functions.html) and linked official pages were reviewed on 2026-11-14. The ledger has 196 function pages: 193 current Query candidates plus deprecated Query use of `lowercase`, with `copyEvent` excluded as parser-only and `math:spherical2cartesian` excluded as unreleased. There are 194 candidate names. Preserve deprecation separately from Query applicability and preserve existing catalog reference IDs, including legacy dot IDs; `lowercase` and `lower` remain distinct functions.
+The [primary function index](https://library.humio.com/crowdstrike-query-language/functions.html) and linked official pages were reviewed on 2026-12-25. The ledger has 201 function pages: 198 current Query candidates plus deprecated Query use of `lowercase`, with `copyEvent` excluded as parser-only and `math:spherical2cartesian` excluded as unreleased. There are 199 candidate names. Preserve deprecation separately from Query applicability and preserve existing catalog reference IDs, including legacy dot IDs; `lowercase` and `lower` remain distinct functions.
 
 Reference refreshes must inspect linked navigation pages as well as the index table, article operation forms as well as summary signatures, and raw-page availability metadata as well as extracted article text. Preserve explicit restrictions, version/feature prerequisites, resource requirements and conflicting documentation as qualified facts. Do not infer requiredness, scalar use, complete output shape or executable support from a function name or summary alone. The [published grammar subset](https://library.humio.com/lql-grammar/syntax-grammar-guide.html) is intended for generation and explicitly is insufficient for parsing all vendor queries; documented special forms can exceed its simplified productions.
 
 Update source hashes from the reviewed public bytes, keep imported pinned repository fields as ancestry, and maintain independent summaries instead of redistributing full manuals. When bundled knowledge changes, update the knowledge revision with the associated runtime metadata and stored-state compatibility checks. A source-page hash identifies reference bytes; it is not an execution receipt.
 
 The core-v3 knowledge revision is the SHA-256 of the file-digest manifest described by `knowledge_revision_algorithm` and `knowledge_revision_inputs` in provenance. `knowledge_ancestry` retains the imported repository revision and original source hashes. Legacy profile admission uses that original pin; changing a pack's profile or revision does not migrate its evidence.
+
+Run `./dev test --offline --locked --test catalog_guidance` to check catalog examples, public references, and qualified signatures. On Unix, set `CQLMATIC_V0120_BINARY` to the unmodified 0.1.20 executable and run `./dev test --offline --locked --test inventory_upgrade genuine_version_0120 -- --ignored` to check that a knowledge change preserves release-written packs and paused discovery. The test exercises both an active pack and multiple retained packs with no active pointer.
 
 Build the current source, then check membership offline. Set `CQLMATIC_BIN` if the current build uses a different target directory:
 
@@ -178,11 +180,11 @@ from pathlib import Path
 scope = json.loads(Path('data/function-scope.json').read_text())
 expected = {f['canonical_name'] for f in scope['functions']
             if f['status'] == 'query_candidate'}
-assert len(expected) == scope['counts']['query_candidates'] == 194
+assert len(expected) == scope['counts']['query_candidates'] == 199
 binary = os.environ.get('CQLMATIC_BIN', './target/debug/cqlmatic')
 functions = json.loads(subprocess.check_output(
     [binary, 'catalog', '--functions', '--limit', '250']))
-assert len(functions) == len({f['name'] for f in functions}) == 194
+assert len(functions) == len({f['name'] for f in functions}) == 199
 assert {f['name'] for f in functions} == expected
 records = json.loads(Path('data/knowledge.json').read_text())
 by_id = {r['id']: r for r in records}
@@ -196,8 +198,8 @@ parameters = json.loads(Path('data/function-parameters.json').read_text())
 assert {f['name'] for f in parameters['functions']} == expected
 provenance = json.loads(Path('data/provenance.json').read_text())
 current = {r['url']: r for r in provenance['additional_references']
-           if r['reviewed_at'] == '2026-11-14' and r.get('sha256')}
-assert len(current) >= 349
+           if r['reviewed_at'] >= '2026-11-14' and r.get('sha256')}
+assert len(current) >= 354
 assert all(re.fullmatch('[0-9a-f]{64}', r['sha256'])
            for r in current.values())
 print('Function, parameter, guidance and public-reference membership agree.')

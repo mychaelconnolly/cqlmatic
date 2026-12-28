@@ -55,7 +55,7 @@ fn conditional_branches_are_filter_queries() {
         "x=1 | case { selfJoin([k], where=[{a=1},{b=2}]); * }",
         "x=1 | case { k =~ join({y=1}, field=k); * }",
         r#"case { readFile("a.csv"); * }"#,
-        r#"case { readPersistedAggregation("a"); * }"#,
+        r#"case { readPersistedAggregation("a", view="synthetic_repo"); * }"#,
         "case { correlate(A:{x=1}); * }",
         "case { k match { a => count(); * => * }; * }",
     ] {
