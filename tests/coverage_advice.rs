@@ -513,18 +513,22 @@ fn a_field_that_an_earlier_step_writes_under_another_name_is_named() {
             (
                 "parseUrl(field=user.name)",
                 "url.host",
-                "parseUrl() writes `user.name.host`",
+                "An earlier step can write `user.name.host`",
             ),
             (
                 "ipLocation(field=user.name)",
                 "ip.country",
-                "ipLocation() writes `user.name.country`",
+                "An earlier step can write `user.name.country`",
             ),
-            ("asn(user.name)", "as.org", "asn() writes `user.name.org`"),
+            (
+                "asn(user.name)",
+                "as.org",
+                "An earlier step can write `user.name.org`",
+            ),
             (
                 r#"regex("(?<Domain>.+)", field=user.name)"#,
                 "url.domain",
-                "regex() writes `Domain`",
+                "An earlier step can write `Domain`",
             ),
         ] {
             let said = advice(&format!("| {step} | groupBy([{read}], limit=max)"));
@@ -539,7 +543,7 @@ fn a_field_that_an_earlier_step_writes_under_another_name_is_named() {
             ] {
                 let said = advice(&query);
                 assert!(
-                    !said.is_empty() && !said.contains(" writes "),
+                    !said.is_empty() && !said.contains("read that name"),
                     "{query}: {said}"
                 );
             }
@@ -552,7 +556,7 @@ fn a_field_that_an_earlier_step_writes_under_another_name_is_named() {
             "{said}"
         );
         assert!(
-            said.contains(" parseUrl() writes `user.name.host`: read that name. "),
+            said.contains(" An earlier step can write `user.name.host`: read that name. "),
             "{said}"
         );
         let next = if partial {
@@ -578,7 +582,8 @@ fn written_name_advice_uses_only_fields_available_at_every_read() {
             "url.host=* | parseUrl(field=user.name) | groupBy(url.host, limit=max)",
             "| parseUrl(field=user.name) | drop([user.name.host]) | groupBy(url.host, limit=max)",
             "| parseUrl(field=user.name) | rename(user.name.host, as=machine) | groupBy(url.host, limit=max)",
-            "| parseUrl(field=user.name) | select([user.name]) | url.host=*",
+            "| parseUrl(field=user.name) | url.host=* | select([user.name]) | url.host=*",
+            "| parseUrl(field=user.name) | parseUrl(field=user.name, as=link) | url.host=*",
             "| parseUrl(field=user.name) | join({#repo=alpha_repo #type=alpha-json | url.host=*}, field=user.name)",
         ] {
             let said = advice(query);
