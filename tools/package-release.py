@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify native Windows output and build release archives from a reviewed commit."""
 import argparse
+import ast
 import gzip
 import hashlib
 import io
@@ -18,7 +19,7 @@ import zipfile
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
+VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
 PREFIX = "cqlmatic-v" + VERSION + "/"
 TARGET = "x86_64-pc-windows-msvc"
 SYSTEM_DLLS = set("""advapi32 bcrypt bcryptprimitives cfgmgr32 combase crypt32 cryptbase
@@ -109,18 +110,64 @@ def release_metadata(files):
             and native["version"] == VERSION, "Release metadata versions differ")
 
 
+# Commands, addresses, labels and phrases that name the release a user installs or reads about. Running text
+# about an earlier release, such as "Release v0.1.13 rejects", is not among them and keeps its version.
+NAMED_RELEASE = re.compile(r"""(?mx)(?:
+    (?i:cqlmatic)(?:@ | -v? | [/\\]v | /(?:blob|releases/(?:download|tag))/v) | refs/tags/v
+    | [\[>](?:[Ii]nstall|Release|Try)\ v | \[v(?=[0-9.]+\ release) | <span>v | ^\#+\ (?:CQLmatic|Try)\ v | ^name:\ v
+    | \bVersion\ `(?=[0-9.]+`\ (?:guides|provides)\b) | \bThis\ \w+\ describes\ (?:CQLmatic\ |package\ |\*\*)+
+    | \bCreate\ the\ annotated\ `v | \bnotes\ at\ ` | running\ release\ \(`
+    | \A\{\s*"version":\ " | "?name"?\ ?[:=]\ "cqlmatic(?:-site)?",?\s+"?version"?\ ?[:=]\ "
+    | for\ CQLmatic\ (?=[0-9.]+`) | 'cqlmatic\  | must\ both\ be\  | commit,\ version:\ ' | pkg\.version\ !==\ '
+    )([0-9]+\.[0-9]+\.[0-9]+) | (?:\#|\[\[')try-v([0-9]+)""")
+NAMING_FILES = {".github/ISSUE_TEMPLATE/tester_feedback.yml", "Cargo.lock", "Cargo.toml", "npm/cqlmatic.cjs",
+                "npm/native-manifest.json", "package.json", "site/build.mjs", "site/package-lock.json",
+                "site/package.json", "tools/windows-release.ps1"}
+
+
+def constant(source, name):
+    """The line and the value of a module's constant."""
+    return next((node.lineno, ast.literal_eval(node.value)) for node in ast.parse(source).body
+                if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == name)
+
+
 def install_guides(files):
-    expected = VERSION.encode("ascii")
+    findings = []
     for name in ("README.md", "docs/SETUP.md"):
-        guide = files[name]
-        require(b"npx cqlmatic@" + expected + b" setup" in guide
-                and b"cqlmatic-v" + expected + b"-windows-x86_64.zip" in guide,
-                "Current install instructions missing in " + name)
-        for pattern in (rb"npx cqlmatic@([0-9]+\.[0-9]+\.[0-9]+)",
-                        rb"cqlmatic-v([0-9]+\.[0-9]+\.[0-9]+)-windows-x86_64\.zip",
-                        rb"releases/tag/v([0-9]+\.[0-9]+\.[0-9]+)"):
-            require(all(version == expected for version in re.findall(pattern, guide)),
-                    "Stale install instructions in " + name)
+        if not all(text.encode() in files[name] for text in
+                   (f"npx cqlmatic@{VERSION} setup", f"cqlmatic-v{VERSION}-windows-x86_64.zip")):
+            findings.append(f"{name}: Current install instructions missing, expected {VERSION}")
+    version = rf"{re.escape(VERSION)}(?![0-9])[`*]*"
+    earlier = re.compile(rf"(?<![0-9.]){version} (?:or|and) (?:earlier|older)\b|\b[Uu]p to (?:\w+ )?[`*]*{version}"
+                         rf"|\bthrough [`*]*{version}[^.\n]*\blater releases\b")
+    unreleased = any(name.startswith("changelog.d/") and name.endswith(".md") for name in files)
+    for name in sorted(files):
+        if name not in NAMING_FILES and (not name.endswith((".md", ".html")) or name.startswith(("CHANGELOG", "changelog.d/"))):
+            continue
+        text = files[name].decode("utf-8")
+        for match in NAMED_RELEASE.finditer(text):
+            if match[1] != VERSION and match[2] != VERSION.replace(".", ""):
+                line = text.count("\n", 0, match.end()) + 1
+                findings.append(f"{name}:{line}: found {match[0].splitlines()[-1].strip()}, expected {VERSION}")
+        if unreleased:
+            # VERSION is still the last release, and "VERSION or earlier" is right.
+            continue
+        for match in earlier.finditer(text):
+            line = text.count("\n", 0, match.end()) + 1
+            previous = next(release for release in re.findall(r"(?m)^## (\S+)$", files["CHANGELOG.md"].decode("utf-8"))
+                            if release != VERSION)
+            findings.append(f"{name}:{line}: found {match[0]}, expected an earlier release such as {previous}")
+    # The website deploy refuses a build outside these lists, after GitHub and npm are published.
+    verifier = "tools/verify-site.py"
+    if verifier in files:
+        documents = re.search(r"(?s)export const DOCUMENTS = \[(.*?)\]\.map\(", files["site/build.mjs"].decode("utf-8"))[1]
+        pages = len(re.findall(r"(?m)^\s*\[", documents))
+        for name, needed, meaning in (("SITE_VERSIONS", VERSION, "this release"),
+                                      ("SITE_DOCUMENTATION_PAGES", pages, "the number of guide pages in site/build.mjs")):
+            line, allowed = constant(files[verifier], name)
+            if needed not in allowed:
+                findings.append(f"{verifier}:{line}: {name} lacks {meaning}, expected {needed}")
+    require(not findings, "\n".join(findings))
 
 
 def public_bytes(data, label):
