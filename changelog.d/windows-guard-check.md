@@ -1,0 +1,2 @@
+- `env capture --check` no longer reports a working guard as broken on Windows computers where a policy puts PowerShell into Constrained Language Mode.
+- The setup guide now says how to share one inventory between your terminal and a Windows client that was installed as a package, such as one from the Microsoft Store.
