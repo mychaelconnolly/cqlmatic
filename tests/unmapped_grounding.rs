@@ -2,6 +2,7 @@ use cqlmatic::{
     app,
     contracts::*,
     environment::{Pack, PackData},
+    inventory::{InventorySource, InventoryState, TargetScope},
 };
 use serde_json::{Value, json};
 
@@ -3393,5 +3394,123 @@ fn unnamed_first_arguments_keep_named_field_grounding_and_outputs() {
             "{duplicate}: {:?}",
             result.diagnostics
         );
+    }
+}
+
+/// A map in which two repositories hold events of the same type.
+fn same_type_pack() -> Pack {
+    let kinds = |values: &[&str]| json!({"record_kinds": [{"field": "event.code", "values": values, "truncated": false}]});
+    let mut sources = sources();
+    sources.push(source("env:repo:gamma", "gamma_repo", "alpha-json"));
+    sources[0]["relationship"] = kinds(&["4624", "5156"]);
+    sources[2]["relationship"] = kinds(&["5156"]);
+    let mut fields = fields();
+    for id in ["env:repo:alpha", "env:repo:gamma"] {
+        fields.push(field(id, "event.code", true));
+        fields.push(field(id, "dst.port", true));
+    }
+    pack_from(sources, fields, "synthetic-view")
+}
+
+#[test]
+fn a_second_source_of_the_same_type_is_named() {
+    let pack = same_type_pack();
+    let notices = |query: &str| {
+        let result = check(query, Some(&pack), false);
+        assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+        let found = result.diagnostics.into_iter();
+        found
+            .filter(|d| d.code == "CQL_SAME_TYPE_SOURCE")
+            .map(|d| (d.severity, d.message))
+            .collect::<Vec<_>>()
+    };
+    for query in [
+        "#repo=alpha_repo #type=alpha-json | event.code=5156 | groupBy(dst.port, limit=max)",
+        "#repo=alpha_repo | groupBy(dst.port, limit=max)",
+    ] {
+        let [(Severity::Info, message)] = &notices(query)[..] else {
+            panic!("{query}: {:?}", notices(query));
+        };
+        assert!(
+            message.contains("this query: #repo=gamma_repo #type=alpha-json. "),
+            "{message}"
+        );
+    }
+    for query in [
+        // The other source sent no such event,
+        "#repo=alpha_repo #type=alpha-json | event.code=4624 | groupBy(dst.port, limit=max)",
+        // or lacks a field.
+        "#repo=alpha_repo #type=alpha-json | groupBy([dst.port, src.ip], limit=max)",
+        // The query reads both.
+        "#type=alpha-json | event.code=5156 | groupBy(dst.port, limit=max)",
+        "(#repo=alpha_repo or #repo=gamma_repo) #type=alpha-json | groupBy(dst.port, limit=max)",
+        "correlate(a: {#repo=alpha_repo event.code=4624}, b: {#repo=gamma_repo event.code=5156 | dst.port <=> a.dst.port}, within=5m)",
+    ] {
+        assert_eq!(notices(query), [], "{query}");
+    }
+}
+
+#[test]
+fn the_notice_about_a_second_source_gives_the_last_counts() {
+    let pack = same_type_pack();
+    let notice = |alpha: Option<u64>, gamma: Option<u64>| {
+        let mut inventory = InventoryState::new("2026-01-04T00:00:00Z").unwrap();
+        inventory
+            .confirm(
+                pack.environment.clone(),
+                TargetScope::FullEnvironment,
+                "Synthetic target".into(),
+                vec![],
+                "2026-01-04T00:00:00Z",
+            )
+            .unwrap();
+        for (id, repo, events) in [
+            ("env:repo:alpha", "alpha_repo", alpha),
+            ("env:repo:gamma", "gamma_repo", gamma),
+        ] {
+            inventory.sources.push(InventorySource {
+                id: id.into(),
+                selectors: Scope {
+                    repo: Some(repo.into()),
+                    type_: Some("alpha-json".into()),
+                    event: None,
+                },
+                scouted_events: events,
+                last_event: None,
+                expected: false,
+                review: None,
+                binding: None,
+            });
+        }
+        let request = CheckRequest {
+            parameters: Default::default(),
+            schema_version: 1,
+            id: None,
+            query: "#repo=alpha_repo | groupBy(dst.port, limit=max)".into(),
+            context: Context::default(),
+        };
+        let evidence = app::GroundingEvidence {
+            environment: &pack.environment,
+            active_pack: Some(&pack),
+            query_observations: &[],
+            captured_observations: &[],
+            capabilities: None,
+            inventory: Some(&inventory),
+        };
+        let result = app::check_with_evidence(request, Some(&pack), Some(evidence));
+        let mut found = result.diagnostics.into_iter();
+        found
+            .find(|d| d.code == "CQL_SAME_TYPE_SOURCE")
+            .expect("the notice")
+            .message
+    };
+    let message = notice(Some(12), Some(3400));
+    assert!(
+        message.contains("This query does not read it. The last count of events found 3400 there and 12 in what this query reads. If"),
+        "{message}"
+    );
+    for (alpha, gamma) in [(None, Some(3400)), (Some(12), None)] {
+        let message = notice(alpha, gamma);
+        assert!(!message.contains("count"), "{message}");
     }
 }

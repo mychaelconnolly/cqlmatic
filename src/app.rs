@@ -6757,6 +6757,8 @@ fn ground(
     let mut case_mismatches = BTreeSet::new();
     let mut values_not_compared = BTreeSet::new();
     let mut unlisted_values = BTreeMap::new();
+    // Sources that the query leaves out by their repository: whether they have all that it reads.
+    let mut left_out = BTreeMap::<&str, bool>::new();
     let selector_notices: BTreeSet<_> = unreviewed
         .iter()
         .filter(|(_, source)| {
@@ -7131,21 +7133,33 @@ fn ground(
                 .as_ref()
                 .is_none_or(|selectors| !event_family_mismatch(selectors, &r))
         };
+        let has_field = |source: &environment::LegacySource| {
+            records.get(source.id.as_str()).is_some_and(|fields| {
+                matches!(
+                    map_field(fields, &read, &r.field),
+                    MapField::Listed | MapField::Covered(_)
+                )
+            })
+        };
+        let sent = |value: &str| r.sought.iter().any(|text| filter_text_matches(text, value));
+        if compare && r.scope.repo.is_some() {
+            for other in mapped.iter().filter(|other| {
+                candidates.iter().any(|source| same_type(source, other))
+                    && !selected.iter().any(|source| source.id == other.id)
+            }) {
+                let (mut values, complete) = tag_values(other, &r.field);
+                *left_out.entry(other.id.as_str()).or_insert(true) &= has_field(other)
+                    && (r.sought.is_empty() || !complete || values.any(|value| sent(value)));
+            }
+        }
         let mut unlisted = false;
         if seeks_text(&r) {
             let (mut listed, mut closed) = (Vec::new(), true);
             for source in candidates.iter().filter(of_event) {
                 let (values, complete) = tag_values(source, &r.field);
                 listed.extend(values.map(String::as_str));
-                closed &= complete
-                    || !records.get(source.id.as_str()).is_some_and(|fields| {
-                        matches!(
-                            map_field(fields, &read, &r.field),
-                            MapField::Listed | MapField::Covered(_)
-                        )
-                    });
+                closed &= complete || !has_field(source);
             }
-            let sent = |value: &str| r.sought.iter().any(|text| filter_text_matches(text, value));
             let elsewhere = labels(mapped.iter().copied().filter(|source| {
                 !candidates.iter().any(|candidate| candidate.id == source.id)
                     && tag_values(source, &r.field).0.any(|value| sent(value))
@@ -7180,16 +7194,7 @@ fn ground(
                         .chain(tag_values(s, &r.field).0)
                 })
                 .collect::<Vec<_>>();
-            if values.is_empty()
-                && sources
-                    .filter_map(|s| records.get(s.id.as_str()))
-                    .any(|fields| {
-                        matches!(
-                            map_field(fields, &read, &r.field),
-                            MapField::Listed | MapField::Covered(_)
-                        )
-                    })
-            {
+            if values.is_empty() && sources.clone().any(|source| has_field(source)) {
                 values_not_compared.insert(r.field.clone());
             } else if lenient
                 && r.case_literals.iter().any(|literal| {
@@ -8032,6 +8037,7 @@ fn ground(
             source_list_diagnostics.push(diagnostic);
         }
     }
+    left_out.retain(|id, whole| *whole && !selected_sources.contains_key(id));
     let observations: HashMap<_, _> = pack
         .filter(|_| !selected_sources.is_empty() || !unmapped_selections.is_empty())
         .into_iter()
@@ -8045,7 +8051,7 @@ fn ground(
         .unwrap_or_default();
     if !selected_sources.is_empty() {
         let mut dates: Vec<_> = selected_sources
-            .into_values()
+            .values()
             .map(|source| {
                 let selectors = source.selectors.as_ref();
                 let selector = [("#repo", true), ("#type", false)]
@@ -8661,6 +8667,39 @@ fn ground(
         warnings.push(Diagnostic::warning("CQL_SELECTOR_REVIEW",
             format!("Unverified selectors on {names}{more}. These sources cannot supply field evidence. Use env inspect to review them before confirming literal values.")));
     }
+    if !left_out.is_empty() {
+        let others = labels(
+            mapped
+                .iter()
+                .copied()
+                .filter(|source| left_out.contains_key(source.id.as_str())),
+        );
+        // Which of them holds the events shows only in the counts of the inventory.
+        let counted = |theirs: bool| {
+            let sources = &evidence.as_ref()?.inventory?.sources;
+            let ids = mapped.iter().filter(|source| {
+                left_out.contains_key(source.id.as_str()) == theirs
+                    && (theirs || selected_sources.contains_key(source.id.as_str()))
+            });
+            ids.map(|source| sources.iter().find(|s| s.id == source.id)?.scouted_events)
+                .sum::<Option<u64>>()
+        };
+        let events = match (counted(true), counted(false)) {
+            (Some(theirs), Some(own)) => format!(
+                " The last count of events found {theirs} there and {own} in what this query reads."
+            ),
+            _ => String::new(),
+        };
+        let mut notice = Diagnostic::warning(
+            "CQL_SAME_TYPE_SOURCE",
+            format!(
+                "The map has another source of the same type with all the fields of this query: {}. This query does not read it.{events} If the question is about both, leave out #repo.",
+                few(&others)
+            ),
+        );
+        notice.severity = Severity::Info;
+        warnings.push(notice);
+    }
     let dropped = dropped
         .into_iter()
         .map(|((field, one_field), location)| {
@@ -9118,6 +9157,16 @@ fn selector(selectors: &environment::Selectors, repo: bool) -> Option<&str> {
         selectors.type_.as_deref()
     };
     value.filter(|v| !v.trim().is_empty())
+}
+
+/// Whether two sources have the same `#type` in different repositories.
+fn same_type<'a>(one: &'a environment::LegacySource, other: &'a environment::LegacySource) -> bool {
+    let of = |source: &'a environment::LegacySource, repo| {
+        source.selectors.as_ref().and_then(|s| selector(s, repo))
+    };
+    of(one, false).is_some()
+        && of(one, false) == of(other, false)
+        && of(one, true) != of(other, true)
 }
 
 fn selector_text(repo: Option<&str>, type_: Option<&str>) -> String {
