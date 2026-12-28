@@ -358,7 +358,11 @@ fn regex_character_classes_follow_bracket_and_hyphen_rules() {
         ("/[,--+]/", "CQL_REGEX_SYNTAX", REVERSED),
         ("/[--+]/", "CQL_REGEX_SYNTAX", REVERSED),
         (r#"regex("[a--0]")"#, "CQL_REGEX_SYNTAX", REVERSED),
-        ("/[a--/", "CQL_SYNTAX", "Unterminated regular expression."),
+        (
+            "/[a--/",
+            "CQL_SYNTAX",
+            "Unterminated regular expression. A value that begins with / is a regex and needs a second / at its end, as in path=/bash$/.",
+        ),
         (
             r#"regex("[a--")"#,
             "CQL_REGEX_SYNTAX",

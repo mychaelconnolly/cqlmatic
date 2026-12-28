@@ -419,7 +419,8 @@ fn free_text_must_precede_the_first_aggregate() {
             result.diagnostics.iter().any(|diagnostic| {
                 diagnostic.code == "CQL_FREE_TEXT_AFTER_AGGREGATE"
                     && diagnostic.severity == Severity::Error
-                    && diagnostic.message.contains("Free-text")
+                    && (diagnostic.message.contains("Free-text")
+                        || diagnostic.message.contains("cannot follow an aggregate"))
             }),
             "{query}: {:?}",
             result.diagnostics

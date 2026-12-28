@@ -14,7 +14,29 @@ pub struct Failure {
 type Result<T> = std::result::Result<T, Failure>;
 const FILTER_END: [char; 5] = ['|', '}', ')', ';', ','];
 
-fn bare_command_word_hint(word: &str) -> Option<&'static str> {
+/// Where the parser gave up, and what it had read of the unfinished stage.
+#[derive(Debug)]
+pub(super) struct Stop {
+    pub failure: Failure,
+    /// The first byte that it did not read.
+    pub pos: usize,
+    /// Where the innermost unfinished stage starts.
+    pub stage: usize,
+    /// Where the filter terms of that stage start.
+    pub terms: Vec<usize>,
+    /// The last function call that was complete.
+    pub call: Range<usize>,
+}
+
+pub(super) const UNREAD: &str = "The checker cannot read the query from here on.";
+pub(super) const NO_VALUE: &str = "Expected a filter value.";
+pub(super) const NO_NAME: &str = "Expected an identifier.";
+pub(super) const EMPTY_STAGE: &str = "An interior pipeline stage cannot be empty.";
+pub(super) const OPEN_REGEX: &str = "Unterminated regular expression. A value that begins with / is a regex and needs a second / at its end, as in path=/bash$/.";
+pub(super) const REGEX_LINES: &str = "A regex literal cannot span lines.";
+pub(super) const BRACKETS: &str = "Put text containing brackets in double quotes. For a list, use in(port, values=[80, 443]). For a range, use two comparisons such as port>=80 port<=90.";
+
+pub(super) fn bare_command_word_hint(word: &str) -> Option<&'static str> {
     match word.to_ascii_lowercase().as_str() {
         "limit" | "take" => {
             Some(" Use head() or tail() to limit rows, or quote it to search for the text.")
@@ -353,23 +375,57 @@ fn parse_all(input: &str) -> Result<Parsed> {
     if let Some(failure) = unreadable_query_text(input) {
         return Err(failure);
     }
+    let stop = match parse_pipeline(input, false) {
+        Ok(parsed) => return Ok(parsed),
+        Err(stop) => stop,
+    };
     // Recognize function composition only when the complete query can be parsed.
-    parse_pipeline(input, false).or_else(|failure| {
-        if failure.unsupported {
-            parse_pipeline(input, true).map_err(|alternative| {
+    if stop.failure.unsupported {
+        match parse_pipeline(input, true) {
+            Ok(parsed) => return Ok(parsed),
+            Err(alternative)
                 if matches!(
-                    alternative.diagnostic.code.as_str(),
+                    alternative.failure.diagnostic.code.as_str(),
                     "CQL_QUOTE" | "CQL_FIELD_NAME_COLON"
-                ) {
-                    alternative
-                } else {
-                    failure
+                ) =>
+            {
+                return Err(alternative.failure);
+            }
+            Err(alternative) => {
+                if let Some(failure) = super::advice::explain(input, &alternative) {
+                    return Err(failure);
                 }
-            })
-        } else {
-            Err(failure)
+            }
         }
-    })
+    }
+    Err(super::advice::explain(input, &stop).unwrap_or(stop.failure))
+}
+
+/// Reads a complete query without advice, so that advice can try what it is about to suggest.
+pub(super) fn read_query(input: &str) -> Option<Pipeline> {
+    parse_pipeline(input, false)
+        .or_else(|_| parse_pipeline(input, true))
+        .ok()
+        .map(|(pipeline, ..)| pipeline)
+}
+
+/// The field name at `start` and where it ends.
+pub(super) fn read_name(input: &str, start: usize) -> Option<(String, usize)> {
+    let mut p = Parser::new(input, start, false);
+    p.identifier().ok().map(|name| (name, p.pos))
+}
+
+/// The value of a filter at `start` and where it ends.
+pub(super) fn read_value(input: &str, start: usize) -> Option<(Pattern, usize)> {
+    let mut p = Parser::new(input, start, false);
+    p.pattern(true).ok().map(|value| (value, p.pos))
+}
+
+/// The expression at `start` with the operators that bind as tightly as `min`, and where it ends.
+pub(super) fn read_expression(input: &str, start: usize, min: u8) -> Option<(Value, usize)> {
+    let mut p = Parser::new(input, start, false);
+    let value = p.expression(min).ok()?;
+    Some((value, input[..p.pos].trim_end().len()))
 }
 
 fn unreadable_query_text(input: &str) -> Option<Failure> {
@@ -391,30 +447,23 @@ fn unreadable_query_text(input: &str) -> Option<Failure> {
     })
 }
 
-fn parse_pipeline(input: &str, function_composition: bool) -> Result<Parsed> {
-    let mut p = Parser {
-        input,
-        pos: 0,
-        stage_start: 0,
-        depth: 0,
-        nodes: 0,
-        function_composition,
-        advisories: vec![],
-        bare_text_terms: vec![],
-        or_starts: vec![],
-        line_comments: Vec::new(),
-        comparisons: Vec::new(),
-        strings: Vec::new(),
-        first_parameter: None,
+fn parse_pipeline(
+    input: &str,
+    function_composition: bool,
+) -> std::result::Result<Parsed, Box<Stop>> {
+    let mut p = Parser::new(input, 0, function_composition);
+    let result = match p.query() {
+        Ok(result) => result,
+        Err(failure) => {
+            return Err(Box::new(Stop {
+                failure,
+                pos: p.pos,
+                stage: p.stage,
+                terms: p.terms,
+                call: p.last_call,
+            }));
+        }
     };
-    let result = p.pipeline(PipelineKind::TopLevel)?;
-    if pipeline_depth(&result) > MAX_DEPTH {
-        return p.fail("CQL nesting or node budget exceeded.", true);
-    }
-    p.space();
-    if p.pos != input.len() {
-        return p.fail("Unconsumed CQL syntax.", true);
-    }
     Ok((
         result,
         p.line_comments,
@@ -426,7 +475,6 @@ fn parse_pipeline(input: &str, function_composition: bool) -> Result<Parsed> {
 struct Parser<'a> {
     input: &'a str,
     pos: usize,
-    stage_start: usize,
     depth: usize,
     nodes: usize,
     function_composition: bool,
@@ -440,6 +488,10 @@ struct Parser<'a> {
     /// Quoted strings of the stage being parsed, along the committed parse.
     strings: Vec<QuotedString>,
     first_parameter: Option<usize>,
+    /// Where the innermost unfinished stage and its filter terms start, and the last complete call.
+    stage: usize,
+    terms: Vec<usize>,
+    last_call: Range<usize>,
 }
 
 struct QuotedString {
@@ -483,7 +535,40 @@ fn empty_stage_advice(pipe: usize) -> Advisory {
     }
 }
 
+impl<'a> Parser<'a> {
+    fn new(input: &'a str, pos: usize, function_composition: bool) -> Self {
+        Self {
+            input,
+            pos,
+            depth: 0,
+            nodes: 0,
+            function_composition,
+            advisories: vec![],
+            bare_text_terms: vec![],
+            or_starts: vec![],
+            line_comments: Vec::new(),
+            comparisons: Vec::new(),
+            strings: Vec::new(),
+            first_parameter: None,
+            stage: pos,
+            terms: Vec::new(),
+            last_call: pos..pos,
+        }
+    }
+}
+
 impl Parser<'_> {
+    fn query(&mut self) -> Result<Pipeline> {
+        let result = self.pipeline(PipelineKind::TopLevel)?;
+        if pipeline_depth(&result) > MAX_DEPTH {
+            return self.fail("CQL nesting or node budget exceeded.", true);
+        }
+        self.space();
+        if self.pos != self.input.len() {
+            return self.fail(UNREAD, true);
+        }
+        Ok(result)
+    }
     fn fail<T>(&self, message: &str, unsupported: bool) -> Result<T> {
         let end = self.input[self.pos..]
             .chars()
@@ -714,7 +799,7 @@ impl Parser<'_> {
         let start = self.pos;
         self.name_letters(start);
         if self.pos == start {
-            self.fail("Expected an identifier.", true)
+            self.fail(NO_NAME, true)
         } else {
             Ok(self.input[start..self.pos].into())
         }
@@ -888,6 +973,7 @@ impl Parser<'_> {
     fn pipeline(&mut self, kind: PipelineKind) -> Result<Pipeline> {
         self.nested(|p| {
             let pipeline_start = p.pos;
+            let enclosing_stage = (p.stage, std::mem::take(&mut p.terms));
             let mut steps = Vec::new();
             let mut advisories = Vec::new();
             let mut step_ranges = Vec::new();
@@ -925,7 +1011,8 @@ impl Parser<'_> {
                 let enclosing_text = std::mem::take(&mut p.bare_text_terms);
                 let earlier_strings = p.strings.len();
                 let start = p.pos;
-                let enclosing_stage_start = std::mem::replace(&mut p.stage_start, start);
+                p.stage = start;
+                p.terms.clear();
                 let step =
                     p.step(has_leading_pipe || !steps.is_empty())
                         .map_err(|mut failure| {
@@ -935,7 +1022,6 @@ impl Parser<'_> {
                             }
                             failure
                         })?;
-                p.stage_start = enclosing_stage_start;
                 let end = start + p.input[start..p.pos].trim_end().len();
                 if let (Some(previous), Some(previous_range)) = (steps.last(), step_ranges.last()) {
                     p.advise_pipe_alternative(previous, previous_range, &step, start..end);
@@ -966,7 +1052,7 @@ impl Parser<'_> {
                 let pipe = p.pos - 1;
                 if p.ending() {
                     if p.rest().starts_with('|') {
-                        return p.fail("An interior pipeline stage cannot be empty.", false);
+                        return p.fail(EMPTY_STAGE, false);
                     }
                     if kind != PipelineKind::TopLevel || !p.rest().is_empty() {
                         p.rewind(pipe);
@@ -981,6 +1067,9 @@ impl Parser<'_> {
                 &mut steps,
                 &mut advisories,
             );
+            if kind != PipelineKind::TopLevel && p.rest().starts_with(['}', ';']) {
+                (p.stage, p.terms) = enclosing_stage;
+            }
             Ok(Pipeline {
                 steps,
                 advisories,
@@ -1613,6 +1702,8 @@ impl Parser<'_> {
     }
     fn primary_filter(&mut self) -> Result<Filter> {
         self.nested(|p| {
+            p.space();
+            p.terms.push(p.pos);
             let bare_terms_before = p.bare_text_terms.len();
             let word_negation = p.keyword("NOT");
             if word_negation || p.eat("!") {
@@ -1872,9 +1963,9 @@ impl Parser<'_> {
                     self.pos += end;
                     return self.fail(
                         if self.rest().is_empty() {
-                            "Unterminated regular expression."
+                            OPEN_REGEX
                         } else {
-                            "A regex literal cannot span lines."
+                            REGEX_LINES
                         },
                         false,
                     );
@@ -1921,10 +2012,7 @@ impl Parser<'_> {
                 break;
             }
             if matches!(c, '[' | ']') {
-                return self.fail(
-                    "Put text containing brackets in double quotes. For a list, use in(port, values=[80, 443]). For a range, use two comparisons such as port>=80 port<=90.",
-                    false,
-                );
+                return self.fail(BRACKETS, false);
             }
             if "'`".contains(c) || (text.is_empty() && "‘’“”".contains(c)) {
                 return self.fail(
@@ -1936,7 +2024,7 @@ impl Parser<'_> {
             text.push(c);
         }
         if text.is_empty() && !has_default {
-            return self.fail("Expected a filter value.", false);
+            return self.fail(NO_VALUE, false);
         }
         if self.input[bare_start..self.pos].ends_with("//") {
             return self.fail(
@@ -2145,6 +2233,7 @@ impl Parser<'_> {
                     value: Value::Array(args.into_iter().map(|arg| arg.value).collect()),
                 }];
             }
+            p.last_call = start..p.pos;
             Ok(Call {
                 name,
                 args,

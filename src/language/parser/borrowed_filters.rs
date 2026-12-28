@@ -553,7 +553,7 @@ impl Parser<'_> {
     }
 
     fn is_entire_filter(&mut self, range: Range<usize>) -> bool {
-        range.start == self.stage_start && self.trivia_ends_stage(range.end)
+        range.start == self.stage && self.trivia_ends_stage(range.end)
     }
 
     /// Where to put `call`, which cannot stand between filters.
@@ -562,7 +562,7 @@ impl Parser<'_> {
             return String::new();
         }
         let own = " as a step of its own, behind a pipe";
-        let stage = &self.input[self.stage_start..];
+        let stage = &self.input[self.stage..];
         let stage = stage.split(['|', ';', '}']).next().unwrap_or(stage);
         if stage
             .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')'))

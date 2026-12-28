@@ -145,10 +145,17 @@ fn english_no_break_space_separates_words() {
 
 #[test]
 fn square_brackets_in_text_filters_need_quotes() {
+    for (query, form) in [
+        ("port=[80 TO 90]", "(port>=80 port<=90)"),
+        ("port=[80,443]", "in(port, values=[80, 443])"),
+        (r#"user=["admin"]"#, r#"in(user, values=["admin"])"#),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        let message = &result.diagnostics[0].message;
+        assert!(message.contains(form), "{query}: {message}");
+    }
     for query in [
-        "port=[80 TO 90]",
-        "port=[80,443]",
-        r#"user=["admin"]"#,
         "CommandLine=*[Convert]::FromBase64String*",
         "p=x[0]",
         "x[y",

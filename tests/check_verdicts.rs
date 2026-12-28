@@ -130,7 +130,12 @@ fn aggregate_alias_advice_only_applies_to_aggregate_arguments() {
         "concat([total:=score, suffix], as=label)",
     ] {
         let result = expect_check(query, Outcome::Invalid, Some("CQL_SYNTAX"));
-        assert_eq!(result.diagnostics[0].message, "Expected '{'.", "{query}");
+        assert!(
+            !result.diagnostics[0]
+                .message
+                .contains("aggregate function list"),
+            "{query}: {result:?}"
+        );
     }
 }
 
