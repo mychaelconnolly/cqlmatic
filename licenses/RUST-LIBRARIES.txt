@@ -61,7 +61,7 @@ ask for their own text, and these texts follow after the list. Equal texts appea
 - cpufeatures 0.3.1, MIT OR Apache-2.0, https://crates.io/crates/cpufeatures/0.3.1
 - crossbeam-utils 0.8.23, MIT OR Apache-2.0, https://crates.io/crates/crossbeam-utils/0.8.23
 - crypto-common 0.2.2, MIT OR Apache-2.0, https://crates.io/crates/crypto-common/0.2.2
-- ctrlc 3.5.3, MIT/Apache-2.0, https://crates.io/crates/ctrlc/3.5.3
+- ctrlc 3.5.4, MIT OR Apache-2.0, https://crates.io/crates/ctrlc/3.5.4
 - ctutils 0.4.9, Apache-2.0 OR MIT, https://crates.io/crates/ctutils/0.4.9
 - deranged 0.5.9, MIT OR Apache-2.0, https://crates.io/crates/deranged/0.5.9
 - digest 0.11.3, MIT OR Apache-2.0, https://crates.io/crates/digest/0.11.3
