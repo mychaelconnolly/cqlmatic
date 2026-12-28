@@ -1649,6 +1649,19 @@ impl Checker<'_> {
         }
         self.in_branch = enclosing_branch;
         let mut merged = PipelineState::merge(&outcomes);
+        merged.silent.merge_branch_truths(
+            outcomes.iter().map(|branch| &branch.silent),
+            &incoming.silent,
+            |name| {
+                self.mapped_field.is_some_and(|mapped| mapped(name))
+                    || incoming
+                        .projected
+                        .as_ref()
+                        .is_some_and(|fields| projection_has(fields, name))
+                    || incoming.present.contains(name)
+                    || incoming.held.contains(name)
+            },
+        );
         merged.ordered &= incoming.ordered;
         merged
     }
@@ -4502,7 +4515,12 @@ impl Checker<'_> {
                     }
                 }
                 let sum = op == "+";
-                let text_advice = if sum && !in_sum && sum_has_text(v) {
+                let truth_arithmetic = !comparison
+                    && matches!(op.as_str(), "+" | "-" | "*" | "/" | "%")
+                    && self.silent_truth_arithmetic(op, &[left, right], range.as_ref());
+                let text_advice = if truth_arithmetic {
+                    None
+                } else if sum && !in_sum && sum_has_text(v) {
                     let call = joined_text(v).unwrap_or_else(|| "format()".into());
                     Some(format!(
                         "Arithmetic with text produces no value. To join the text, use {call}."
@@ -4522,14 +4540,18 @@ impl Checker<'_> {
                         .map(|r| Box::new(span(self.query, r.start, r.end)));
                     self.diagnostics.push(diagnostic);
                 }
-                if !comparison && matches!(op.as_str(), "+" | "-" | "*" | "/" | "%") && !has_text_advice {
+                if !comparison && matches!(op.as_str(), "+" | "-" | "*" | "/" | "%")
+                    && !truth_arithmetic && !has_text_advice
+                {
                     self.silent_arithmetic(&[left, right]);
                 }
                 self.scalar_operand(left, tables, sum, None);
                 self.scalar_operand(right, tables, sum, None);
             }
             Value::Unary { op, value } => {
-                if matches!(op.as_str(), "+" | "-") {
+                if matches!(op.as_str(), "+" | "-")
+                    && !self.silent_truth_arithmetic(op, &[value], None)
+                {
                     self.silent_arithmetic(&[value]);
                 }
                 self.scalar_value(value, tables);
@@ -4800,8 +4822,8 @@ impl Checker<'_> {
                 .is_none()
                 .then_some((name.as_str(), *value))
         });
-        if resolved.diagnostics.is_empty() && !negated {
-            self.silent_call(c, spec, &resolved.arguments, scalar);
+        if resolved.diagnostics.is_empty() {
+            self.silent_call(c, spec, &resolved.arguments, scalar, negated);
         }
         for mut diagnostic in resolved.diagnostics {
             match diagnostic.code.as_str() {

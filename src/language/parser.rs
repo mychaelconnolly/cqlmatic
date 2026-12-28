@@ -4002,7 +4002,7 @@ impl<'a> Parser<'a> {
                     return Err(syntax_failure(
                         p.input,
                         start..p.pos + 1,
-                        "Put parentheses around the negation after '-', as in `x := -(!a)`.".into(),
+                        "The negation after '-' gives a Boolean. Use if() to choose a number before applying '-', as in `x := -if(!a, then=1, else=0)`.".into(),
                     ));
                 }
                 let value = p.expression_in_context(9, inner_context)?;

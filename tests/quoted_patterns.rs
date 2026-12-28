@@ -252,6 +252,8 @@ fn pipes_that_belong_to_the_text_stay_quiet() {
         r#"case { pair="owl|oak" | seen := true; * }"#,
         r#"groupBy(bird, function=[{pair="owl|oak" | count()}])"#,
         r#"groupBy(bird, function=[count(), collect(pair)]) | pair="owl|oak""#,
+        r#"join({#type=seen | pair := concat([bird, tree])}, field=pair, include=[pair]) | pair="owl|oak""#,
+        r#"match(file="pairs.csv", field=pair, include=[pair, size]) | pair="owl|oak""#,
         r#"regex("(?<key>.+)", field=pair) | key="owl|oak""#,
         r#"pair=/^(?<key>.+)$/ | key="owl|oak""#,
         r#"line := concat([pair, size]) | key := splitString(line, by=" ", index=0) | key="owl|oak""#,

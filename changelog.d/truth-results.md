@@ -1,0 +1,2 @@
+- Catch arithmetic, numeric comparisons and numeric aggregates on true/false results. Explain when counting a Boolean field also counts false rows.
+- Flag numbers used as conditions and text filters that expect decimal spellings a computed number never writes.

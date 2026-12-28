@@ -129,11 +129,6 @@ fn truth(value: &Value) -> bool {
         || matches!(value, Value::Binary { op, .. } if comparison_operator(op))
 }
 
-fn arithmetic_uses_truth(value: &Value) -> bool {
-    matches!(value, Value::Binary { left, op, right, .. } if !comparison_operator(op)
-        && (truth(left) || truth(right) || arithmetic_uses_truth(left) || arithmetic_uses_truth(right)))
-}
-
 fn incompatible_with_truth(value: &Value) -> bool {
     match value {
         Value::String(text) => !matches!(text.as_str(), "true" | "false"),
@@ -259,9 +254,6 @@ fn truth_warning(
 ) -> Option<String> {
     if !comparison_operator(operator) {
         return None;
-    }
-    if arithmetic_uses_truth(left) || arithmetic_uses_truth(right) {
-        return Some("Arithmetic takes numbers. Use if() to choose a numeric value from the Boolean operand.".into());
     }
     let truth_on_left = truth(left);
     let equality = matches!(operator, "==" | "!=");
