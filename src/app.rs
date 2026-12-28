@@ -6337,6 +6337,7 @@ fn ground(
         .iter()
         .filter(|source| source_has_repo_or_type(source))
         .collect();
+    let shared_types = std::cell::LazyCell::new(|| sources_sharing_type(&mapped));
     let mut records = BTreeMap::<&str, Vec<(String, &environment::LegacyField)>>::new();
     let mut field_keys = BTreeMap::new();
     let case_comparison = |r: &Requirement| {
@@ -7151,14 +7152,39 @@ fn ground(
             })
         };
         let sent = |value: &str| r.sought.iter().any(|text| filter_text_matches(text, value));
-        if compare && r.scope.repo.is_some() {
-            for other in mapped.iter().filter(|other| {
-                candidates.iter().any(|source| same_type(source, other))
-                    && !selected.iter().any(|source| source.id == other.id)
-            }) {
-                let (mut values, complete) = tag_values(other, &r.field);
-                *left_out.entry(other.id.as_str()).or_insert(true) &= has_field(other)
-                    && (r.sought.is_empty() || !complete || values.any(|value| sent(value)));
+        if compare && r.scope.repo.is_some() && !shared_types.is_empty() {
+            let mut candidate_types = HashMap::new();
+            for source in &candidates {
+                if let Some(kind) =
+                    source_selector(source, false).filter(|kind| shared_types.contains_key(kind))
+                {
+                    let repo = source_selector(source, true);
+                    let (first, several) = candidate_types.entry(kind).or_insert((repo, false));
+                    *several |= *first != repo;
+                }
+            }
+            let selected_ids = std::cell::LazyCell::new(|| {
+                selected
+                    .iter()
+                    .map(|source| source.id.as_str())
+                    .collect::<HashSet<_>>()
+            });
+            for (kind, (repo, several)) in candidate_types {
+                for other in &shared_types[kind] {
+                    if (!several && source_selector(other, true) == repo)
+                        || selected_ids.contains(other.id.as_str())
+                    {
+                        continue;
+                    }
+                    let whole = left_out.entry(other.id.as_str()).or_insert(true);
+                    if *whole {
+                        let (mut values, complete) = tag_values(other, &r.field);
+                        *whole = has_field(other)
+                            && (r.sought.is_empty()
+                                || !complete
+                                || values.any(|value| sent(value)));
+                    }
+                }
             }
         }
         let mut unlisted = false;
@@ -9169,14 +9195,26 @@ fn selector(selectors: &environment::Selectors, repo: bool) -> Option<&str> {
     value.filter(|v| !v.trim().is_empty())
 }
 
-/// Whether two sources have the same `#type` in different repositories.
-fn same_type<'a>(one: &'a environment::LegacySource, other: &'a environment::LegacySource) -> bool {
-    let of = |source: &'a environment::LegacySource, repo| {
-        source.selectors.as_ref().and_then(|s| selector(s, repo))
-    };
-    of(one, false).is_some()
-        && of(one, false) == of(other, false)
-        && of(one, true) != of(other, true)
+fn source_selector(source: &environment::LegacySource, repo: bool) -> Option<&str> {
+    source.selectors.as_ref().and_then(|s| selector(s, repo))
+}
+
+fn sources_sharing_type<'a>(
+    sources: &[&'a environment::LegacySource],
+) -> HashMap<&'a str, Vec<&'a environment::LegacySource>> {
+    let mut by_type = HashMap::<_, Vec<_>>::new();
+    for &source in sources {
+        if let Some(kind) = source_selector(source, false) {
+            by_type.entry(kind).or_default().push(source);
+        }
+    }
+    by_type.retain(|_, sources| {
+        let repo = source_selector(sources[0], true);
+        sources[1..]
+            .iter()
+            .any(|source| source_selector(source, true) != repo)
+    });
+    by_type
 }
 
 fn selector_text(repo: Option<&str>, type_: Option<&str>) -> String {
