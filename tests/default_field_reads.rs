@@ -461,6 +461,10 @@ fn a_projection_cannot_retain_events_with_no_available_listed_field() {
 fn lookup_columns_distinguish_visible_and_carried_time() {
     for query in [
         "defineTable(name=users, query={user=*}, include=*) | readFile(users) | tail(2)",
+        "defineTable(name=users, query={user=* | head(5)}, include=*) | readFile(users) | tail(2)",
+        "defineTable(name=users, query={user=* | tail(5)}, include=*) | readFile(users) | bucket()",
+        "defineTable(name=users, query={user=* | sort(user, limit=9)}, include=*) | readFile(users) | tail(2)",
+        "defineTable(name=users, query={groupBy(user, function=tail(1))}, include=*) | readFile(users) | tail(2)",
         "drop(@timestamp) | join({user=* | select(user)}, field=user, include=[@timestamp], max=10) | tail(2)",
     ] {
         let result = check(query);
@@ -471,18 +475,26 @@ fn lookup_columns_distinguish_visible_and_carried_time() {
             result.diagnostics
         );
     }
-    let result =
-        check("drop(@timestamp) | join({user=* | select(user)}, field=user, max=10) | tail(2)");
-    assert_eq!(
-        result.outcome,
-        Outcome::NeedsFix,
-        "{:?}",
-        result.diagnostics
-    );
-    assert!(
-        result
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "CQL_TAIL_WITHOUT_TIMESTAMP")
-    );
+    for query in [
+        "drop(@timestamp) | join({user=* | select(user)}, field=user, max=10) | tail(2)",
+        "defineTable(name=users, query={drop(@timestamp) | head(5)}, include=*) | readFile(users) | tail(2)",
+        "defineTable(name=users, query={user=* | groupBy(user)}, include=*) | readFile(users) | tail(2)",
+        r#"defineTable(name=users, query={readFile("a.csv")}, include=*) | readFile(users) | tail(2)"#,
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.outcome,
+            Outcome::NeedsFix,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_TAIL_WITHOUT_TIMESTAMP"),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
 }

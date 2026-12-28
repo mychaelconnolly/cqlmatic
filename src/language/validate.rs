@@ -6219,7 +6219,6 @@ impl Checker<'_> {
                     );
                     if name == "query" {
                         query_keeps_open_time = state.projected.is_none()
-                            && !state.aggregated
                             && !state.replaced
                             && !state.unknown_rows
                             && !state.removed.contains("@timestamp");
