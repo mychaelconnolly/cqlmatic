@@ -474,8 +474,8 @@ fn an_element_name_that_nothing_reads_may_be_empty() {
     ] {
         ready(query);
     }
-    for name in [" ", "a b", "a.b", "a[0]"] {
-        let query = format!(r#"array:filter(array="a[]", function={{true}}, var="{name}")"#);
+    for name in ["a.b", "a[0]", "@a"] {
+        let query = format!(r#"array:exists(array="a[]", condition={{b=1}}, var="{name}")"#);
         let result = check(&query);
         assert_eq!(result.outcome, Outcome::Invalid, "{query}");
         assert!(

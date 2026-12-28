@@ -849,7 +849,10 @@ fn conversion_units_need_the_prefixes_that_the_function_reads() {
         ("from=s, to=hours", "as in hours := size / 3600."),
         ("from=m, to=s", "as in seconds := size * 60."),
         ("to=days", "as in minutes := seconds / 60."),
-        ("from=packets, to=k", "Add unit=\"packets\"."),
+        (
+            "from=packets, to=k",
+            "Add unit=\"packets\" and write to=\"kpackets\".",
+        ),
     ] {
         let query = format!("unit:convert(size, {arguments})");
         let message = reported(&query, "CQL_UNIT_PREFIX");
@@ -869,7 +872,7 @@ fn conversion_units_need_the_prefixes_that_the_function_reads() {
         "from=kB, to=B, binary=true",
         "to=k",
         "to=\"M\"",
-        "from=packets, to=k, unit=\"packets\"",
+        "from=packets, to=kpackets, unit=\"packets\"",
     ] {
         let query = format!("unit:convert(size, {arguments})");
         assert_eq!(reported(&query, "CQL_UNIT_PREFIX"), None, "{query}");

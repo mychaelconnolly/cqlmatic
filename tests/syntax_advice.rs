@@ -999,20 +999,9 @@ fn text_that_could_mean_something_else_gets_no_advice() {
             "The checker cannot read the query from here on.",
         ),
         (
-            "x := a^2",
-            Outcome::Unsupported,
-            "The checker cannot read the query from here on.",
-        ),
-        (
             "user not = \"bob\"",
             Outcome::Invalid,
             "Expected a filter value.",
-        ),
-        // The name of a command can be the name of a field.
-        (
-            "limit := a^2",
-            Outcome::Unsupported,
-            "The checker cannot read the query from here on.",
         ),
         // This flag has the wrong case.
         (

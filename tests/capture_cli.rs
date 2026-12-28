@@ -3301,7 +3301,7 @@ fn guard_lets_rejected_queries_run_and_lists_errors_first() {
         "codex",
         true,
         "third-party",
-        "#type=synthetic | x := score^2",
+        "#type=synthetic | x := score << 2",
     ));
     assert!(
         context.starts_with(&format!("{NOTE_HEADING}\n- CQL_UNSUPPORTED_SYNTAX ")),
@@ -3309,6 +3309,7 @@ fn guard_lets_rejected_queries_run_and_lists_errors_first() {
     );
     // Queries the platform runs pass silently or with a note, unless a blocking warning stops them.
     for (query, code) in [
+        ("#type=synthetic | x := score^2", Some("CQL_OPERATOR_TEXT")),
         ("#type=synthetic | xml:prettyPrint()", None),
         ("#type=synthetic | time:dayOfWeek()", None),
         (

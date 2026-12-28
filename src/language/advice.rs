@@ -235,6 +235,99 @@ pub(super) fn explain(input: &str, stop: &Stop) -> Option<Failure> {
     })
 }
 
+pub(super) fn literal_number(value: &Value) -> bool {
+    (matches!(value, Value::Number(_))
+        || matches!(value, Value::Unary { value, .. } if matches!(value.as_ref(), Value::Number(_))))
+        && super::validate::numeric_literal(value).is_some()
+        || matches!(value, Value::String(text) if super::validate::quoted_number(text).is_some())
+}
+
+fn unused_calculation_field(query: &str, name: &str) -> String {
+    if !query.contains(name) {
+        return name.into();
+    }
+    (2..)
+        .map(|suffix| format!("{name}_{suffix}"))
+        .find(|name| !query.contains(name))
+        .expect("a finite query cannot contain every suffix")
+}
+
+fn calculated_operand(query: &str, value: &Value, stem: &str) -> (String, String, String) {
+    if matches!(value, Value::Call(call) if catalog::function(&call.name).is_some_and(|spec| spec.effect == Effect::Transform))
+        && super::validate::numeric_expression(value)
+    {
+        let temporary = unused_calculation_field(query, stem);
+        (
+            String::new(),
+            format!("{temporary} := {} | ", value.render()),
+            temporary,
+        )
+    } else if !matches!(value, Value::Call(_) | Value::String(_))
+        && super::validate::numeric_expression(value)
+        && !matches!(value, Value::Word(name) if !bare_field(name))
+    {
+        (String::new(), String::new(), value.render())
+    } else {
+        let temporary = unused_calculation_field(query, stem);
+        (
+            format!("Put the numeric operand in {temporary}. "),
+            String::new(),
+            temporary,
+        )
+    }
+}
+
+pub(super) fn remainder_steps(query: &str, input: &str, divisor: &Value, output: &str) -> String {
+    let (instruction, prepare, divisor) = calculated_operand(query, divisor, "divisor_value");
+    let input = if bare_field(input) {
+        input.to_owned()
+    } else {
+        format!("getField({})", quote(input))
+    };
+    format!(
+        "{instruction}For a remainder with a numeric divisor, write {prepare}{} := {input} % {divisor}.",
+        field(output)
+    )
+}
+
+pub(super) fn power_steps(query: &str, input: &str, exponent: &Value, output: &str) -> String {
+    let log = unused_calculation_field(query, "log_base");
+    let product = unused_calculation_field(query, "scaled_exponent");
+    let (instruction, prepare, exponent) = calculated_operand(query, exponent, "exponent_value");
+    format!(
+        "{instruction}For a positive base and a numeric exponent, write {prepare}{log} := math:log({}) | {product} := {log} * {exponent} | {} := math:exp({product}). The result can have floating-point rounding.",
+        field(input),
+        field(output)
+    )
+}
+
+pub(super) fn power_operator(query: &str, base: &Value, exponent: &Value) -> String {
+    let (prepare, input) = if let Value::Word(name) = base {
+        (String::new(), name.clone())
+    } else {
+        let name = unused_calculation_field(query, "power_base");
+        (format!("{} := {} | ", name, base.render()), name)
+    };
+    if literal_number(exponent) {
+        format!(
+            "Write {prepare}math:pow({}, exponent={}).",
+            field(&input),
+            exponent.render()
+        )
+    } else {
+        let output = unused_calculation_field(query, "power_result");
+        let steps = power_steps(query, &input, exponent, &output);
+        if prepare.is_empty() {
+            steps
+        } else {
+            format!(
+                "First calculate the base with {}. {steps}",
+                prepare.trim_end_matches(" | ")
+            )
+        }
+    }
+}
+
 /// The length of the comment that starts `text`.
 fn comment(text: &str) -> Option<usize> {
     if text.starts_with("//") {
@@ -1672,7 +1765,7 @@ impl<'a> Reader<'a> {
         } else {
             return None;
         };
-        let (_, next_end) = parser::read_expression(self.input, next, 9)?;
+        let (exponent, next_end) = parser::read_expression(self.input, next, 9)?;
         let (base, next) = (self.text(start..base), self.text(next..next_end));
         // A longer calculation has an order that the text alone does not show.
         let own = |own: String| if bare_field(base) { own } else { String::new() };
@@ -1681,9 +1774,9 @@ impl<'a> Reader<'a> {
             let cql = passing(own, "format(\"%s%s\", field=[a, b])");
             format!("A dot does not join text. Write {cql}.")
         } else {
-            let own = own(format!("math:pow({base}, exponent={next})"));
-            let cql = passing(own, "math:pow(a, exponent=2)");
-            format!("CQL has no {sign} operator. Write {cql}.")
+            let (base, _) = parser::read_expression(base, 0, 0)?;
+            let repair = power_operator(self.input, &base, &exponent);
+            format!("CQL has no {sign} operator. {repair}")
         };
         Some((start..next_end, message))
     }
