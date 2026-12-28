@@ -100,6 +100,149 @@ fn native_scout_preparation_keeps_the_named_default_view_and_one_search_budget()
     assert_eq!(prepared["status"]["scouting"], "pending");
 }
 
+fn native_scout_action(environment: &Value) -> Value {
+    json!({"kind":"prepare-native-scout","environment":environment,
+        "start":"2026-01-01T00:00:00Z","end":"2026-01-02T00:00:00Z","max_seconds":60})
+}
+
+fn confirm_action(environment: &Value) -> Value {
+    json!({"kind":"confirm-target","environment":environment,"scope":"full-environment",
+        "context":"Synthetic inventory","expected_sources":[]})
+}
+
+fn refused(output: std::process::Output) -> String {
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert!(
+        matches!(
+            diagnostic["code"].as_str(),
+            Some("INVENTORY_INPUT" | "INVENTORY_EVIDENCE")
+        ),
+        "{diagnostic}"
+    );
+    diagnostic["message"].as_str().unwrap().into()
+}
+
+#[test]
+fn a_native_scout_finds_the_sources_that_confirm_target_then_confirms() {
+    let dir = Temp::new();
+    let blank = dir.action(json!({"kind":"init"}));
+    let next = |reply: &Value| reply["status"]["next_actions"][0].to_string();
+    for name in [
+        "prepare-scout",
+        "import-scout",
+        "prepare-native-scout",
+        "import-native-scout",
+        "before confirm-target",
+    ] {
+        assert!(next(&blank).contains(name), "{}", next(&blank));
+    }
+    dir.action(json!({"kind":"set-discovery-mode","mode":"full"}));
+
+    let environment = serde_json::to_value(scout_request().environment).unwrap();
+    let mut spelled = environment.clone();
+    spelled["tenant"] = json!(format!("{}-AB", "0".repeat(32)));
+    let prepared = dir.action(native_scout_action(&spelled));
+    assert_eq!(prepared["action"]["request"]["environment"], environment);
+    assert_eq!(prepared["status"]["target"], "pending");
+    assert!(
+        next(&prepared).contains("import-native-scout"),
+        "{prepared}"
+    );
+
+    let request = serde_json::from_value(prepared["action"]["request"].clone()).unwrap();
+    let checkpoint = native_checkpoint(&dir, request, census_rows(2));
+    let import = json!({"kind":"import-native-scout","proof_file":checkpoint});
+    let imported = dir.action(import.clone());
+    assert_eq!(imported["status"]["scouting"], "done");
+    assert_eq!(imported["status"]["target"], "pending");
+    let sources = imported["status"]["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 2);
+    assert!(sources.iter().all(|source| source["expected"] == false));
+    assert!(next(&imported).contains("confirm-target"), "{imported}");
+    assert_eq!(dir.action(import)["action"]["already_imported"], true);
+    assert!(dir.status().status.success());
+
+    let mut elsewhere = environment.clone();
+    elsewhere["view"] = json!("another-view");
+    let state = dir.0.join("inventory/state.json");
+    let before = fs::read(&state).unwrap();
+    refused(dir.send(confirm_action(&elsewhere)));
+    refused(dir.send(native_scout_action(&elsewhere)));
+    assert_eq!(fs::read(&state).unwrap(), before);
+
+    let confirmed = dir.action(confirm_action(&spelled));
+    assert_eq!(confirmed["status"]["target"], "done");
+    assert_eq!(confirmed["status"]["environment"], environment);
+    let sources = confirmed["status"]["sources"].as_array().unwrap();
+    assert!(sources.iter().all(|source| source["expected"] == true));
+}
+
+#[test]
+fn a_native_scout_of_another_environment_is_refused_before_and_after_confirmation() {
+    let dir = Temp::new();
+    let environment = serde_json::to_value(scout_request().environment).unwrap();
+    let mut elsewhere = environment.clone();
+    elsewhere["view"] = json!("another-view");
+    let checkpoint = native_checkpoint(&dir, scout_request(), census_rows(1));
+    let import = json!({"kind":"import-native-scout","proof_file":checkpoint});
+    let state = dir.0.join("inventory/state.json");
+
+    // The prepared scout already names the environment that confirm-target will accept.
+    for kind in ["prepare-native-scout", "prepare-scout"] {
+        let mut prepare = native_scout_action(&elsewhere);
+        prepare["kind"] = json!(kind);
+        dir.action(prepare);
+        let before = fs::read(&state).unwrap();
+        let message = refused(dir.send(import.clone()));
+        assert!(message.contains("prepared scout"), "{message}");
+        assert_eq!(fs::read(&state).unwrap(), before);
+    }
+    dir.action(native_scout_action(&environment));
+    dir.action(import.clone());
+
+    // A saved scout cannot be prepared again for another environment, so only a new state helps.
+    let mut request = scout_request();
+    request.environment.view = "another-view".into();
+    let elsewhere_run = Temp::new();
+    let checkpoint = native_checkpoint(&elsewhere_run, request, census_rows(1));
+    let other = json!({"kind":"import-native-scout","proof_file":checkpoint});
+    let before = fs::read(&state).unwrap();
+    let message = refused(dir.send(other));
+    assert!(message.contains("Start a new state"), "{message}");
+    assert_eq!(fs::read(&state).unwrap(), before);
+    dir.action(confirm_action(&environment));
+
+    let confirmed = Temp::new();
+    confirmed.action(confirm_action(&elsewhere));
+    let state = confirmed.0.join("inventory/state.json");
+    let before = fs::read(&state).unwrap();
+    let message = refused(confirmed.send(import));
+    assert!(message.contains("different confirmed cloud"), "{message}");
+    refused(confirmed.send(native_scout_action(&environment)));
+    assert_eq!(fs::read(&state).unwrap(), before);
+    confirmed.action(native_scout_action(&elsewhere));
+}
+
+#[test]
+fn a_native_scout_without_a_prepared_request_sets_the_environment_to_confirm() {
+    let dir = Temp::new();
+    dir.action(json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":"sources-only"}));
+    let environment = serde_json::to_value(scout_request().environment).unwrap();
+    let message = refused(dir.send(native_scout_action(&environment)));
+    assert!(message.contains("Full discovery mode"), "{message}");
+    let checkpoint = native_checkpoint(&dir, scout_request(), census_rows(1));
+    let imported = dir.action(json!({"kind":"import-native-scout","proof_file":checkpoint}));
+    assert_eq!(imported["status"]["discovery_mode"], "quick");
+    let mut elsewhere = environment.clone();
+    elsewhere["cloud"] = json!("eu1");
+    refused(dir.send(confirm_action(&elsewhere)));
+    dir.action(
+        json!({"kind":"confirm-target","environment":environment,"scope":"selected-sources",
+        "context":"Synthetic inventory","expected_sources":[imported["status"]["sources"][0]["selectors"]]}),
+    );
+}
+
 fn scout_request() -> DiscoverRequest {
     serde_json::from_value(json!({
         "schema_version":1,

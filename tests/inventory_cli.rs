@@ -616,6 +616,57 @@ fn brief_requires_json_conflicts_with_summary_and_bounds_runtime_failures() {
 }
 
 #[test]
+fn brief_failures_keep_the_code_of_the_full_output() {
+    let dir = Temp::new();
+    let private = dir.0.join("private-界-input.json");
+    let private = private.to_str().unwrap();
+    let run = |action: &Value, brief: bool| -> Value {
+        let mut command = inventory_command(&dir.0, action.clone());
+        let output = command.args(brief.then_some("--brief")).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{action}: {output:?}");
+        assert!(output.stdout.is_empty(), "{action}: {output:?}");
+        serde_json::from_slice(&output.stderr).unwrap()
+    };
+    let mut codes = std::collections::BTreeSet::new();
+    let mut compare = |action: Value| {
+        let full = run(&action, false);
+        let brief = run(&action, true);
+        assert_eq!(brief["code"], full["code"], "{action}: {brief}");
+        assert_eq!(brief["severity"], full["severity"]);
+        let message = brief["message"].as_str().unwrap();
+        assert!(message.contains("Read "), "{brief}");
+        for text in [private, "synthetic-private", dir.0.to_str().unwrap()] {
+            assert!(!brief.to_string().contains(text), "{brief}");
+        }
+        codes.insert(full["code"].as_str().unwrap().to_owned());
+    };
+    compare(
+        json!({"kind":"import-scout","result_file":private,"retrieved_at":"2026-01-02T00:00:00Z"}),
+    );
+    compare(
+        json!({"kind":"confirm-target","environment":environment(),"scope":"selected-sources",
+        "context":"synthetic-private","expected_sources":[]}),
+    );
+    compare(
+        json!({"kind":"confirm-target","environment":environment(),"scope":"selected-sources",
+        "context":"Synthetic target","expected_sources":[{"repo":"synthetic-private\u{7}"}]}),
+    );
+    confirm_quick_source(&dir.0, "synthetic-private");
+    compare(
+        json!({"kind":"review-source","source_id":"synthetic-private","purpose":"Synthetic",
+        "data_model":"Synthetic","reviewed_at":"2026-01-02T00:00:00Z","evidence":"Synthetic"}),
+    );
+    compare(
+        json!({"kind":"fetch-parsers","credentials_file":private,"max_pages":1,
+        "max_parsers":1,"max_seconds":1}),
+    );
+    let mut capability = capability_request(&dir.0);
+    capability["case_ids"] = json!(["synthetic-private"]);
+    compare(capability);
+    assert!(codes.len() > 2, "{codes:?}");
+}
+
+#[test]
 fn brief_refresh_actions_keep_recorded_phases_and_hide_executable_arguments() {
     let dir = Temp::new();
     confirm_quick_source(&dir.0, "synthetic");
@@ -3059,10 +3110,10 @@ fn non_discovery_search_blockers_do_not_point_to_a_discovery_run() {
                     "{blocker}: {diagnostic}"
                 );
                 if flag == Some("--brief") {
-                    assert_eq!(diagnostic["code"], "INVENTORY_BRIEF_FAILED");
+                    assert_eq!(diagnostic["code"], "INVENTORY_INPUT");
                     assert_eq!(
                         diagnostic["message"],
-                        "Inventory brief command failed. Read the full command output."
+                        "Brief output leaves out the details. Read the full command output."
                     );
                 } else {
                     assert_eq!(diagnostic["code"], "INVENTORY_INPUT");
@@ -4248,16 +4299,7 @@ fn all_run_preflight_errors_point_to_the_blocking_retained_run() {
                     "{problem}: {diagnostic}"
                 );
                 if flag == Some("--brief") {
-                    assert_eq!(
-                        diagnostic["code"],
-                        match problem {
-                            "corrupt" => "MCP_STATE_TAMPERED",
-                            "locked" => "PACK_BUSY",
-                            "reference" => "INVENTORY_INPUT",
-                            _ => "INVENTORY_BRIEF_FAILED",
-                        },
-                        "{problem}: {diagnostic}"
-                    );
+                    assert_eq!(diagnostic["code"], expected_code, "{problem}: {diagnostic}");
                     assert!(output.stderr.len() <= 4096);
                     assert!(
                         !String::from_utf8_lossy(&output.stderr).contains(dir.0.to_str().unwrap())
@@ -4606,16 +4648,7 @@ fn completed_run_evidence_errors_point_to_the_blocking_run() {
                 "{problem}: {diagnostic}"
             );
             if flag == Some("--brief") {
-                assert_eq!(
-                    diagnostic["code"],
-                    match problem {
-                        "locked" => "PACK_BUSY",
-                        "corrupt-receipt" => "MCP_STATE_TAMPERED",
-                        "reference" => "INVENTORY_INPUT",
-                        _ => "INVENTORY_BRIEF_FAILED",
-                    },
-                    "{problem}: {diagnostic}"
-                );
+                assert_eq!(diagnostic["code"], expected_code, "{problem}: {diagnostic}");
                 assert!(output.stderr.len() <= 4096);
                 assert!(!String::from_utf8_lossy(&output.stderr).contains(dir.0.to_str().unwrap()));
             } else {

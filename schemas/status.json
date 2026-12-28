@@ -802,6 +802,10 @@
         "capability_blocked": {
           "type": "boolean"
         },
+        "capture": {
+          "description": "What the capture hook recorded for this inventory. Action replies leave it out.",
+          "type": "object"
+        },
         "captured_observation_count": {
           "type": "integer",
           "format": "uint",
@@ -890,6 +894,10 @@
         },
         "full_map_complete": {
           "type": "boolean"
+        },
+        "guard_health": {
+          "description": "Added by `status --guard-events FILE`.",
+          "type": "object"
         },
         "inventory_notification_count": {
           "type": "integer",

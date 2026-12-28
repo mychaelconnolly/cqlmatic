@@ -1005,6 +1005,61 @@ fn append_uses_input_digest_after_promotion_without_masking_cumulative_conflicts
 }
 
 #[test]
+fn status_shows_whether_the_last_import_was_saved() {
+    let saved_as = |workflow: &Workflow, pack: &Pack| {
+        let file = workflow.0.join("submitted.json");
+        write_json(&file, pack);
+        let mut command = workflow.command();
+        command.args(["env", "inspect", "--summary"]).arg(file);
+        let pack_id = success(command.output().unwrap())["pack_id"].clone();
+        let mut command = workflow.command();
+        command.args(["status", "--json", "--summary", "--state"]);
+        let status = success(command.arg(workflow.state()).output().unwrap());
+        let active = &status["active_pack"];
+        let digest = active
+            .get("input_content_digest")
+            .or(active.get("content_digest"));
+        assert!(pack_id.is_string());
+        digest == Some(&pack_id)
+    };
+    let first = simple();
+    let later = pack(
+        5,
+        PackData {
+            sources: vec![source(
+                "env:repo:other",
+                json!({"repo":"other"}),
+                "prov:other",
+            )],
+            provenance: vec![proof("prov:other", 4)],
+            ..PackData::default()
+        },
+    );
+    for mode in ["append", "update"] {
+        let workflow = Workflow::new();
+        workflow.confirm();
+        for pack in [&first, &later] {
+            assert!(!saved_as(&workflow, pack), "{mode}");
+            let reply = workflow.import(pack, Some(mode));
+            assert_eq!(reply["action"]["pack_updated"], true, "{mode}");
+            assert!(saved_as(&workflow, pack), "{mode}");
+
+            let before = fs::read(workflow.state()).unwrap();
+            let repeat = workflow.import(pack, Some(mode));
+            assert_eq!(repeat["action"]["pack_updated"], false, "{mode}");
+            let action = workflow.import_action(pack, Some(mode));
+            let brief = success(workflow.run(action, &["--brief"]));
+            for key in ["pack_updated", "already_imported"] {
+                assert_eq!(brief["action"].get(key), repeat["action"].get(key), "{key}");
+            }
+            assert_eq!(fs::read(workflow.state()).unwrap(), before, "{mode}");
+        }
+        // Only the last import can be recognized.
+        assert!(!saved_as(&workflow, &first), "{mode}");
+    }
+}
+
+#[test]
 fn update_reevaluates_replayed_inputs_and_unchanged_evidence() {
     let workflow = Workflow::new();
     workflow.confirm();
@@ -1111,7 +1166,7 @@ fn projections_cap_summary_and_keep_brief_to_counts() {
     let brief = success(brief);
     assert_eq!(
         brief["action"],
-        json!({"counts":full["action"]["counts"],"not_applied_count":25})
+        json!({"counts":full["action"]["counts"],"not_applied_count":25,"pack_updated":false})
     );
 }
 
@@ -2748,6 +2803,129 @@ fn discovery_requires_the_current_literal_review_and_carries_it_through_promotio
     assert_ne!(current, file);
     assert!(current.with_extension("selectors.json").is_file());
     wf.call(wf.prepare(10, 11));
+}
+
+#[test]
+fn brief_import_refusals_keep_the_full_code_and_the_digest_to_confirm() {
+    let wf = Workflow::new();
+    let mut flagged = simple();
+    flagged.data.sources[0]["selectors"]["type"] = json!("alpha, beta");
+    reseal(&mut flagged);
+    let mut invalid = flagged.clone();
+    invalid.data.sources[0]["selectors"]["type"] = json!(" ");
+    reseal(&mut invalid);
+    let mut mismatched = wf.import_action(&flagged, None);
+    mismatched["confirm_selector_digest"] = json!("0".repeat(64));
+    let brief = |action: Value, code: &str| {
+        refusal(wf.run(action.clone(), &[]), code);
+        let message = refusal(wf.run(action, &["--brief"]), code);
+        for private in [SOURCE, "alpha", &target().tenant, wf.0.to_str().unwrap()] {
+            assert!(!message.contains(private), "{message}");
+        }
+        assert!(
+            message.contains("Read the full command output"),
+            "{message}"
+        );
+        message
+    };
+
+    brief(
+        wf.import_action(&flagged, None),
+        "PACK_ENVIRONMENT_MISMATCH",
+    );
+    wf.confirm();
+    brief(mismatched, "PACK_SELECTOR_MISMATCH");
+    let message = brief(wf.import_action(&invalid, None), "PACK_SELECTOR_INVALID");
+    assert!(!message.contains("confirm_selector_digest"), "{message}");
+
+    let message = brief(wf.import_action(&flagged, None), "PACK_SELECTOR_REVIEW");
+    let digest = message
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .find(|word| word.len() == 64)
+        .unwrap();
+    assert_eq!(digest, flagged.content_digest);
+    let mut confirmed = wf.import_action(&flagged, None);
+    confirmed["confirm_selector_digest"] = json!(digest);
+    let reply = success(wf.run(confirmed, &["--brief"]));
+    assert_eq!(reply["action"]["not_applied_count"], 0, "{reply}");
+}
+
+#[test]
+fn every_import_reply_says_when_the_selector_review_was_not_saved() {
+    let wf = Workflow::new();
+    wf.confirm();
+    let mut flagged = simple();
+    flagged.data.sources[0]["selectors"]["type"] = json!("alpha, beta");
+    reseal(&mut flagged);
+    let mut action = wf.import_action(&flagged, None);
+    action["confirm_selector_digest"] = json!(flagged.content_digest);
+    let saved = wf.call(action.clone());
+    assert!(saved["action"].get("selector_review").is_none());
+    let file = Path::new(saved["status"]["active_pack"]["path"].as_str().unwrap());
+    let receipt = file.with_extension("selectors.json");
+    fs::remove_file(&receipt).unwrap();
+    // A folder in its place keeps the review from being saved.
+    fs::create_dir(&receipt).unwrap();
+
+    let full = wf.call(action.clone());
+    let failure = &full["action"]["selector_review"]["diagnostic"];
+    assert!(failure["code"].is_string(), "{full}");
+    let output = wf.run(action.clone(), &["--brief"]);
+    let text = String::from_utf8(output.stdout.clone()).unwrap();
+    for private in [SOURCE, "alpha", &target().tenant, wf.0.to_str().unwrap()] {
+        assert!(!text.contains(private), "{text}");
+    }
+    let brief = success(output);
+    let diagnostics = brief["action"]["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1, "{brief}");
+    assert_eq!(diagnostics[0]["code"], failure["code"]);
+    assert_eq!(diagnostics[0]["severity"], failure["severity"]);
+    let message = diagnostics[0]["message"].as_str().unwrap();
+    assert!(message.contains("Import saved"), "{message}");
+    assert!(message.contains("repeat the confirmation"), "{message}");
+
+    fs::remove_dir(&receipt).unwrap();
+    let brief = success(wf.run(action, &["--brief"]));
+    assert!(brief["action"].get("diagnostics").is_none(), "{brief}");
+    assert!(receipt.is_file());
+}
+
+#[test]
+fn repeating_an_update_that_gave_a_source_its_first_repo_restores_a_lost_confirmation() {
+    let wf = Workflow::new();
+    wf.confirm();
+    let mut unscoped = simple();
+    unscoped.data.sources[0]["selectors"] = json!({"sourcetype":"example_sourcetype"});
+    reseal(&mut unscoped);
+    wf.import(&unscoped, None);
+    let mut flagged = simple();
+    flagged.data.sources[0]["selectors"]["type"] = json!("alpha, beta");
+    reseal(&mut flagged);
+    let confirmed = |pack: &Pack| {
+        let mut action = wf.import_action(pack, Some("update"));
+        action["confirm_selector_digest"] = json!(pack.content_digest);
+        action
+    };
+    let saved = wf.call(confirmed(&flagged));
+    assert_eq!(saved["action"]["counts"]["reidentified"]["sources"], 1);
+    let active = saved["status"]["active_pack"]["path"].as_str().unwrap();
+    let receipt = Path::new(active).with_extension("selectors.json");
+    let confirmation = fs::read(&receipt).unwrap();
+    fs::remove_file(&receipt).unwrap();
+    let before = fs::read(wf.state()).unwrap();
+
+    let repeat = wf.call(confirmed(&flagged));
+    assert_eq!(repeat["action"]["pack_updated"], false);
+    assert_eq!(repeat["action"]["not_applied"], json!([]));
+    assert_eq!(fs::read(&receipt).unwrap(), confirmation);
+    assert_eq!(fs::read(wf.state()).unwrap(), before);
+
+    // A changed record under the same ID can mean either retained source.
+    flagged.data.sources[0]["name"] = json!("Renamed source");
+    reseal(&mut flagged);
+    let message = refusal(wf.run(confirmed(&flagged), &[]), "PACK_INTEGRITY");
+    assert!(message.contains("ambiguous identity"), "{message}");
+    assert_eq!(fs::read(wf.state()).unwrap(), before);
 }
 
 #[test]

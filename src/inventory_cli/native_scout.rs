@@ -24,19 +24,9 @@ pub(super) fn prepare(
     rerun: bool,
     now: &str,
 ) -> Result<Value, Diagnostic> {
-    let environment = environment::normalize_identity(environment)?;
     if state.discovery_mode != DiscoveryMode::Full {
         return Err(fail(
             "Native environment scouting requires Full discovery mode.",
-        ));
-    }
-    if state
-        .target
-        .as_ref()
-        .is_none_or(|target| target.environment != environment)
-    {
-        return Err(fail(
-            "Confirm the exact inventory environment before preparing a native scout.",
         ));
     }
     check_retained_searches(state, None, None, now)?;

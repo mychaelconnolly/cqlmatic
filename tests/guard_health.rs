@@ -887,6 +887,16 @@ fn status_guard_events_is_opt_in_read_only_and_bounded_across_all_views() {
     );
     assert_eq!(snapshot_tree(&dir.0), before);
 
+    // The published schema has every section of the full output.
+    let schema = run_json(cqlmatic(&dir.0).args(["--schema", "status"]));
+    let listed = &schema["$defs"]["InventoryStatus"]["properties"];
+    for output in [&plain, &full] {
+        assert!(output["capture"].is_object(), "{output}");
+        for key in output.as_object().unwrap().keys() {
+            assert!(listed[key].is_object(), "schemas/status.json has no {key}");
+        }
+    }
+
     // 3. Summary status --json --summary --guard-events includes guard_health.
     let summary = run_json(
         cqlmatic(&dir.0)
