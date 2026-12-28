@@ -2544,7 +2544,10 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         let start = self.pos;
-        if self.rest().starts_with("//") || self.rest().starts_with("/*") {
+        if self.rest().starts_with("//")
+            || self.rest().starts_with("/*")
+            || self.rest().starts_with('?')
+        {
             return Ok(());
         }
         let (end, lone_star) = if self.rest().starts_with('"') {

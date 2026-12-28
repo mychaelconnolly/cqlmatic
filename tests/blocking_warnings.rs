@@ -402,6 +402,11 @@ const CASES: &[(&str, &str, &str)] = &[
         r#"objectArray:eval("samples[]", asArray="picked[]", var=x, function={x.label=main | picked:=x.label})"#,
     ),
     (
+        "CQL_ARRAY_OUTPUT",
+        r#"splitString(label, by=",", as="parts[]")"#,
+        r#"splitString(label, by=",", as=parts)"#,
+    ),
+    (
         "CQL_WHERE_CLAUSE_FIELD",
         "selfJoinFilter(sensor, where=[{label:=lower(sample)}]) | label=*",
         "selfJoinFilter(sensor, where=[{label:=lower(sample)}], prefilter=true) | label=*",
@@ -1229,7 +1234,7 @@ fn an_accept_cannot_answer_missing_context_or_a_rejected_query() {
         "kind=a | head(limit=0) | sort(score) | head(3)\n{accept}"
     ));
     assert_eq!(invalid.outcome, Outcome::Invalid, "{invalid:?}");
-    let unsupported = check(&format!("kind=a | x := score^2\n{accept}"));
+    let unsupported = check(&format!("kind=a | x := score << 2\n{accept}"));
     assert_eq!(unsupported.outcome, Outcome::Unsupported, "{unsupported:?}");
     for result in [&invalid, &unsupported] {
         assert_eq!(result.exit_code(false), 1);

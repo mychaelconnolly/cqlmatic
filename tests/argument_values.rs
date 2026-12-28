@@ -195,6 +195,7 @@ fn glued_filter_text_reports_separate_terms() {
         r#"part="north"!zone=1"#,
         "part=?endpoint-blue",
         "part=?endpoint.zone",
+        r#"host=?{prefix="demo"}?suffix"#,
     ] {
         assert!(
             check(query)
@@ -248,6 +249,12 @@ fn array_exists_binding_requires_a_simple_name() {
 #[test]
 fn chart_rate_denominators_are_checked_on_both_sides() {
     for function in ["bucket", "timeChart"] {
+        advises(
+            &format!(r#"{function}(span=1h, unit="red green blue, yellow")"#),
+            Severity::Error,
+            Some("CQL_ARGUMENT_VALUE"),
+            &["unit", "bytes/hour"],
+        );
         for unit in [
             "bytes/month",
             "bytes/mins",
@@ -377,6 +384,10 @@ fn split_string_warns_when_prefix_already_has_empty_brackets() {
         Severity::Warning,
         Some("CQL_ARRAY_OUTPUT"),
         &["parts[][0]", "as=parts"],
+    );
+    assert_eq!(
+        check(r#"splitString(entry, by=",", as="parts[]")"#).outcome,
+        Outcome::NeedsFix
     );
     ready(r#"splitString(entry, by=",", as=parts)"#);
     ready(r#"splitString(entry, by=",", index=1, as="parts[]")"#);

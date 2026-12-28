@@ -6502,7 +6502,7 @@ impl Checker<'_> {
         if let Some(unit) = units.clone().find(|unit| !valid_chart_unit(unit)) {
             self.emit(
                 "CQL_ARGUMENT_VALUE",
-                format!("Chart unit {} needs a time unit, span or bucket after each slash. Use lowercase with no spaces around the slash, as in unit=\"bytes/hour\".", quote(unit)),
+                format!("Invalid chart unit {}. Use a unit name of one or two words, or a rate such as unit=\"bytes/hour\". Put a lowercase time unit, span or bucket after each slash with no space around it.", quote(unit)),
                 Some(call),
                 false,
             );
@@ -10779,9 +10779,10 @@ fn chart_factor(unit: &str) -> (f64, bool) {
 }
 
 fn valid_chart_unit(unit: &str) -> bool {
-    unit.split(" to ").all(|side| {
+    let (from, to) = unit.split_once(" to ").unwrap_or(("", unit));
+    [from, to].into_iter().all(|side| {
         let Some((size, rate)) = side.trim().split_once('/') else {
-            return true;
+            return side.split_ascii_whitespace().take(3).count() <= 2;
         };
         let suffix = rate.trim_start_matches(|c: char| c.is_ascii_digit());
         !size.ends_with(char::is_whitespace)
