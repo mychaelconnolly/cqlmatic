@@ -172,3 +172,12 @@ pub fn isolated_binary(program: impl AsRef<OsStr>) -> IsolatedCommand {
         _profile: profile,
     }
 }
+
+/// Lock the process-wide cancel signal, and reset it after a test that failed while holding it.
+pub fn lock_signal(signal: &std::sync::Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    signal.lock().unwrap_or_else(|error| {
+        let guard = error.into_inner();
+        cqlmatic::network::CANCELLED.store(false, Ordering::Relaxed);
+        guard
+    })
+}

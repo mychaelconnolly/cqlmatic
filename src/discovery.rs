@@ -323,7 +323,16 @@ pub struct DiscoverReport {
 fn fail(msg: &str) -> Diagnostic {
     Diagnostic::error("DISCOVERY_EVIDENCE", msg)
 }
+#[cfg(test)]
+thread_local! {
+    /// The time that a test sets the wall clock to.
+    pub(crate) static WALL_CLOCK: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
 pub fn timestamp() -> String {
+    #[cfg(test)]
+    if let Some(time) = WALL_CLOCK.get() {
+        return time.into();
+    }
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .expect("UTC formats")
@@ -3075,7 +3084,8 @@ impl<B: SearchBackend> Run<'_, B> {
             self.report.captures.push(capture.clone());
             return Ok(capture.receipt.events.clone());
         }
-        let deadline = self.deadline.expect("live execution has a deadline");
+        let deadline =
+            self.deadline.expect("live execution has a deadline") + self.backend.cleanup_time();
         if Instant::now() >= deadline {
             return Err(fail(
                 "Discovery budget exhausted; the working pack must remain unchanged.",

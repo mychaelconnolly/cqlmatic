@@ -12,6 +12,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 
 pub fn sync_directory(path: &Path) -> std::io::Result<()> {
@@ -49,6 +50,26 @@ pub fn remove_in(directory: &Path, file: &Path) -> std::io::Result<()> {
 
 fn io(context: &str, e: std::io::Error) -> Diagnostic {
     Diagnostic::error("LOCAL_IO", format!("{context}: {e}"))
+}
+
+fn snapshot_write_error(path: &Path, action: &str, error: std::io::Error) -> Diagnostic {
+    Diagnostic::error("LOCAL_IO", format!("{action} {path:?}: {error}."))
+}
+
+fn replace_snapshot(
+    windows: bool,
+    mut rename: impl FnMut() -> std::io::Result<()>,
+    mut wait: impl FnMut(Duration),
+) -> std::io::Result<()> {
+    for delay in [50, 100, 200, 400, 800, 1000, 1000, 1000] {
+        match rename() {
+            Err(error) if windows && matches!(error.raw_os_error(), Some(5 | 32)) => {
+                wait(Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    rename()
 }
 
 /// An access failure that names the location, so that a sandbox or device policy
@@ -137,6 +158,15 @@ fn durability_error(error: std::io::Error) -> Diagnostic {
     Diagnostic::error(
         "PACK_DURABILITY",
         format!("Snapshot is visible, but durability could not be confirmed: {error}"),
+    )
+}
+
+fn snapshot_durability_error(path: &Path, error: std::io::Error) -> Diagnostic {
+    Diagnostic::error(
+        "PACK_DURABILITY",
+        format!(
+            "Snapshot {path:?} is visible, but directory durability could not be confirmed: {error}."
+        ),
     )
 }
 
@@ -398,12 +428,12 @@ impl Writer {
             .map_err(|e| io("Cannot open committed snapshot", e))?;
         file.sync_all()
             .and_then(|_| sync_directory(&self.parent))
-            .map_err(durability_error)
+            .map_err(|error| snapshot_durability_error(&self.path, error))
     }
     /// Reconfirm the directory entry of a snapshot synced before an atomic rename.
     pub fn confirm_parent_durable(&self) -> Result<(), Diagnostic> {
         snapshot_fault(&self.path, "directory-sync")?;
-        sync_directory(&self.parent).map_err(durability_error)
+        sync_directory(&self.parent).map_err(|error| snapshot_durability_error(&self.path, error))
     }
     fn commit_bytes_with(
         &self,
@@ -433,29 +463,33 @@ impl Writer {
         opts.mode(0o600);
         let mut file = opts
             .open(&temp)
-            .map_err(|e| io("Cannot create candidate snapshot", e))?;
+            .map_err(|e| snapshot_write_error(&self.path, "Cannot stage snapshot", e))?;
         let result = (|| {
-            file.write_all(bytes)
-                .map_err(|e| io("Cannot write candidate snapshot", e))?;
-            file.sync_all()
-                .map_err(|e| io("Cannot sync candidate snapshot", e))?;
+            file.write_all(bytes).map_err(|e| {
+                snapshot_write_error(&self.path, "Cannot write candidate for snapshot", e)
+            })?;
+            file.sync_all().map_err(|e| {
+                snapshot_write_error(&self.path, "Cannot sync candidate for snapshot", e)
+            })?;
+            drop(file);
             stage("before-rename")?;
             snapshot_fault(&self.path, "before-rename")?;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "The snapshot writer holds the destination lock and has synced the complete candidate."
-            )]
-            fs::rename(&temp, &self.path).map_err(|e| io("Cannot activate snapshot", e))?;
+            replace_snapshot(
+                cfg!(windows),
+                || {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "The snapshot writer holds the destination lock and has synced the complete candidate."
+                    )]
+                    fs::rename(&temp, &self.path)
+                },
+                std::thread::sleep,
+            )
+            .map_err(|e| snapshot_write_error(&self.path, "Cannot activate snapshot", e))?;
             stage("after-rename")?;
             snapshot_fault(&self.path, "directory-sync")?;
-            sync_parent(&self.parent).map_err(|e| {
-                Diagnostic::error(
-                    "PACK_DURABILITY",
-                    format!(
-                        "Snapshot activated, but directory durability could not be confirmed: {e}"
-                    ),
-                )
-            })?;
+            sync_parent(&self.parent)
+                .map_err(|error| snapshot_durability_error(&self.path, error))?;
             Ok(())
         })();
         if temp.exists() {
@@ -472,6 +506,13 @@ impl Writer {
 #[cfg(test)]
 thread_local! {
     static SNAPSHOT_FAULT: std::cell::RefCell<Option<(PathBuf, &'static str)>> = const { std::cell::RefCell::new(None) };
+    static SNAPSHOT_WRITE_FAILURE: std::cell::RefCell<Option<(PathBuf, usize)>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn inject_snapshot_write_failure(path: &Path, attempts: usize) {
+    SNAPSHOT_WRITE_FAILURE.with(|fault| {
+        *fault.borrow_mut() = (attempts > 0).then(|| (path.to_path_buf(), attempts));
+    });
 }
 #[cfg(test)]
 pub(crate) fn inject_snapshot_fault(path: &Path, stage: &'static str) {
@@ -480,6 +521,28 @@ pub(crate) fn inject_snapshot_fault(path: &Path, stage: &'static str) {
 fn snapshot_fault(_path: &Path, _stage: &str) -> Result<(), Diagnostic> {
     #[cfg(test)]
     {
+        if _stage == "before-rename"
+            && SNAPSHOT_WRITE_FAILURE.with(|fault| {
+                let mut fault = fault.borrow_mut();
+                let Some((path, attempts)) = fault.as_mut() else {
+                    return false;
+                };
+                if path != _path {
+                    return false;
+                }
+                *attempts -= 1;
+                if *attempts == 0 {
+                    fault.take();
+                }
+                true
+            })
+        {
+            return Err(snapshot_write_error(
+                _path,
+                "Cannot activate snapshot",
+                std::io::Error::from_raw_os_error(5),
+            ));
+        }
         let triggered = SNAPSHOT_FAULT.with(|fault| {
             let mut fault = fault.borrow_mut();
             if fault
@@ -492,12 +555,14 @@ fn snapshot_fault(_path: &Path, _stage: &str) -> Result<(), Diagnostic> {
             false
         });
         if triggered {
+            if _stage == "directory-sync" {
+                return Err(snapshot_durability_error(
+                    _path,
+                    std::io::Error::other("injected interruption"),
+                ));
+            }
             return Err(Diagnostic::error(
-                if _stage == "directory-sync" {
-                    "PACK_DURABILITY"
-                } else {
-                    "TEST_INTERRUPTED"
-                },
+                "TEST_INTERRUPTED",
                 "Injected snapshot interruption.",
             ));
         }
@@ -693,6 +758,62 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    #[test]
+    fn snapshot_rename_retries_only_windows_sharing_errors_for_a_bounded_time() {
+        for (windows, code, retries) in [(true, 5, 8), (true, 32, 8), (true, 3, 0), (false, 5, 0)] {
+            let mut calls = 0;
+            let mut waits = vec![];
+            let error = replace_snapshot(
+                windows,
+                || {
+                    calls += 1;
+                    Err(std::io::Error::from_raw_os_error(code))
+                },
+                |delay| waits.push(delay),
+            )
+            .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(code));
+            assert_eq!(calls, retries + 1);
+            assert_eq!(waits.len(), retries);
+            if retries > 0 {
+                assert!(waits.windows(2).all(|pair| pair[0] <= pair[1]));
+                assert!(
+                    (Duration::from_secs(4)..=Duration::from_secs(6))
+                        .contains(&waits.iter().sum::<Duration>())
+                );
+            }
+        }
+        let mut attempts = [Err(std::io::Error::from_raw_os_error(5)), Ok(())].into_iter();
+        replace_snapshot(true, || attempts.next().unwrap(), |_| {}).unwrap();
+        assert_eq!(attempts.len(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn snapshot_replaces_file_after_reader_releases_it() {
+        use std::{os::windows::fs::OpenOptionsExt, thread, time::Duration};
+
+        let directory = temp();
+        let path = directory.join("snapshot");
+        let writer = Writer::acquire(&path).unwrap();
+        writer.commit_bytes(b"old", 4096).unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2)
+            .open(&path)
+            .unwrap();
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(350));
+            drop(held);
+        });
+        let result = writer.commit_bytes(b"new", 4096);
+        release.join().unwrap();
+        result.unwrap();
+        assert_eq!(read_bytes(&path, 4096).unwrap(), b"new\n");
+        drop(writer);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     #[cfg(windows)]
     #[test]
     fn live_writer_keeps_its_lock_sidecar() {
@@ -826,6 +947,7 @@ mod tests {
             .is_err()
         );
         assert_eq!(original, fs::read(&path).unwrap());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         drop(w);
         assert!(Writer::acquire(&path).is_ok());
         fs::remove_dir_all(dir).unwrap();
@@ -888,6 +1010,8 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(error.code, "PACK_DURABILITY");
+        assert!(error.message.contains(&format!("{path:?}")));
+        assert!(error.message.ends_with("injected directory sync failure."));
         assert_eq!(
             read_pack(&path).unwrap().content_digest,
             replacement.content_digest

@@ -912,9 +912,10 @@ pub use session::{
     DelegatedCancellation, Transport, bind_inventory_owner, cancellation_report_fields, dispatch,
     dispatch_inventory, earlier_release_ended, ended_on_unlimited_listing, has_in_flight,
     init_inventory_resumable, init_resumable, inspect_inventory_owner,
-    inspect_inventory_owner_path, inventory_probe, is_resumable, outstanding_probe_id,
-    outstanding_refusal, pause, recover_native_cleanup, resumable_info, resumable_request, resume,
-    resume_inventory, run_native, settle_cancelled, step_resumable, time_limit_passed,
+    inspect_inventory_owner_path, inventory_probe, is_resumable, native_checkpoint_error,
+    native_resume_sign_in_error, outstanding_probe_id, outstanding_refusal, pause,
+    recover_native_cleanup, resumable_info, resumable_request, resume, resume_inventory,
+    run_native, settle_cancelled, step_resumable, time_limit_passed,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2168,11 +2169,41 @@ fn fail_state(
     state: &mut State,
     diagnostic: Diagnostic,
 ) -> Result<StepOutput, Diagnostic> {
+    if let Some(session) = state
+        .session
+        .as_mut()
+        .filter(|s| s.transport == Transport::Native)
+    {
+        session.pause_now()?;
+    }
     state.status = "failed".into();
     state.failure = Some(diagnostic.clone());
     store(writer, state)?;
     Ok(progress(state, "failed", vec![], false, vec![diagnostic]))
 }
+
+fn fail_activation_read(
+    writer: &storage::Writer,
+    state: &mut State,
+    mut diagnostic: Diagnostic,
+) -> Result<StepOutput, Diagnostic> {
+    if diagnostic.code == "LOCAL_IO"
+        && state
+            .session
+            .as_ref()
+            .is_some_and(|s| s.transport == Transport::Native)
+    {
+        if !diagnostic.message.contains(&format!("{:?}", state.pack)) {
+            diagnostic.message = format!(
+                "Cannot read starting pack {:?}. {}",
+                state.pack, diagnostic.message
+            );
+        }
+        return Err(diagnostic);
+    }
+    fail_state(writer, state, diagnostic)
+}
+
 fn activate(
     writer: &storage::Writer,
     state: &mut State,
@@ -2200,12 +2231,12 @@ fn activate(
     };
     let old = match pack_writer.existing() {
         Ok(old) => old,
-        Err(d) => return fail_state(writer, state, d),
+        Err(d) => return fail_activation_read(writer, state, d),
     };
     if state.session.is_some()
         && let Err(d) = session::ensure_predecessor(state)
     {
-        return fail_state(writer, state, d);
+        return fail_activation_read(writer, state, d);
     }
     if old
         .as_ref()
@@ -2410,12 +2441,12 @@ pub(crate) fn activate_no_change(
     };
     let old = match pack_writer.existing() {
         Ok(old) => old,
-        Err(d) => return fail_state(writer, state, d),
+        Err(d) => return fail_activation_read(writer, state, d),
     };
     if state.session.is_some()
         && let Err(d) = session::ensure_predecessor(state)
     {
-        return fail_state(writer, state, d);
+        return fail_activation_read(writer, state, d);
     }
     if old
         .as_ref()
@@ -2590,7 +2621,15 @@ fn visible_target(state: &State) -> bool {
             .is_some_and(|bytes| sha256_hex(&bytes) == intent.pack_sha256)
     })
 }
-fn activation_blocked(state: &State, diagnostic: Diagnostic) -> StepOutput {
+fn activation_blocked(state: &State, mut diagnostic: Diagnostic) -> StepOutput {
+    if state
+        .session
+        .as_ref()
+        .is_some_and(|s| s.transport == Transport::Native)
+        && session::checkpoint_write_failed(&diagnostic)
+    {
+        session::add_native_resume_advice(&mut diagnostic);
+    }
     progress(
         state,
         "activation-blocked",
@@ -3099,6 +3138,787 @@ mod recovery_tests {
             let _ = fs::remove_dir_all(&self.directory);
         }
     }
+
+    struct SaveFaultBackend<'a> {
+        state: &'a Path,
+        starts: Vec<String>,
+        stopped: Vec<String>,
+        fault_at: &'static str,
+        failed_saves: usize,
+        failed_stops: usize,
+        clock: Option<Instant>,
+        phase_asked: std::cell::Cell<usize>,
+    }
+
+    impl SearchBackend for SaveFaultBackend<'_> {
+        fn start(
+            &mut self,
+            _: &str,
+            query: &str,
+            _: &str,
+            _: &str,
+            _: Instant,
+        ) -> Result<String, Diagnostic> {
+            if !self.starts.is_empty() {
+                assert_eq!(
+                    self.stopped.last().unwrap(),
+                    &format!("synthetic-job-{}", self.starts.len())
+                );
+            }
+            if self.starts.len() == 1 && self.fault_at.starts_with("no-start") {
+                if self.fault_at == "no-start" {
+                    storage::inject_snapshot_write_failure(self.state, self.failed_saves);
+                }
+                return Err(Diagnostic::error(
+                    "AUTH_REJECTED",
+                    "Synthetic preflight refusal.",
+                ));
+            }
+            self.starts.push(query.into());
+            if self.fault_at == "provider-error" {
+                return Err(Diagnostic::error("LOCAL_IO", "Cannot read search input."));
+            }
+            if self.starts.len() == 2 && self.fault_at == "start" {
+                storage::inject_snapshot_write_failure(self.state, self.failed_saves);
+            }
+            Ok(format!("synthetic-job-{}", self.starts.len()))
+        }
+
+        fn poll(&mut self, _: &str, _: &str, _: Instant) -> Result<Value, Diagnostic> {
+            if self.fault_at == "scout" {
+                return Ok(
+                    json!({"done":true,"cancelled":false,"metaData":{},"events":[{"#repo":"example_a","#type":"events","events":10}]}),
+                );
+            }
+            if self.starts.len() == 2 && self.fault_at == "answer" {
+                storage::inject_snapshot_write_failure(self.state, self.failed_saves);
+            }
+            Ok(json!({"done":true,"cancelled":false,"metaData":{},"events":[{"events":10}]}))
+        }
+
+        fn stop(&mut self, _: &str, job: &str, _: Instant) -> Result<(), Diagnostic> {
+            self.stopped.push(job.into());
+            if job == "synthetic-job-2" && matches!(self.fault_at, "stop" | "stop-failed") {
+                storage::inject_snapshot_write_failure(self.state, self.failed_saves);
+            }
+            if job == "synthetic-job-2" && self.fault_at == "stop-failed" {
+                return Err(Diagnostic::error("STOP_DENIED", "Synthetic failure."));
+            }
+            if job == "synthetic-job-2" && self.failed_stops > 0 {
+                self.failed_stops -= 1;
+                return Err(Diagnostic::error("HTTP_TRANSPORT", "Synthetic failure."));
+            }
+            Ok(())
+        }
+
+        fn start_dispatch_phase(&self) -> Option<crate::network::DispatchPhase> {
+            // The second question comes after the start returned, for its receipt.
+            self.phase_asked.set(self.phase_asked.get() + 1);
+            if self.fault_at == "no-start-receipt" && self.phase_asked.get() == 2 {
+                storage::inject_snapshot_write_failure(self.state, self.failed_saves);
+            }
+            None
+        }
+
+        fn cleanup_now(&self) -> Instant {
+            self.clock.unwrap_or_else(Instant::now)
+        }
+
+        fn wait_for_cleanup_retry(
+            &mut self,
+            delay: Duration,
+            _: Instant,
+        ) -> Result<(), Diagnostic> {
+            self.clock = Some(self.cleanup_now() + delay);
+            Ok(())
+        }
+
+        fn observed_at(&self, job: &str) -> Option<String> {
+            #[cfg(unix)]
+            if job == "synthetic-job-1" && self.fault_at == "predecessor" {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(
+                    self.state.with_file_name("pack.json"),
+                    fs::Permissions::from_mode(0o000),
+                )
+                .unwrap();
+            }
+            if job == "synthetic-job-2" && self.fault_at == "capture" {
+                storage::inject_snapshot_write_failure(self.state, self.failed_saves);
+            }
+            #[cfg(unix)]
+            if job == "synthetic-job-2" && self.fault_at == "unreadable" {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(self.state, fs::Permissions::from_mode(0o000)).unwrap();
+                storage::inject_snapshot_write_failure(self.state, self.failed_saves);
+            }
+            if job == "synthetic-job-2" && self.fault_at == "directory-sync" {
+                storage::inject_snapshot_fault(self.state, "directory-sync");
+            }
+            None
+        }
+    }
+
+    #[test]
+    fn native_snapshot_write_failure_keeps_saved_answers_resumable() {
+        for (fault_at, failed_saves, failed_stops, answered, repeat_second) in [
+            ("capture", 1, 0, 2, false),
+            ("capture", 2, 0, 1, false),
+            ("stop", 1, 0, 2, false),
+            ("stop", 2, 0, 1, false),
+            ("start", 1, 0, 1, true),
+            ("start", 1, 2, 1, true),
+            ("directory-sync", 0, 0, 2, false),
+            ("stop-failed", 2, 0, 1, false),
+            ("answer", 2, 0, 2, false),
+            ("start", 4, 0, 1, true),
+            ("start", 1000, 0, 1, true),
+        ] {
+            let run = empty_run();
+            init_resumable(
+                snapshot_test_request(),
+                &run.state,
+                &run.pack,
+                &run.receipt,
+                Transport::Native,
+            )
+            .unwrap();
+            let mut backend = SaveFaultBackend {
+                state: &run.state,
+                starts: vec![],
+                stopped: vec![],
+                fault_at,
+                failed_saves,
+                failed_stops,
+                clock: Some(Instant::now()),
+                phase_asked: Default::default(),
+            };
+            let output = run_native(&run.state, &mut backend).unwrap();
+            storage::inject_snapshot_write_failure(&run.state, 0);
+            eprintln!(
+                "{fault_at}/{failed_saves}: exit {} {}",
+                output.exit_code(),
+                json!(output)
+            );
+            assert_eq!(output.exit_code(), 3);
+            let unsaved_start = fault_at == "start" && failed_saves == 1000;
+            let cleanup_pending = matches!(fault_at, "capture" | "stop" | "stop-failed")
+                && failed_saves == 2
+                || unsaved_start;
+            assert_eq!(
+                output.status,
+                if cleanup_pending {
+                    "cleanup-pending"
+                } else {
+                    "paused"
+                }
+            );
+            assert_eq!(output.answered, answered);
+            let diagnostic = &output.diagnostics[0];
+            let reason = if fault_at == "directory-sync" {
+                "injected interruption"
+            } else {
+                "os error 5"
+            };
+            assert_eq!(
+                diagnostic.code,
+                if fault_at == "directory-sync" {
+                    "PACK_DURABILITY"
+                } else {
+                    "LOCAL_IO"
+                }
+            );
+            assert!(
+                diagnostic.message.contains("state.json") && diagnostic.message.contains(reason),
+                "{diagnostic:?}"
+            );
+            if unsaved_start {
+                assert_eq!(output.diagnostics.len(), 1);
+                assert!(
+                    diagnostic.message.contains("synthetic-job-2")
+                        && diagnostic.message.contains("confirmed")
+                        && diagnostic.message.contains("--settle-native")
+                );
+                assert!(!diagnostic.message.contains("--resume"));
+            } else {
+                assert!(diagnostic.message.contains("--resume"));
+            }
+            if fault_at == "stop-failed" {
+                assert!(diagnostic.message.contains("STOP_DENIED"), "{diagnostic:?}");
+            }
+            let saved = inspect_state(&run.state).unwrap();
+            assert_ne!(saved.status, "failed");
+            assert_eq!(has_in_flight(&saved), cleanup_pending);
+            assert_eq!(backend.stopped[0], "synthetic-job-1");
+            assert_eq!(
+                backend.stopped[1..],
+                vec!["synthetic-job-2"; 1 + failed_stops]
+            );
+            if unsaved_start {
+                assert_eq!(
+                    resume(&run.state).unwrap_err().code,
+                    "DISCOVERY_CLEANUP_PENDING"
+                );
+                continue;
+            }
+            if cleanup_pending {
+                assert_eq!(
+                    resume(&run.state).unwrap_err().code,
+                    "DISCOVERY_CLEANUP_PENDING"
+                );
+                backend.fault_at = "";
+                assert_eq!(
+                    recover_native_cleanup(&run.state, &mut backend)
+                        .unwrap()
+                        .status,
+                    "paused"
+                );
+                assert_eq!(backend.stopped.last().unwrap(), "synthetic-job-2");
+            }
+            resume(&run.state).unwrap();
+            let output = run_native(&run.state, &mut backend).unwrap();
+            assert_eq!(output.status, "complete");
+            assert_eq!(output.answered, 3);
+            assert_eq!(backend.starts.len(), if repeat_second { 4 } else { 3 });
+            assert!(
+                backend.starts[1..]
+                    .iter()
+                    .all(|query| query != &backend.starts[0])
+            );
+            if repeat_second {
+                assert_eq!(backend.starts[1], backend.starts[2]);
+            }
+        }
+    }
+
+    fn snapshot_test_request() -> DiscoverRequest {
+        serde_json::from_value(json!({
+            "schema_version": 1,
+            "environment": {"cloud": "us1", "tenant": "0".repeat(32), "view": "search-all"},
+            "start": "2026-01-01T00:00:00Z",
+            "end": "2026-01-01T01:00:00Z",
+            "sources": [{"repo": "example_a"}, {"repo": "example_b"}, {"repo": "example_c"}],
+            "depth": "sources-only",
+            "max_queries": 6,
+            "max_seconds": 120
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn blocked_native_snapshot_recovers_a_nonstart_without_terminal_evidence() {
+        for (fault_at, failed_saves, status) in [
+            ("no-start", 6, "paused"),
+            ("no-start", 1000, "cleanup-pending"),
+            ("no-start-receipt", 6, "paused"),
+            ("no-start-receipt", 1000, "cleanup-pending"),
+        ] {
+            let run = empty_run();
+            init_resumable(
+                snapshot_test_request(),
+                &run.state,
+                &run.pack,
+                &run.receipt,
+                Transport::Native,
+            )
+            .unwrap();
+            let started = Instant::now();
+            let mut backend = SaveFaultBackend {
+                state: &run.state,
+                starts: vec![],
+                stopped: vec![],
+                fault_at,
+                failed_saves,
+                failed_stops: 0,
+                clock: Some(started),
+                phase_asked: Default::default(),
+            };
+            let paused = run_native(&run.state, &mut backend).unwrap();
+            storage::inject_snapshot_write_failure(&run.state, 0);
+            assert_eq!(
+                (paused.exit_code(), paused.status, paused.answered),
+                (3, status, 1)
+            );
+            assert_eq!(backend.starts.len(), 1);
+            let message = &paused.diagnostics[0].message;
+            if status == "cleanup-pending" {
+                assert_eq!(backend.cleanup_now() - started, Duration::from_secs(120));
+                assert!(
+                    message.contains("No search was sent") && message.contains("--settle-native")
+                );
+                assert!(!message.contains("--resume"));
+            } else {
+                assert!(message.contains("--resume"));
+                assert!(!has_in_flight(&inspect_state(&run.state).unwrap()));
+                backend.fault_at = "";
+                resume(&run.state).unwrap();
+                assert_eq!(
+                    run_native(&run.state, &mut backend).unwrap().status,
+                    "complete"
+                );
+                assert_eq!(backend.starts.len(), 3);
+            }
+        }
+    }
+
+    /// Somebody sets the clock of its machine at this step.
+    struct ClockBackend {
+        set_at: &'static str,
+        clock: Option<&'static str>,
+        ending: &'static str,
+        starts: usize,
+        stops: usize,
+        asked: std::cell::Cell<bool>,
+    }
+
+    const SET_BACK: Option<&str> = Some("2020-01-01T00:00:00Z");
+
+    impl ClockBackend {
+        fn step(&self, step: &str) {
+            if self.set_at == format!("{step} {}", self.starts) {
+                discovery::WALL_CLOCK.set(self.clock);
+            }
+            assert!(
+                self.ending != format!("killed at {step} {}", self.starts),
+                "Synthetic end of the process."
+            );
+        }
+    }
+
+    impl SearchBackend for ClockBackend {
+        fn start(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Instant,
+        ) -> Result<String, Diagnostic> {
+            self.starts += 1;
+            self.step("start");
+            let code = match self.ending {
+                "paused" => "AUTH_REJECTED",
+                "failed" => "HTTP_START_REJECTED",
+                "cleanup-pending" => "HTTP_START_AMBIGUOUS",
+                _ => "",
+            };
+            if self.starts == 2 && !code.is_empty() {
+                return Err(Diagnostic::error(code, "Synthetic failure."));
+            }
+            Ok(format!("synthetic-job-{}", self.starts))
+        }
+
+        fn poll(&mut self, _: &str, _: &str, _: Instant) -> Result<Value, Diagnostic> {
+            self.step("poll");
+            Ok(json!({"done":true,"cancelled":false,"metaData":{},"events":[{"events":10}]}))
+        }
+
+        fn stop(&mut self, _: &str, _: &str, _: Instant) -> Result<(), Diagnostic> {
+            self.stops += 1;
+            self.step("stop");
+            if self.stops == 2 {
+                return Err(Diagnostic::error("HTTP_TRANSPORT", "Synthetic failure."));
+            }
+            Ok(())
+        }
+
+        fn wait_for_cleanup_retry(&mut self, _: Duration, _: Instant) -> Result<(), Diagnostic> {
+            Ok(())
+        }
+
+        fn start_dispatch_phase(&self) -> Option<crate::network::DispatchPhase> {
+            // The last question about a failed start comes when its end has a time.
+            self.step(if self.asked.replace(true) {
+                "receipt"
+            } else {
+                "failure"
+            });
+            None
+        }
+
+        fn observed_at(&self, _: &str) -> Option<String> {
+            self.step("observed");
+            None
+        }
+    }
+
+    #[test]
+    fn a_native_run_goes_on_when_the_clock_is_set_back() {
+        let refused = ["paused", "failed", "cleanup-pending"];
+        let started = ["killed at poll 2", "killed at stop 2", "complete"];
+        for (set_back_at, endings) in [
+            ("observed 1", [refused, started].concat()),
+            ("start 2", [refused, started].concat()),
+            ("receipt 2", refused.to_vec()),
+            ("poll 2", started.to_vec()),
+            ("stop 2", started[1..].to_vec()),
+            ("observed 2", started[2..].to_vec()),
+        ] {
+            for ending in endings {
+                let run = empty_run();
+                init_resumable(
+                    snapshot_test_request(),
+                    &run.state,
+                    &run.pack,
+                    &run.receipt,
+                    Transport::Native,
+                )
+                .unwrap();
+                let mut backend = ClockBackend {
+                    set_at: set_back_at,
+                    clock: SET_BACK,
+                    ending,
+                    starts: 0,
+                    stops: 0,
+                    asked: Default::default(),
+                };
+                let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_native(&run.state, &mut backend)
+                }));
+                let case = format!("{set_back_at}, {ending}");
+                let every_time_is_in_order = || {
+                    let saved: State =
+                        serde_json::from_slice(&fs::read(&run.state).unwrap()).unwrap();
+                    session::validate_offline(&saved, env!("CARGO_PKG_VERSION")).expect(&case);
+                };
+                let killed = output.is_err();
+                if !killed {
+                    assert_eq!(output.unwrap().expect(&case).status, ending, "{case}");
+                    every_time_is_in_order();
+                }
+                assert_eq!(killed, ending.starts_with("killed"), "{case}");
+                assert_eq!(discovery::WALL_CLOCK.get(), SET_BACK, "{case}");
+
+                // The next process reads the same file and goes on, while the clock is still behind.
+                let [right, behind] = [None, SET_BACK].map(|clock| {
+                    discovery::WALL_CLOCK.set(clock);
+                    native_cleanup_status(&run.state).expect(&case)
+                });
+                assert_eq!(behind, right, "{case}");
+                backend.ending = "complete";
+                if killed {
+                    recover_native_cleanup(&run.state, &mut backend).expect(&case);
+                } else if ending == "cleanup-pending" {
+                    settle_as_not_started(&run).expect(&case);
+                }
+                every_time_is_in_order();
+                if ending != "failed" {
+                    resume(&run.state).expect(&case);
+                    let output = run_native(&run.state, &mut backend).expect(&case);
+                    assert_eq!((output.status, output.answered), ("complete", 3), "{case}");
+                    every_time_is_in_order();
+                }
+                discovery::WALL_CLOCK.set(None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_settlement_can_be_read_when_the_clock_is_set_back_afterwards() {
+        let run = empty_run();
+        init_resumable(
+            snapshot_test_request(),
+            &run.state,
+            &run.pack,
+            &run.receipt,
+            Transport::Native,
+        )
+        .unwrap();
+        let mut backend = ClockBackend {
+            set_at: "",
+            clock: None,
+            ending: "cleanup-pending",
+            starts: 0,
+            stops: 0,
+            asked: Default::default(),
+        };
+        run_native(&run.state, &mut backend).unwrap();
+        settle_as_not_started(&run).unwrap();
+        discovery::WALL_CLOCK.set(SET_BACK);
+        backend.ending = "complete";
+        resume(&run.state).unwrap();
+        assert_eq!(
+            run_native(&run.state, &mut backend).unwrap().status,
+            "complete"
+        );
+        discovery::WALL_CLOCK.set(None);
+    }
+
+    #[test]
+    fn a_lookup_record_knows_the_used_time_when_the_clock_is_set_back() {
+        let run = empty_run();
+        discovery::WALL_CLOCK.set(Some("2026-02-01T00:00:00Z"));
+        init_resumable(
+            snapshot_test_request(),
+            &run.state,
+            &run.pack,
+            &run.receipt,
+            Transport::Native,
+        )
+        .unwrap();
+        // The second start fails 119 of 120 seconds later. That leaves no time for another search.
+        let mut backend = ClockBackend {
+            set_at: "start 2",
+            clock: Some("2026-02-01T00:01:59Z"),
+            ending: "cleanup-pending",
+            starts: 0,
+            stops: 0,
+            asked: Default::default(),
+        };
+        run_native(&run.state, &mut backend).unwrap();
+        let [right, behind] =
+            [("right", backend.clock), ("behind", SET_BACK)].map(|(name, clock)| {
+                discovery::WALL_CLOCK.set(clock);
+                let lookup = run.directory.join(name);
+                write_native_lookup(&run.state, &lookup).unwrap();
+                fs::read_to_string(lookup).unwrap()
+            });
+        discovery::WALL_CLOCK.set(None);
+        assert!(right.contains("the original active-time budget has expired"));
+        assert_eq!(behind, right);
+    }
+
+    #[test]
+    fn a_relay_run_is_read_with_the_wall_clock_alone() {
+        let run = empty_run();
+        init_resumable(
+            snapshot_test_request(),
+            &run.state,
+            &run.pack,
+            &run.receipt,
+            Transport::Mcp,
+        )
+        .unwrap();
+        discovery::WALL_CLOCK.set(SET_BACK);
+        let behind = inspect_state(&run.state).err().map(|refusal| refusal.code);
+        discovery::WALL_CLOCK.set(None);
+        assert_eq!(behind.as_deref(), Some("MCP_STATE_TAMPERED"));
+        assert!(inspect_state(&run.state).is_ok());
+    }
+
+    /// Settle the open search with a record that the provider never started it.
+    fn settle_as_not_started(run: &Run) -> Result<StepOutput, Diagnostic> {
+        let lookup = run.directory.join("lookup.json");
+        write_native_lookup(&run.state, &lookup)?;
+        let lookup: Value = serde_json::from_slice(&fs::read(lookup).unwrap()).unwrap();
+        let mut evidence = lookup["settlement_binding"].clone();
+        let at = &lookup["dispatch_ended_at"];
+        evidence["settlement_kind"] = json!("not-started");
+        evidence["provider_correlation"] = json!({
+            "kind": "request-trace-id",
+            "correlation_id": "synthetic-trace",
+            "observed_at": at,
+            "repository": evidence["repository"],
+            "query_sha256": evidence["query_sha256"],
+            "start": evidence["start"],
+            "end": evidence["end"],
+        });
+        evidence["terminal_record"] = json!({
+            "source": "provider-rejection-record",
+            "http_status": 429,
+            "terminal_state": "rejected",
+            "recorded_at": at,
+            "provider_record_sha256": "0".repeat(64),
+            "summary": "Synthetic record of a rejected start.",
+        });
+        let file = run.directory.join("evidence.json");
+        fs::write(&file, evidence.to_string()).unwrap();
+        settle_native(&run.state, &file)
+    }
+
+    #[test]
+    fn blocked_native_activation_reuses_saved_answers_for_maps_and_scouts() {
+        for scout in [false, true] {
+            let run = empty_run();
+            let mut request = snapshot_test_request();
+            if scout {
+                request.sources.clear();
+                request.census = true;
+                request.scout_only = true;
+                request.scout_repository = Some("search-all".into());
+                request.max_queries = 1;
+            }
+            init_resumable(
+                request,
+                &run.state,
+                &run.pack,
+                &run.receipt,
+                Transport::Native,
+            )
+            .unwrap();
+            let pack_writer = storage::Writer::acquire(&run.pack).unwrap();
+            let mut backend = SaveFaultBackend {
+                state: &run.state,
+                starts: vec![],
+                stopped: vec![],
+                fault_at: if scout { "scout" } else { "" },
+                failed_saves: 0,
+                failed_stops: 0,
+                clock: None,
+                phase_asked: Default::default(),
+            };
+            let first = run_native(&run.state, &mut backend).unwrap();
+            assert_eq!(first.status, "activation-blocked", "{first:?}");
+            let starts = backend.starts.len();
+            drop(pack_writer);
+            storage::inject_snapshot_write_failure(&run.state, 1);
+            let blocked = run_native(&run.state, &mut backend).unwrap();
+            assert_eq!(
+                (blocked.exit_code(), blocked.status, blocked.answered),
+                (3, "activation-blocked", starts)
+            );
+            assert!(blocked.diagnostics[0].message.contains("--resume"));
+            let complete = run_native(&run.state, &mut backend).unwrap();
+            assert_eq!(complete.exit_code(), 0);
+            assert_eq!(backend.starts.len(), starts);
+            assert!(run.receipt.exists());
+            assert_eq!(run.pack.exists(), !scout);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_checkpoint_pauses_when_the_starting_pack_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let run = empty_run();
+        let request = snapshot_test_request();
+        let pack = Pack::new(
+            request.environment.clone(),
+            "2026-01-01T00:00:00Z".into(),
+            Default::default(),
+        )
+        .unwrap();
+        storage::Writer::acquire(&run.pack)
+            .unwrap()
+            .commit(&pack)
+            .unwrap();
+        fs::set_permissions(&run.pack, fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = fs::File::open(&run.pack).is_err();
+        fs::set_permissions(&run.pack, fs::Permissions::from_mode(0o600)).unwrap();
+        if !denied {
+            return;
+        }
+        init_resumable(
+            request,
+            &run.state,
+            &run.pack,
+            &run.receipt,
+            Transport::Native,
+        )
+        .unwrap();
+        let mut backend = SaveFaultBackend {
+            state: &run.state,
+            starts: vec![],
+            stopped: vec![],
+            fault_at: "predecessor",
+            failed_saves: 0,
+            failed_stops: 0,
+            clock: None,
+            phase_asked: Default::default(),
+        };
+        let paused = run_native(&run.state, &mut backend);
+        fs::set_permissions(&run.pack, fs::Permissions::from_mode(0o600)).unwrap();
+        let paused = paused.unwrap();
+        assert_eq!(
+            (paused.exit_code(), paused.status, paused.answered),
+            (3, "paused", 1)
+        );
+        let message = &paused.diagnostics[0].message;
+        assert!(
+            message.contains("pack.json") && message.contains("--resume"),
+            "{message}"
+        );
+        backend.fault_at = "";
+        resume(&run.state).unwrap();
+        assert_eq!(
+            run_native(&run.state, &mut backend).unwrap().status,
+            "complete"
+        );
+        assert_eq!(backend.starts.len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_checkpoint_that_cannot_be_read_does_not_ask_for_a_settlement_of_a_known_job() {
+        use std::os::unix::fs::PermissionsExt;
+        let run = empty_run();
+        init_resumable(
+            snapshot_test_request(),
+            &run.state,
+            &run.pack,
+            &run.receipt,
+            Transport::Native,
+        )
+        .unwrap();
+        let mut backend = SaveFaultBackend {
+            state: &run.state,
+            starts: vec![],
+            stopped: vec![],
+            fault_at: "unreadable",
+            failed_saves: 1000,
+            failed_stops: 0,
+            clock: None,
+            phase_asked: Default::default(),
+        };
+        let blocked = run_native(&run.state, &mut backend).unwrap();
+        storage::inject_snapshot_write_failure(&run.state, 0);
+        let denied = fs::File::open(&run.state).is_err();
+        fs::set_permissions(&run.state, fs::Permissions::from_mode(0o600)).unwrap();
+        if !denied {
+            return;
+        }
+        let message = &blocked.diagnostics[0].message;
+        assert!(message.contains("--resume"), "{message}");
+        assert!(!message.contains("--settle-native"), "{message}");
+        backend.fault_at = "";
+        recover_native_cleanup(&run.state, &mut backend).unwrap();
+        resume(&run.state).unwrap();
+        assert_eq!(
+            run_native(&run.state, &mut backend).unwrap().status,
+            "complete"
+        );
+    }
+
+    #[test]
+    fn native_snapshot_write_failure_discards_only_an_unsent_reservation() {
+        let run = empty_run();
+        init_resumable(
+            snapshot_test_request(),
+            &run.state,
+            &run.pack,
+            &run.receipt,
+            Transport::Native,
+        )
+        .unwrap();
+        let mut backend = SaveFaultBackend {
+            state: &run.state,
+            starts: vec![],
+            stopped: vec![],
+            fault_at: "",
+            failed_saves: 0,
+            failed_stops: 0,
+            clock: None,
+            phase_asked: Default::default(),
+        };
+        for _ in 0..3 {
+            storage::inject_snapshot_write_failure(&run.state, 1);
+            let paused = run_native(&run.state, &mut backend).unwrap();
+            assert_eq!(paused.status, "paused");
+            assert_eq!(paused.cost.searches.used, 0);
+            assert!(backend.starts.is_empty());
+            let saved: Value =
+                serde_json::from_slice(&storage::read_bytes(&run.state, MAX_PACK_BYTES).unwrap())
+                    .unwrap();
+            assert_eq!(saved["session"]["periods"].as_array().unwrap().len(), 1);
+            resume(&run.state).unwrap();
+        }
+        backend.fault_at = "provider-error";
+        let failed = run_native(&run.state, &mut backend).unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(failed.terminal_failure);
+        assert_eq!(failed.diagnostics[0].code, "LOCAL_IO");
+    }
+
     fn fixture(probe: &Value) -> &'static str {
         match (probe["kind"].as_str().unwrap(), probe["field"].as_str()) {
             ("volume", _) => include_str!("../examples/mcp/count.json"),

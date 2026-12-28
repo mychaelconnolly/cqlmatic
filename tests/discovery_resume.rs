@@ -196,8 +196,8 @@ impl SearchBackend for Fake {
         }
         if self.fail_cleanup || self.fail_stop_job.as_deref() == Some(job) {
             return Err(Diagnostic::error(
-                "HTTP_TRANSPORT",
-                "Synthetic failed cleanup",
+                "STOP_DENIED",
+                "Synthetic deletion refusal",
             ));
         }
         if self.cancel_after == Some(self.stops) {
@@ -267,7 +267,7 @@ fn released(saved: &mut Value, producer: &str) {
 
 #[test]
 fn native_resume_preserves_origin_and_accepted_captures_without_remote_replay() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let interrupted = Run::new(Transport::Native, 4);
     let mut backend = Fake::for_run(&interrupted);
@@ -329,9 +329,67 @@ fn native_resume_preserves_origin_and_accepted_captures_without_remote_replay() 
     assert_eq!(backend.starts.len(), 2);
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn relay_cli_retries_the_saved_answer_after_a_write_failure() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let run = Run::new(Transport::Mcp, 4);
+    let id = run.probe();
+    mcp::dispatch(&run.state, &id).unwrap();
+    let answer = run.directory.join("answer.json");
+    fs::write(&answer, br#"{"result":[{"events":10}]}"#).unwrap();
+    let profile = run.directory.join("profile");
+    fs::create_dir(&profile).unwrap();
+    let submit = || {
+        cli_support::command_in(&profile)
+            .args(["env", "discover", "--mcp", "--state"])
+            .arg(&run.state)
+            .arg("--answer")
+            .arg(format!("{id}={}", answer.display()))
+            .output()
+            .unwrap()
+    };
+    let before = fs::read(&run.state).unwrap();
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&run.directory, fs::Permissions::from_mode(0o500)).unwrap();
+        if fs::write(run.directory.join("probe.tmp"), []).is_ok() {
+            fs::set_permissions(&run.directory, fs::Permissions::from_mode(0o700)).unwrap();
+            eprintln!("skipped: this account can write a directory without write permission");
+            return;
+        }
+    }
+    #[cfg(windows)]
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2)
+            .open(&run.state)
+            .unwrap()
+    };
+    let blocked = submit();
+    #[cfg(unix)]
+    fs::set_permissions(&run.directory, fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(windows)]
+    drop(held);
+    let error: Value = serde_json::from_slice(&blocked.stderr).unwrap();
+    assert_eq!(blocked.status.code(), Some(2), "{error}");
+    assert_eq!(error["code"], "LOCAL_IO");
+    assert_eq!(fs::read(&run.state).unwrap(), before);
+    let retried = submit();
+    assert_eq!(retried.status.code(), Some(3));
+    let output: Value = serde_json::from_slice(&retried.stdout).unwrap();
+    assert_eq!(output["answered"], 1);
+    assert_eq!(output["cost"]["searches"]["used"], 1);
+}
+
 #[test]
 fn full_native_measurement_graph_resumes_without_reissuing_accepted_probes() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let (run, mut backend) = full_native_fixture(false);
     backend.cancel_after = Some(4);
@@ -361,7 +419,7 @@ fn full_native_measurement_graph_resumes_without_reissuing_accepted_probes() {
 
 #[test]
 fn native_cancel_before_and_during_probe_charges_only_real_attempts() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     let run = Run::new(Transport::Native, 3);
     let mut backend = Fake::for_run(&run);
     network::CANCELLED.store(true, Ordering::Relaxed);
@@ -400,7 +458,7 @@ fn native_cancel_before_and_during_probe_charges_only_real_attempts() {
 
 #[test]
 fn uncertain_start_and_unconfirmed_cleanup_block_automatic_retry() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Native, 4);
     let mut backend = Fake::for_run(&run);
@@ -436,7 +494,7 @@ fn uncertain_start_and_unconfirmed_cleanup_block_automatic_retry() {
 
 #[test]
 fn interrupted_native_owner_requires_exact_known_job_cleanup_before_retry() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Native, 3);
     let mut backend = Fake::for_run(&run);
@@ -474,7 +532,7 @@ fn interrupted_native_owner_requires_exact_known_job_cleanup_before_retry() {
 
 #[test]
 fn mcp_pause_waits_for_exact_dispatched_result_and_never_activates_partial_pack() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Mcp, 2);
     let id = run.probe();
@@ -498,7 +556,7 @@ fn mcp_pause_waits_for_exact_dispatched_result_and_never_activates_partial_pack(
 
 #[test]
 fn delegated_cancel_proof_is_attempt_bound_and_retries_consume_budget() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Mcp, 2);
     let id = run.probe();
@@ -529,7 +587,7 @@ fn delegated_cancel_proof_is_attempt_bound_and_retries_consume_budget() {
 
 #[test]
 fn inventory_association_preserves_legacy_captures_and_requires_the_held_owner() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Mcp, 4);
     let first = run.probe();
@@ -612,7 +670,7 @@ fn inventory_association_preserves_legacy_captures_and_requires_the_held_owner()
 
 #[test]
 fn native_checkpoints_cannot_be_associated_with_inventory() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Native, 2);
     let owner = storage::Writer::acquire(&run.directory.join("inventory.json")).unwrap();
@@ -633,7 +691,7 @@ fn native_checkpoints_cannot_be_associated_with_inventory() {
 
 #[test]
 fn nonresumable_inventory_actions_require_original_recovery_workflow() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Mcp, 2);
     let request = mcp::resumable_request(&run.state).unwrap();
@@ -660,7 +718,7 @@ fn nonresumable_inventory_actions_require_original_recovery_workflow() {
 
 #[test]
 fn request_mutations_fail_closed() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Mcp, 3);
     mcp::pause(&run.state).unwrap();
@@ -672,7 +730,7 @@ fn request_mutations_fail_closed() {
 
 #[test]
 fn independent_cancel_does_not_signal_or_modify_an_owned_checkpoint() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Native, 3);
     let before = fs::read(&run.state).unwrap();
@@ -685,7 +743,7 @@ fn independent_cancel_does_not_signal_or_modify_an_owned_checkpoint() {
 
 #[test]
 fn native_job_ids_are_not_used_as_probe_cache_keys() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Native, 2);
     let mut backend = Fake::for_run(&run);
@@ -714,7 +772,7 @@ fn replace_starting_pack(run: &Run) {
 
 #[test]
 fn changed_pack_does_not_prevent_known_job_cleanup_or_allow_resume() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Native, 3);
     let mut backend = Fake::for_run(&run);
@@ -740,7 +798,7 @@ fn changed_pack_does_not_prevent_known_job_cleanup_or_allow_resume() {
 
 #[test]
 fn changed_pack_keeps_the_host_capture_but_blocks_further_searches() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Mcp, 3);
     let id = run.probe();
@@ -773,7 +831,7 @@ fn cancellation_proof(run: &Run, id: &str) -> PathBuf {
 
 #[test]
 fn cancelled_mcp_attempt_requires_its_exact_saved_terminal_proof() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Mcp, 3);
     let id = run.probe();
@@ -848,7 +906,7 @@ fn cancelled_mcp_attempt_requires_its_exact_saved_terminal_proof() {
 
 #[test]
 fn hosted_attempt_outcomes_match_their_transport_lifecycle() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Mcp, 3);
     let id = run.probe();
@@ -873,7 +931,7 @@ fn hosted_attempt_outcomes_match_their_transport_lifecycle() {
 
 #[test]
 fn earlier_mcp_cancellation_cannot_lose_its_terminal_proof() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Mcp, 4);
     let id = run.probe();
@@ -943,7 +1001,7 @@ fn reject_duplicate_success(run: &Run, edited: &Value) {
 
 #[test]
 fn earlier_mcp_attempt_cannot_borrow_a_retry_answer() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = completed_mcp_retry(1);
     let mut edited = run.saved();
@@ -954,7 +1012,7 @@ fn earlier_mcp_attempt_cannot_borrow_a_retry_answer() {
 
 #[test]
 fn later_mcp_attempt_cannot_borrow_an_accepted_answer() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = completed_mcp_retry(0);
     let mut edited = run.saved();
@@ -968,7 +1026,7 @@ fn later_mcp_attempt_cannot_borrow_an_accepted_answer() {
 
 #[test]
 fn three_mcp_attempts_keep_their_own_termination_proofs() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = completed_mcp_retry(2);
     let accepted = run.saved();
@@ -986,7 +1044,7 @@ fn three_mcp_attempts_keep_their_own_termination_proofs() {
 
 #[test]
 fn native_attempts_cannot_share_an_accepted_capture() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     for cancellations in [1, 2] {
         let run = Run::new(Transport::Native, 6);
@@ -1040,7 +1098,7 @@ fn native_attempts_cannot_share_an_accepted_capture() {
 
 #[test]
 fn earlier_native_cancellation_without_receipt_remains_uncertain() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Native, 4);
     let mut backend = Fake::for_run(&run);
@@ -1093,8 +1151,8 @@ fn earlier_native_cancellation_without_receipt_remains_uncertain() {
 }
 
 #[test]
-fn recovering_an_earlier_attempt_keeps_time_running_until_all_jobs_settle() {
-    let _lock = SIGNAL.lock().unwrap();
+fn recovering_an_earlier_attempt_closes_the_clock_between_cleanup_calls() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let (run, mut backend, saved) = native_cleanup_history(2);
     backend.fail_stop_job = Some("native-job-1".into());
@@ -1105,8 +1163,20 @@ fn recovering_an_earlier_attempt_keeps_time_running_until_all_jobs_settle() {
         "cleanup-pending"
     );
     assert_eq!(backend.stopped_jobs, ["native-job-1", "native-job-2"]);
-    let remaining = run.saved();
-    assert_eq!(remaining["session"]["periods"], saved["session"]["periods"]);
+    let mut remaining = run.saved();
+    let periods = remaining["session"]["periods"].as_array().unwrap();
+    assert_eq!(
+        periods.len(),
+        saved["session"]["periods"].as_array().unwrap().len()
+    );
+    assert!(periods.iter().all(|period| period["end"].is_string()));
+    let failure = remaining["session"]["attempts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("cleanup")
+        .unwrap();
+    assert_eq!(failure["tries"], 1);
+    assert_eq!(failure["last_failure"]["code"], "STOP_DENIED");
     assert_eq!(
         remaining["session"]["attempts"][0],
         saved["session"]["attempts"][0]
@@ -1188,7 +1258,7 @@ fn native_cleanup_history(attempts: usize) -> (Run, Fake, Value) {
 
 #[test]
 fn native_cleanup_reaches_known_jobs_after_jobless_uncertainty() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     for attempts in [2, 3] {
         let (run, mut backend, mut saved) = native_cleanup_history(attempts);
@@ -1213,7 +1283,10 @@ fn native_cleanup_reaches_known_jobs_after_jobless_uncertainty() {
             cleaned["session"]["attempts"][0],
             saved["session"]["attempts"][0]
         );
-        assert_eq!(cleaned["session"]["periods"], saved["session"]["periods"]);
+        let mut periods = saved["session"]["periods"].as_array().unwrap().clone();
+        periods.last_mut().unwrap()["end"] =
+            saved["session"]["attempts"][attempts - 1]["dispatched_at"].clone();
+        assert_eq!(cleaned["session"]["periods"], json!(periods));
         assert_eq!(cleaned["request"], saved["request"]);
         for attempt in cleaned["session"]["attempts"]
             .as_array()
@@ -1226,10 +1299,7 @@ fn native_cleanup_reaches_known_jobs_after_jobless_uncertainty() {
         }
         let after = mcp::resumable_info(&run.state).unwrap();
         assert_eq!(after["attempts"], before["attempts"]);
-        assert!(
-            after["active_milliseconds"].as_u64().unwrap()
-                >= before["active_milliseconds"].as_u64().unwrap()
-        );
+        assert_eq!(after["active_milliseconds"], before["active_milliseconds"]);
         assert_eq!(after["in_flight"], true);
         assert!(mcp::resume(&run.state).is_err());
         assert_eq!(
@@ -1252,7 +1322,7 @@ fn native_cleanup_reaches_known_jobs_after_jobless_uncertainty() {
 
 #[test]
 fn native_cleanup_persists_each_job_before_later_interruption() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let (run, mut backend, saved) = native_cleanup_history(2);
     backend.interrupt_stop = Some("native-job-2".into());
@@ -1272,10 +1342,12 @@ fn native_cleanup_persists_each_job_before_later_interruption() {
         interrupted["session"]["attempts"][1],
         saved["session"]["attempts"][1]
     );
+    let periods = interrupted["session"]["periods"].as_array().unwrap();
     assert_eq!(
-        interrupted["session"]["periods"],
-        saved["session"]["periods"]
+        periods.len(),
+        saved["session"]["periods"].as_array().unwrap().len()
     );
+    assert!(periods.iter().all(|period| period["end"].is_string()));
     assert_eq!(
         mcp::recover_native_cleanup(&run.state, &mut backend)
             .unwrap()
@@ -1296,7 +1368,7 @@ fn native_cleanup_persists_each_job_before_later_interruption() {
 
 #[test]
 fn native_cleanup_reaches_later_jobs_when_checkpoint_storage_fails() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let (run, mut backend, saved) = native_cleanup_history(2);
     let bytes = fs::read(&run.state).unwrap();
@@ -1330,7 +1402,7 @@ fn native_cleanup_reaches_later_jobs_when_checkpoint_storage_fails() {
 
 #[test]
 fn native_cleanup_returns_first_storage_error_after_later_save_succeeds() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let (run, mut backend, saved) = native_cleanup_history(2);
     backend.block_checkpoint = true;
@@ -1378,7 +1450,7 @@ fn native_cleanup_returns_first_storage_error_after_later_save_succeeds() {
 
 #[test]
 fn native_cleanup_preserves_terminal_failure_and_refuses_activation_history() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Native, 4);
     let mut backend = Fake::for_run(&run);
@@ -1422,8 +1494,14 @@ fn native_cleanup_preserves_terminal_failure_and_refuses_activation_history() {
     for fail_cleanup in [true, false] {
         backend.fail_cleanup = fail_cleanup;
         let output = mcp::recover_native_cleanup(&run.state, &mut backend).unwrap();
-        assert_eq!(output.status, "failed");
-        assert_eq!(output.diagnostics[0].code, "MCP_DEADLINE");
+        if fail_cleanup {
+            assert_eq!(output.status, "cleanup-pending");
+            assert_eq!(output.exit_code(), 3);
+            assert!(output.diagnostics[0].message.contains("STOP_DENIED"));
+        } else {
+            assert_eq!(output.status, "failed");
+            assert_eq!(output.diagnostics[0].code, "MCP_DEADLINE");
+        }
         let state = mcp::inspect_state(&run.state).unwrap();
         assert_eq!(state.status, "failed");
         assert_eq!(mcp::has_in_flight(&state), fail_cleanup);
@@ -1434,7 +1512,7 @@ fn native_cleanup_preserves_terminal_failure_and_refuses_activation_history() {
 
 #[test]
 fn rejected_mcp_results_remain_in_flight_until_exact_cleanup_and_charged_retry() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     for (raw, code) in [
         (
@@ -1491,7 +1569,7 @@ fn rejected_mcp_results_remain_in_flight_until_exact_cleanup_and_charged_retry()
 
 #[test]
 fn acceptable_original_result_can_settle_a_previously_uncertain_host_call() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Mcp, 3);
     let id = run.probe();
@@ -1525,7 +1603,7 @@ fn acceptable_original_result_can_settle_a_previously_uncertain_host_call() {
 
 #[test]
 fn unsupported_hosted_failure_cannot_be_relabelled_as_terminal() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Mcp, 3);
     let id = run.probe();
@@ -1559,7 +1637,7 @@ fn unsupported_hosted_failure_cannot_be_relabelled_as_terminal() {
 
 #[test]
 fn definite_preflight_rejection_and_older_unclassified_native_failure_stay_distinct() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Native, 3);
     let mut backend = Fake::for_run(&run);
@@ -1584,7 +1662,7 @@ fn definite_preflight_rejection_and_older_unclassified_native_failure_stay_disti
 
 #[test]
 fn native_failure_needs_confirmed_cleanup_or_a_definite_nonstart() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Native, 3);
     let mut backend = Fake::for_run(&run);
@@ -1636,7 +1714,7 @@ fn native_failure_needs_confirmed_cleanup_or_a_definite_nonstart() {
 
 #[test]
 fn cancelled_native_preflight_keeps_its_definite_nonstart_outcome() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Native, 3);
     let mut backend = Fake::for_run(&run);
@@ -1657,7 +1735,7 @@ fn cancelled_native_preflight_keeps_its_definite_nonstart_outcome() {
 
 #[test]
 fn old_generic_start_status_is_uncertain_even_with_previous_nonstart_boolean() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Native, 3);
     let mut backend = Fake::for_run(&run);
@@ -1689,7 +1767,7 @@ fn old_generic_start_status_is_uncertain_even_with_previous_nonstart_boolean() {
 
 #[test]
 fn interrupted_legacy_failed_start_without_receipt_cannot_issue_another_start() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     for legacy_boolean in [None, Some(true)] {
         let run = Run::new(Transport::Native, 3);
@@ -1751,6 +1829,12 @@ fn age_checkpoint(run: &Run, closed_seconds: Option<i64>) {
         .enumerate()
     {
         attempt["dispatched_at"] = json!(at(index as i64 + 1));
+        if attempt["cleanup"].is_object() {
+            attempt["cleanup"]["last_failure"]["failed_at"] = json!(at(index as i64 + 2));
+        }
+        if attempt["answer_received_at"].is_string() {
+            attempt["answer_received_at"] = json!(at(index as i64 + 2));
+        }
     }
     saved["session"]["binding_sha256"] = json!(binding(&saved));
     run.save(&saved);
@@ -1758,8 +1842,83 @@ fn age_checkpoint(run: &Run, closed_seconds: Option<i64>) {
 }
 
 #[test]
+fn native_resume_charges_recorded_work_instead_of_time_away() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    let mut outcomes = Vec::new();
+    let cases = [
+        ("pending deletion", "complete", 2),
+        ("pause save lost", "complete", 2),
+        ("process stopped during a poll", "complete", 3),
+        ("used active allowance", "MCP_DEADLINE", 1),
+    ];
+    for (case, _, _) in cases {
+        let run = Run::new(Transport::Native, 4);
+        let mut backend = Fake::for_run(&run);
+        let needs_cleanup = match case {
+            "pending deletion" => {
+                backend.fail_stop_job = Some("native-job-1".into());
+                assert_eq!(
+                    mcp::run_native(&run.state, &mut backend).unwrap().status,
+                    "cleanup-pending"
+                );
+                backend.fail_stop_job = None;
+                true
+            }
+            "process stopped during a poll" => {
+                backend.interrupt_poll = true;
+                assert!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mcp::run_native(
+                        &run.state,
+                        &mut backend
+                    )))
+                    .is_err()
+                );
+                true
+            }
+            _ => {
+                backend.cancel_after = Some(1);
+                assert_eq!(
+                    mcp::run_native(&run.state, &mut backend).unwrap().status,
+                    "paused"
+                );
+                network::CANCELLED.store(false, Ordering::Relaxed);
+                let mut saved = run.saved();
+                saved["status"] = json!("needs-probes");
+                run.save(&saved);
+                false
+            }
+        };
+        age_checkpoint(&run, None);
+        if case == "used active allowance" {
+            let mut saved = run.saved();
+            saved["created_at"] = json!("2026-01-01T23:00:00Z");
+            saved["session"]["periods"][0]["start"] = saved["created_at"].clone();
+            saved["session"]["binding_sha256"] = json!(binding(&saved));
+            run.save(&saved);
+        }
+        if needs_cleanup {
+            assert_eq!(
+                mcp::recover_native_cleanup(&run.state, &mut backend)
+                    .unwrap()
+                    .status,
+                "paused"
+            );
+        }
+        let outcome = mcp::resume(&run.state)
+            .and_then(|_| mcp::run_native(&run.state, &mut backend))
+            .map(|result| result.status.to_owned())
+            .unwrap_or_else(|diagnostic| diagnostic.code);
+        outcomes.push((case, outcome, backend.starts.len()));
+    }
+    assert_eq!(
+        outcomes,
+        cases.map(|(case, status, starts)| (case, status.to_owned(), starts))
+    );
+}
+
+#[test]
 fn late_complete_original_closes_lifecycle_without_accepting_evidence() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     for phase in ["dispatched", "cancel-requested", "cleanup-pending"] {
         let run = Run::new(Transport::Mcp, 3);
@@ -1831,7 +1990,7 @@ fn late_complete_original_closes_lifecycle_without_accepting_evidence() {
 
 #[test]
 fn late_rejected_originals_still_need_exact_cleanup() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let capped = serde_json::to_vec(&json!({"result":vec![json!({"events":"10"});10000]})).unwrap();
     for raw in [
@@ -1877,7 +2036,7 @@ fn late_rejected_originals_still_need_exact_cleanup() {
 
 #[test]
 fn complete_native_capture_graph_can_activate_after_budget_without_remote_calls() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     for status in ["activation-blocked", "needs-probes"] {
         for seconds in [119, 120, 121] {
@@ -1921,7 +2080,7 @@ fn complete_native_capture_graph_can_activate_after_budget_without_remote_calls(
 
 #[test]
 fn incomplete_native_graph_never_starts_or_reserves_on_activation_retry() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     for (status, seconds) in [
         ("needs-probes", 120),
         ("activation-blocked", 119),
@@ -1958,7 +2117,7 @@ fn incomplete_native_graph_never_starts_or_reserves_on_activation_retry() {
 
 #[test]
 fn explicit_native_resume_can_activate_complete_paused_graph_after_budget() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     for completed in [1, 2] {
         network::CANCELLED.store(false, Ordering::Relaxed);
         let run = Run::new(Transport::Native, 3);
@@ -2004,7 +2163,7 @@ fn explicit_native_resume_can_activate_complete_paused_graph_after_budget() {
 
 #[test]
 fn cached_native_activation_keeps_predecessor_binding() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     for status in ["activation-blocked", "needs-probes", "paused"] {
         let run = Run::new(Transport::Native, 2);
@@ -2086,7 +2245,7 @@ fn diagnostic_pointer(saved: &Value) -> String {
 
 #[test]
 fn earlier_hosted_error_checkpoints_preserve_the_original_shape_diagnostic() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     for resumable in [false, true] {
         for raw in [
@@ -2127,7 +2286,7 @@ fn earlier_hosted_error_checkpoints_preserve_the_original_shape_diagnostic() {
 
 #[test]
 fn earlier_error_envelope_checkpoints_preserve_their_original_diagnostic() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     for (raw, code, message) in [
         (
@@ -2156,7 +2315,7 @@ fn earlier_error_envelope_checkpoints_preserve_their_original_diagnostic() {
 
 #[test]
 fn earlier_hosted_error_checkpoints_reject_edited_diagnostics_and_bytes() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     for resumable in [false, true] {
         let run = hosted_error_checkpoint(
@@ -2204,7 +2363,7 @@ fn earlier_hosted_error_checkpoints_reject_edited_diagnostics_and_bytes() {
 
 #[test]
 fn current_hosted_error_checkpoints_store_the_new_diagnostic() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     for resumable in [false, true] {
         for (raw, code) in [
@@ -2275,7 +2434,7 @@ fn ending_answers() -> Vec<(&'static str, Vec<u8>)> {
 
 #[test]
 fn final_answers_pause_charged_attempts_and_resume_the_same_probe() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     for (label, raw) in ending_answers() {
         for phase in ["needs-probes", "cancel-requested", "cleanup-pending"] {
@@ -2336,7 +2495,7 @@ fn final_answers_pause_charged_attempts_and_resume_the_same_probe() {
 
 #[test]
 fn final_answer_proofs_reject_tampering_and_enforce_budgets() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     for (label, raw) in ending_answers() {
         let run = Run::new(Transport::Mcp, 1);
@@ -2400,7 +2559,7 @@ fn final_answer_proofs_reject_tampering_and_enforce_budgets() {
 
 #[test]
 fn zero_population_total_ends_without_accepting_the_measurement() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let seed = Run::new(Transport::Mcp, 20);
     let mut request = seed.saved()["request"].clone();
@@ -2447,7 +2606,7 @@ fn zero_population_total_ends_without_accepting_the_measurement() {
 
 #[test]
 fn copied_final_proof_cannot_settle_a_later_attempt_on_load() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Mcp, 4);
     let id = run.probe();
@@ -2472,7 +2631,7 @@ fn copied_final_proof_cannot_settle_a_later_attempt_on_load() {
 
 #[test]
 fn identical_identifier_free_answers_end_separate_attempts() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     for traces in [
         [None, None],
@@ -2512,7 +2671,7 @@ fn identical_identifier_free_answers_end_separate_attempts() {
 
 #[test]
 fn cutoff_job_identifier_prevents_reusing_an_untraced_answer() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Mcp, 4);
     let id = run.probe();
@@ -2538,7 +2697,7 @@ fn cutoff_job_identifier_prevents_reusing_an_untraced_answer() {
 
 #[test]
 fn a_repeated_refused_file_is_kept_once_and_leaves_room_for_other_results() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Mcp, 4);
     let id = run.probe();
@@ -2612,7 +2771,7 @@ fn a_repeated_refused_file_is_kept_once_and_leaves_room_for_other_results() {
 
 #[test]
 fn repeated_refused_file_during_cancel_requested_preserves_status_and_bytes() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Mcp, 4);
     let id = run.probe();
@@ -2645,7 +2804,7 @@ fn repeated_refused_file_during_cancel_requested_preserves_status_and_bytes() {
 
 #[test]
 fn cancellation_report_fields_exposes_held_fields_without_host_attestation() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let run = Run::new(Transport::Mcp, 4);
     assert!(mcp::cancellation_report_fields(&mcp::inspect_state(&run.state).unwrap()).is_none());
@@ -2751,7 +2910,7 @@ fn full_native_fixture(select_fields: bool) -> (Run, Fake) {
 
 #[test]
 fn a_failed_native_run_reports_its_error_and_not_an_earlier_warning() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let targeted = |name: &str| json!({"source":{"repo":name},"fields":["host"]});
     let request: DiscoverRequest = serde_json::from_value(json!({
@@ -2793,7 +2952,7 @@ fn a_failed_native_run_reports_its_error_and_not_an_earlier_warning() {
 
 #[test]
 fn native_inventory_adoption_is_offline_idempotent_and_survives_moved_outputs() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let (run, mut backend) = full_native_fixture(true);
     assert_eq!(
@@ -2875,7 +3034,7 @@ fn inventory_action(run: &Run, state: &std::path::Path, action: Value, ok: bool)
 
 #[test]
 fn native_capped_inventory_converges_across_independent_population_batches() {
-    let _lock = SIGNAL.lock().unwrap();
+    let _lock = cli_support::lock_signal(&SIGNAL);
     network::CANCELLED.store(false, Ordering::Relaxed);
     let mut request: DiscoverRequest = serde_json::from_value(json!({
         "schema_version":1, "environment":{"cloud":"us1","tenant":"00000000000000000000000000000000","view":"search-all"},

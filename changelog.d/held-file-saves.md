@@ -1,0 +1,3 @@
+- Retry atomic snapshot replacement for a few seconds on Windows when another program briefly holds a checkpoint, pack, receipt or inventory file open.
+- Stop native discovery with exit 3 when its checkpoint cannot be saved. Restore write access and resume with the saved answers.
+- Retry saving a native job ID or confirmed non-start within the cleanup window. If the file stays blocked, report the known outcome and how to settle the attempt.
