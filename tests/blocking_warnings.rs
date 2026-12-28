@@ -459,6 +459,11 @@ const CASES: &[(&str, &str, &str)] = &[
         "kind=a | sort(score, limit=3)",
     ),
     (
+        "CQL_TOP_REST_LABEL",
+        "top(account, rest=false)",
+        "top(account, rest=other)",
+    ),
+    (
         "CQL_DEFAULT_ROW_LIMIT",
         "kind=a | sort(score) | count()",
         "kind=a | sort(score, limit=max) | count()",

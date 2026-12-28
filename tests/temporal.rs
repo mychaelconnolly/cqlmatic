@@ -147,14 +147,14 @@ fn correlation_contexts_and_temporal_references_are_checked() {
         "correlate(A:{true},B:{true},sequence=true,sequenceBy=@timestamp,aggregation=[N:{count()} after:\"B\" before:\"A\"])",
         "correlate(A:{true},sequence=true,sequenceBy=ordinal,aggregation=[N:{count()} after:\"A +1s\"])",
         "correlate(A:{true}) | join({true},field=user)",
+        "correlate(A:{true},aggregation=[N:{groupBy(user)}])",
+        "correlate(A:{true},aggregation=[N:{head(5)}])",
+        "correlate(A:{true},aggregation=[N:{count() | split(_events)}])",
     ] {
         let r = check(q, false);
         assert_eq!(r.outcome, Outcome::Invalid, "{q}: {:?}", r.diagnostics);
     }
     for q in [
-        "correlate(A:{true},aggregation=[N:{groupBy(user)}])",
-        "correlate(A:{true},aggregation=[N:{head(5)}])",
-        "correlate(A:{true},aggregation=[N:{count() | split(_events)}])",
         "correlate(A:{true},aggregation=[N:{count()} after:\"A +1month\"])",
         "correlate(A:{true} after:\"A\",B:{@timestamp <=> A.@timestamp})",
         "correlate(A:{case {* | user <=> B.user}},B:{true})",
@@ -402,17 +402,10 @@ fn correlation_placement_links_and_single_row_proof_follow_effects() {
         "series(user,endmatch={createEvents([\"x\"])})",
         "correlate(A:{user <=> B.user | user:=1},B:{true})",
         "correlate(A:{user <=> B.user | host=*},B:{true})",
+        "defineTable({correlate(A:{true},B:{@timestamp <=> A.@timestamp})},name=\"t\",include=*) | readFile(table=\"t\")",
     ] {
         assert_eq!(check(q, false).outcome, Outcome::Invalid, "{q}");
     }
-    assert_eq!(
-        check(
-            "defineTable({correlate(A:{true},B:{@timestamp <=> A.@timestamp})},name=\"t\",include=*) | readFile(table=\"t\")",
-            false
-        )
-        .outcome,
-        Outcome::Ready
-    );
     let orphan = json!({"source":{},"steps":[{"op":"link","field":"user","to":"A","key":"user"}]});
     for branch in [
         json!({"op":"case","branches":[orphan.clone()]}),
@@ -455,15 +448,23 @@ fn correlation_collection_requires_a_single_row_bound() {
     for aggregate in [
         "collect([user],multival=false)",
         "stats([collect([user],multival=false)])",
+        "head(1) | head(10)",
+        "count(as=user) | sort(user)",
+        "selectLast([user]) | groupBy(user)",
+        "count(as=user) | rdns(user)",
+        "groupBy(user, limit=1, function=tail(3))",
+        "groupBy(user, limit=1) | split(user)",
+        "top(user, limit=1, rest=true)",
+        "stats({head(10) | count()})",
     ] {
         let query = format!("correlate(A:{{true}},aggregation=[N:{{{aggregate}}}])");
         let result = check(&query, false);
-        assert_eq!(result.outcome, Outcome::Unsupported, "{query}");
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}");
         assert!(
             result
                 .diagnostics
                 .iter()
-                .any(|d| d.code == "CQL_UNSUPPORTED_CORRELATION_ROWS")
+                .any(|d| d.code == "CQL_CORRELATION_BRANCH")
         );
         for cap in ["head(1)", "tail(1)"] {
             let query = format!("correlate(A:{{true}},aggregation=[N:{{{aggregate} | {cap}}}])");
@@ -475,9 +476,18 @@ fn correlation_collection_requires_a_single_row_bound() {
         "collect([user])",
         "collect([user],multival=true)",
         "stats([collect([user],multival=true)])",
+        "groupBy(user, limit=1)",
+        "top(user, limit=1) | user=*",
+        "groupBy(user) | count()",
+        "tail(5) | rdns(user, limit=1)",
     ] {
         let query = format!("correlate(A:{{true}},aggregation=[N:{{{aggregate}}}])");
-        assert_eq!(check(&query, false).outcome, Outcome::Ready, "{query}");
+        let result = check(&query, false);
+        assert_eq!(
+            result.validation.status,
+            Acceptance::Accepted,
+            "{query}: {result:?}"
+        );
     }
 }
 

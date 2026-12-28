@@ -374,7 +374,7 @@ pub struct Record {
     pub source_path: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ParameterRule {
     pub name: String,
     pub choices: Vec<String>,
@@ -413,6 +413,19 @@ pub fn parameter_rules(name: &str) -> &'static [ParameterRule] {
                     }
                 }
             }
+            let current = rules.functions.iter().find(|f| f.name == "reverseDns");
+            let mut parameters = current.map_or_else(Vec::new, |f| f.parameters.clone());
+            for parameter in &mut parameters {
+                match parameter.name.as_str() {
+                    "as" => parameter.default = Some("hostname".into()),
+                    "limit" => parameter.default = Some("5000".into()),
+                    _ => {}
+                }
+            }
+            rules.functions.push(ParameterFunction {
+                name: RDNS.name.into(),
+                parameters,
+            });
             rules
         })
         .functions
@@ -431,6 +444,7 @@ pub fn function_scope() -> &'static serde_json::Value {
 }
 
 pub fn scope_entry(name: &str) -> Option<&'static serde_json::Value> {
+    let name = legacy_function(name).map_or(name, |(_, current)| current);
     function_scope()["functions"]
         .as_array()?
         .iter()
@@ -544,7 +558,7 @@ impl Function {
                 when_arguments_present: &[],
                 note: "The named lookup file or ad hoc table must exist and be accessible on the target.",
             }],
-            "reverseDns" => &[Requirement {
+            "reverseDns" | "rdns" => &[Requirement {
                 when_arguments_present: &[],
                 note: "External DNS resolution must be available to the target; hostname enrichment can fail at runtime.",
             }],
@@ -1110,6 +1124,7 @@ impl Function {
         let output = match self.name {
             "bitfield:extractFlagsAsString" => "_flags",
             "reverseDns" => "_hostname",
+            "rdns" => "hostname",
             "hashRewrite" => args.get("field").and_then(|v| v.text())?,
             "base64Encode" => "_base64Encode",
             "beta:param" => args.get("as").and_then(|v| v.text())?,
@@ -2006,7 +2021,7 @@ pub fn aggregate_outputs(call: &Call) -> Option<(BTreeSet<String>, bool)> {
             }
             retains = true;
         }
-        "statistics:holtWinters" => {
+        "statistics:holtWinters" | "rdns" => {
             outputs.insert(resolved.function.default_output(args)?);
             retains = true;
         }
@@ -2547,7 +2562,13 @@ pub static FUNCTIONS: &[Function] = &[
     function!("createEvents", Source, ["rawstring"], ["rawstring"], ["rawstring":"s[]"]),
 ];
 
+/// The older form of reverseDns() is an aggregate that keeps at most `limit` events.
+static RDNS: Function = function!("rdns", Aggregate, ["field"], ["field"], ["as":"s","field":"f","limit":"i","server":"s"], "cql:function:reverseDns");
+
 pub fn function(name: &str) -> Option<&'static Function> {
+    if name.eq_ignore_ascii_case(RDNS.name) {
+        return Some(&RDNS);
+    }
     let name = legacy_function(name).map_or(name, |(_, canonical)| canonical);
     FUNCTIONS.iter().find(|f| f.name.eq_ignore_ascii_case(name))
 }

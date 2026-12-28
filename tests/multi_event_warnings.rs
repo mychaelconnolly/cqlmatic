@@ -176,6 +176,7 @@ fn join_to_a_subquery_with_one_row_per_key_is_quiet() {
         "groupBy([user, host], function=[count(as=alerts), max(@timestamp, as=alert_at)], limit=max)",
         "groupBy([user, host], function=max(@timestamp, as=alert_at), limit=max) | select([user, host, alert_at])",
         "alert_at := @timestamp | head(1)",
+        "groupBy([user, process], function=max(@timestamp, as=alert_at), limit=1)",
         // One row per user that carries its host is one row per user and host.
         "alert_at := @timestamp | groupBy([user], function=selectFromMax(field=@timestamp, include=[host, alert_at]), limit=max)",
     ] {
@@ -191,8 +192,6 @@ fn join_to_a_subquery_with_one_row_per_key_is_quiet() {
         "groupBy([user], function=max(@timestamp, as=alert_at), limit=max)",
         "alert_at := @timestamp | groupBy([user, host], function=head(2), limit=max)",
         "alert_at := @timestamp | head(2)",
-        // A groupBy limit is not taken into account.
-        "groupBy([user, process], function=max(@timestamp, as=alert_at), limit=1)",
     ] {
         let query = joined(subquery);
         assert_eq!(

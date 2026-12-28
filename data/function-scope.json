@@ -3521,7 +3521,7 @@
         {
           "kind": "usage",
           "value": "ad_hoc_only",
-          "reason": "The documented use is ad hoc profiling; scheduled searches, triggers, and combination with correlate are excluded."
+          "reason": "The documented use is ad hoc profiling, once and at the top level of a query; live searches, scheduled searches, triggers, and combination with correlate are excluded."
         }
       ],
       "forms": [
@@ -9599,7 +9599,7 @@
         {
           "kind": "placement",
           "value": "top_level_result_phase",
-          "reason": "The function is documented only after an aggregator, outside subqueries."
+          "reason": "The function runs only behind an aggregator, at the top level of the query or of a defineTable or join subquery."
         }
       ],
       "forms": [

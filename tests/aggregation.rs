@@ -494,6 +494,25 @@ fn create_events_satisfies_sequence_neighbor_and_reverse_dns_input_requirements(
             result.diagnostics
         );
     }
+    for query in [
+        r#"readFile("hosts.csv") | neighbor(k)"#,
+        r#"readFile("hosts.csv") | k=a | accumulate(count())"#,
+        r#"readFile("hosts.csv") | slidingWindow(count(), events=2)"#,
+        r#"readFile("hosts.csv") | partition(condition={k=b}, function=count())"#,
+        r#"readFile("hosts.csv") | reverseDns(ip)"#,
+        r#"defineTable(query={x=1 | groupBy(ip)}, name="t", include=[ip]) | readFile("t") | reverseDns(ip)"#,
+    ] {
+        let result = check_without_pack(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .all(|d| d.severity == Severity::Info),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
     let nested_join =
         check_without_pack(r#"createEvents(["k=a"]) | join({neighbor(k)}, field=k, max=1)"#);
     assert_eq!(nested_join.outcome, Outcome::Invalid, "{nested_join:?}");
@@ -503,6 +522,34 @@ fn create_events_satisfies_sequence_neighbor_and_reverse_dns_input_requirements(
             .iter()
             .any(|d| d.code == "CQL_NEIGHBOR_ORDER")
     );
+}
+
+#[test]
+fn reverse_dns_follows_an_aggregate_in_the_same_query() {
+    let codes = |query: &str| -> Vec<String> {
+        check_without_pack(query)
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| d.code)
+            .collect()
+    };
+    for query in [
+        "x=1 | groupBy(ip) | reverseDns(ip)",
+        r#"defineTable(query={x=1 | groupBy(ip) | reverseDns(ip)}, name="t", include=[ip, _hostname]) | match(table="t", field=ip)"#,
+        "x=1 | join({x=2 | groupBy(ip) | reverseDns(ip)}, field=ip, include=[_hostname])",
+    ] {
+        assert_eq!(codes(query), Vec::<String>::new(), "{query}");
+    }
+    for query in [
+        "x=1 | reverseDns(ip)",
+        r#"defineTable(query={x=1 | reverseDns(ip)}, name="t", include=[ip]) | groupBy(ip) | match(table="t", field=ip)"#,
+        "x=1 | groupBy(ip) | join({x=2 | reverseDns(ip)}, field=ip)",
+        "x=1 | groupBy(ip) | case { ip=1 | reverseDns(ip); * }",
+        "x=1 | groupBy(ip, function={count() | reverseDns(ip)})",
+    ] {
+        assert_eq!(codes(query), ["CQL_REVERSE_DNS_PLACEMENT"], "{query}");
+    }
 }
 
 #[test]

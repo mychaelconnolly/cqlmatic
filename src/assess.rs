@@ -2395,15 +2395,11 @@ fn collect_call_caps(call: &Call, final_stage: bool, nested: bool, caps: &mut Ve
                 }),
         };
         let rest = if spec.name == "top" {
-            args.get("rest").and_then(|value| match value.boolean() {
-                Some(false) => None,
-                Some(true) => Some(TopRemainder::Unlabeled),
-                None => Some(match value {
-                    Value::Parameter(_) => TopRemainder::Unlabeled,
-                    value => value
-                        .string_value()
-                        .map_or(TopRemainder::Unlabeled, TopRemainder::Named),
-                }),
+            args.get("rest").map(|value| match value {
+                Value::Parameter(_) => TopRemainder::Unlabeled,
+                value => value
+                    .string_value()
+                    .map_or(TopRemainder::Unlabeled, TopRemainder::Named),
             })
         } else {
             None

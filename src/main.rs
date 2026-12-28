@@ -2026,7 +2026,8 @@ fn catalog(args: CatalogArgs) -> Result<i32, Diagnostic> {
         let exact = catalog::function(&args.term);
         let needle = args.term.to_lowercase();
         let partial = catalog::FUNCTIONS.iter().filter(|f| {
-            !f.name.eq_ignore_ascii_case(&args.term) && f.name.to_lowercase().contains(&needle)
+            exact.is_none_or(|exact| exact.name != f.name)
+                && f.name.to_lowercase().contains(&needle)
         });
         let matches = exact
             .into_iter()

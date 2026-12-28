@@ -261,9 +261,11 @@ fn check(
         nodes: 0,
         bindings: vec![],
         nesting: 0,
+        query_nesting: 1,
         definitions: 0,
         joins: false,
         correlation_seen: false,
+        profiling_seen: false,
         table_columns: BTreeMap::new(),
         table_queries: BTreeMap::new(),
         unused_tables: BTreeSet::new(),
@@ -808,9 +810,12 @@ struct Checker<'a> {
     nodes: usize,
     bindings: Vec<(String, bool, Option<String>)>,
     nesting: usize,
+    /// The nesting of the main query, or of the subquery with its own source that is being read.
+    query_nesting: usize,
     definitions: usize,
     joins: bool,
     correlation_seen: bool,
+    profiling_seen: bool,
     table_columns: BTreeMap<String, Option<BTreeSet<String>>>,
     table_queries: BTreeMap<String, Pipeline>,
     unused_tables: BTreeSet<String>,
@@ -2384,11 +2389,7 @@ impl Checker<'_> {
                         } else {
                             DEFAULT_ROW_LIMIT
                         };
-                        let rest = top
-                            && resolved
-                                .arguments
-                                .get("rest")
-                                .is_some_and(|value| value.boolean() != Some(false));
+                        let rest = top && resolved.arguments.contains_key("rest");
                         let following = following_row_cap(later, top);
                         let asks_for_more = following
                             .and_then(|(call, name)| row_cap(call, default_row_cap(name)))
@@ -2512,10 +2513,10 @@ impl Checker<'_> {
                                 ..PipelineState::default()
                             },
                         );
-                        if context != QueryContext::Plain {
+                        if self.nesting != 1 {
                             self.emit(
                                 "CQL_CORRELATION_PLACEMENT",
-                                "Correlation must be at the top level of an independent query.",
+                                "correlate() must be at the top level of the main query. It cannot be used in a subquery such as defineTable(), in a branch or in a function argument.",
                                 Some(c),
                                 false,
                             );
@@ -2531,7 +2532,7 @@ impl Checker<'_> {
                         timestamp_written = false;
                         self.times = TimeFields::default();
                         aggregated = false;
-                        ordered = false;
+                        ordered = c.name.eq_ignore_ascii_case("readFile");
                         narrowed = false;
                         projected = None;
                         projected_origin = ProjectionOrigin::Projected;
@@ -4366,11 +4367,11 @@ impl Checker<'_> {
         let spec = resolved.function;
         let legacy = catalog::legacy_function(&c.name);
         if let Some((old, current)) = legacy {
-            self.info(
-                "CQL_LEGACY_FUNCTION",
-                format!("{old}() is an older name. Use {current}() in new queries."),
-                Some(c),
-            );
+            let mut message = format!("{old}() is an older name. Use {current}() in new queries.");
+            if old == "rdns" {
+                message.push_str(" Put it after an aggregate. By default it writes _hostname and rdns() writes hostname. It keeps every row; rdns() keeps at most limit rows, 5,000 by default.");
+            }
+            self.info("CQL_LEGACY_FUNCTION", message, Some(c));
         }
         let mut counted = false;
         let mut repaired_count = false;
@@ -4732,19 +4733,31 @@ impl Checker<'_> {
             );
         }
         if spec.name == "reverseDns"
-            && (self.nesting != 1
-                || (!self.unknown_rows
-                    && !self.aggregate_input
-                    && !self.synthetic_input
-                    && legacy.is_none())
+            && (self.nesting != self.query_nesting
+                || (!self.unknown_rows && !self.aggregate_input && self.stored_input)
                 || !self.aggregate_parents.is_empty())
         {
             self.emit(
                 "CQL_REVERSE_DNS_PLACEMENT",
-                "reverseDns requires a preceding aggregate in the top-level result pipeline.",
+                "reverseDns() must follow an aggregate at the top level of the query, or of a subquery such as defineTable() or join().",
                 Some(c),
                 false,
             );
+        }
+        if spec.name == "explain:asTable" {
+            if self.nesting != 1
+                || !self.aggregate_parents.is_empty()
+                || self.profiling_seen
+                || self.correlation_seen
+            {
+                self.emit(
+                    "CQL_PROFILING_PLACEMENT",
+                    "Use explain:asTable() once, at the top level of the main query, and without correlate().",
+                    Some(c),
+                    false,
+                );
+            }
+            self.profiling_seen = true;
         }
         if spec.name == "parseInt"
             && let Some(value) = known_args.get("radix")
@@ -4910,7 +4923,7 @@ impl Checker<'_> {
             }
         }
         if spec.name == "neighbor" && !neighbor_shown && !self.unknown_rows {
-            if !self.aggregate_input && !self.synthetic_input {
+            if !self.aggregate_input && self.stored_input {
                 let message = self
                     .advises
                     .then(|| advice::ordered_sequence(c, nested))
@@ -4944,7 +4957,7 @@ impl Checker<'_> {
                 "accumulate" | "slidingWindow" | "slidingTimeWindow" | "partition"
             )
         {
-            if !self.aggregate_input && !self.synthetic_input {
+            if !self.aggregate_input && self.stored_input {
                 let message = self
                     .advises
                     .then(|| advice::ordered_sequence(c, nested))
@@ -4984,11 +4997,11 @@ impl Checker<'_> {
             spec.name,
             "accumulate" | "slidingWindow" | "slidingTimeWindow"
         ) && let Some(function) = known_args.get("function")
-            && !single_aggregate(function)
+            && aggregate_list_member(function).1
         {
             self.emit(
                 "CQL_SEQUENCE_AGGREGATE_ROWS",
-                "This sequence function requires sub-aggregations that output at most one event.",
+                "Every function in this argument must return at most one event, also when a later one reduces them. Do this step before the sequence function, or give it limit=1.",
                 Some(c),
                 false,
             );
@@ -5619,6 +5632,12 @@ impl Checker<'_> {
         if spec.name == "top" && args.get("error").is_some_and(|v| !argument_type(v, "i")) {
             self.emit("CQL_TOP_ERROR_CONTRACT", "Fractional top.error is accepted within this profile; verify target support and precision semantics.", Some(c), true);
         }
+        if spec.name == "top"
+            && let Some(rest) = args.get("rest")
+            && rest.boolean() == Some(false)
+        {
+            self.emit("CQL_TOP_REST_LABEL", format!("rest names an extra row for the values beyond the limit, so this adds a row called {}. Leave rest out to get no such row.", rest.string_value().unwrap_or_default()), Some(c), true);
+        }
         if spec.name == "top" && args.contains_key("sum") && args.contains_key("max") {
             self.unsupported(
                 "CQL_UNSUPPORTED_TOP_RANKING",
@@ -6071,6 +6090,7 @@ impl Checker<'_> {
                 let opaque_reads = self.opaque_reads;
                 let enclosed = std::mem::take(&mut self.enclosed_queries);
                 let parents = std::mem::take(&mut self.aggregate_parents);
+                let query_nesting = std::mem::replace(&mut self.query_nesting, self.nesting + 1);
                 let outer_window = self.bucket_window_ms;
                 if args.contains_key("start") || args.contains_key("end") {
                     self.bucket_window_ms = fixed_query_window(&args, false);
@@ -6095,6 +6115,7 @@ impl Checker<'_> {
                 self.opaque_reads = opaque_reads;
                 self.enclosed_queries = enclosed;
                 self.aggregate_parents = parents;
+                self.query_nesting = query_nesting;
                 self.bucket_window_ms = outer_window;
             } else {
                 self.value(value, tables);
@@ -7057,7 +7078,7 @@ impl Checker<'_> {
             "parseUri" if text("defaultBase").is_some_and(|base| !uri_base_shape(base)) => {
                 "Use // or a scheme prefix such as https:// for defaultBase."
             }
-            "reverseDns"
+            "reverseDns" | "rdns"
                 if text("server")
                     .is_some_and(|server| server.parse::<std::net::IpAddr>().is_err()) =>
             {
@@ -7547,8 +7568,12 @@ impl Checker<'_> {
                     .any(|d| d.code == "CQL_UNSUPPORTED_SYNTAX");
             self.bindings = bindings;
             self.fields = fields;
-            if aggregation && !bounded_single(pipeline, false) {
-                self.unsupported("CQL_UNSUPPORTED_CORRELATION_ROWS","The aggregation pipeline must be statically bounded to at most one output row; use a qualified scalar aggregate or explicit head(1)/tail(1).",Some(call),false);
+            if aggregation {
+                match ends_in_one_row(pipeline) {
+                    Some(true) => {}
+                    Some(false) => self.emit("CQL_CORRELATION_BRANCH","An aggregation query of correlate() must return at most one event, and the last step that sets the number of rows here can return several. End the query with one aggregate such as count(), or with head(1) or tail(1).",Some(call),false),
+                    None => self.unsupported("CQL_UNSUPPORTED_CORRELATION_ROWS","The aggregation pipeline must be statically bounded to at most one output row; use a qualified scalar aggregate or explicit head(1)/tail(1).",Some(call),false),
+                }
             }
             projections.insert(name.clone(), state.projected);
             branch_removed.extend(state.removed.into_iter().map(|f| format!("{name}.{f}")));
@@ -9440,21 +9465,25 @@ fn sequence_list_conflict(items: &[Value]) -> bool {
 fn aggregate_list_member(value: &Value) -> (bool, bool) {
     match value {
         Value::Call(call) => aggregate_list_call(call),
-        Value::Array(items) => items
-            .iter()
-            .map(aggregate_list_member)
-            .fold((false, false), |(a, b), (c, d)| (a || c, b || d)),
-        Value::Query { pipeline, .. } => pipeline
-            .steps
-            .iter()
-            .filter_map(|step| match step {
-                Step::Call(call) => Some(aggregate_list_call(call)),
-                Step::Assign { value, .. } => Some(aggregate_list_member(value)),
-                _ => None,
-            })
-            .fold((false, false), |(a, b), (c, d)| (a || c, b || d)),
+        Value::Array(items) => either(items.iter().map(aggregate_list_member)),
+        Value::Query { pipeline, .. } => either(pipeline.steps.iter().map(aggregate_list_step)),
         _ => (false, false),
     }
+}
+
+fn aggregate_list_step(step: &Step) -> (bool, bool) {
+    let branch = |pipeline: &Pipeline| either(pipeline.steps.iter().map(aggregate_list_step));
+    match step {
+        Step::Call(call) => aggregate_list_call(call),
+        Step::Assign { value, .. } => aggregate_list_member(value),
+        Step::Case(branches) => either(branches.iter().map(branch)),
+        Step::Match { arms, .. } => either(arms.iter().map(|(_, pipeline)| branch(pipeline))),
+        _ => (false, false),
+    }
+}
+
+fn either(members: impl Iterator<Item = (bool, bool)>) -> (bool, bool) {
+    members.fold((false, false), |(a, b), (c, d)| (a || c, b || d))
 }
 
 fn aggregate_list_call(call: &Call) -> (bool, bool) {
@@ -9465,11 +9494,13 @@ fn aggregate_list_call(call: &Call) -> (bool, bool) {
         return (true, true);
     }
     match spec.name {
-        "bucket" | "timeChart" | "session" | "series" | "transpose" | "fieldstats" | "worldMap"
-        | "sankey" | "window" | "appendAggregation" | "split" => (false, true),
-        "head" | "tail" | "sort" | "table" | "top" => {
-            (false, row_cap(call, Some(2)).is_some_and(|limit| limit > 1))
-        }
+        "bucket" | "timeChart" | "session" | "series" | "transpose" | "fieldset" | "fieldstats"
+        | "worldMap" | "sankey" | "window" | "appendAggregation" | "split" => (false, true),
+        "head" | "tail" | "sort" | "table" | "top" | "rdns" => (
+            false,
+            row_cap(call, Some(2)).is_some_and(|limit| limit > 1)
+                || catalog::resolve(call).is_some_and(|call| call.arguments.contains_key("rest")),
+        ),
         "match" => (
             false,
             catalog::resolve(call)
@@ -9742,8 +9773,9 @@ fn pipeline_row_effect(steps: &[Step], input: Option<u64>) -> RowEffect {
                     "head" | "tail" | "sort" | "table" => {
                         capped(state, row_cap(call, Some(DEFAULT_ROW_LIMIT)))
                     }
+                    "rdns" => capped(state, row_cap(call, default_row_cap("rdns"))),
                     "top" => {
-                        let rest = args.get("rest").is_some_and(|v| v.boolean() != Some(false));
+                        let rest = args.contains_key("rest");
                         let cap = row_cap(call, Some(u64::from(DEFAULT_TOP_LIMIT)));
                         RowEffect {
                             non_expanding: state.non_expanding && !rest,
@@ -10162,6 +10194,24 @@ fn default_row_cap(name: &str) -> Option<u64> {
         .ok()
 }
 
+/// Whether the last step that sets the number of rows leaves at most one, where that is known.
+fn ends_in_one_row(pipeline: &Pipeline) -> Option<bool> {
+    let several = pipeline
+        .steps
+        .iter()
+        .rposition(|step| aggregate_list_step(step).1);
+    let rest = Pipeline {
+        advisories: vec![],
+        step_ranges: vec![],
+        steps: pipeline.steps[several.map_or(0, |i| i + 1)..].to_vec(),
+    };
+    if bounded_single(&rest, false) {
+        Some(true)
+    } else {
+        (several.is_some() && !pipeline_aggregates(&rest, false)).then_some(false)
+    }
+}
+
 fn bounded_single(pipeline: &Pipeline, mut single: bool) -> bool {
     for original_step in &pipeline.steps {
         let semantic_step = original_step.semantic();
@@ -10172,6 +10222,7 @@ fn bounded_single(pipeline: &Pipeline, mut single: bool) -> bool {
                     return false;
                 };
                 let args = &resolved.arguments;
+                let one_row = args.get("limit").and_then(|v| v.unsigned_integer()) == Some(1);
                 match resolved.function.name {
                     "count" | "sum" | "avg" | "min" | "max" | "selectFromMax" | "selectFromMin"
                     | "selectLast" | "array:union" | "array:intersection" | "callFunction"
@@ -10183,8 +10234,12 @@ fn bounded_single(pipeline: &Pipeline, mut single: bool) -> bool {
                     "stats" | "array:reduceAll" => {
                         single = args.get("function").is_none_or(|v| single_aggregate(v))
                     }
-                    "head" | "tail" | "sort" | "table" => {
-                        single |= args.get("limit").and_then(|v| v.unsigned_integer()) == Some(1)
+                    "head" | "tail" | "sort" | "table" | "top" | "rdns" => {
+                        single |= one_row && !args.contains_key("rest")
+                    }
+                    "groupBy" => {
+                        single = (single || one_row)
+                            && args.get("function").is_none_or(|v| single_aggregate(v))
                     }
                     "join" => {
                         single &= args
