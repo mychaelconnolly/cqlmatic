@@ -2393,6 +2393,9 @@ fn next_probe(
         (false, Vec::new())
     };
 
+    if let Some(question) = run.relay.take_account_question(&run.checkpoint, &writer)? {
+        diagnostics.insert(0, json!(question));
+    }
     let mut outstanding = mcp::outstanding_probe_id(&run.relay);
     // An error while choosing or reserving the probe is reported in a normal response below.
     let mut failure = None;
@@ -2699,7 +2702,7 @@ pub(crate) fn answer_outstanding_probe(
         probe_id: probe_id.clone(),
         result_file: save()?,
     };
-    apply_locked_options(
+    apply_locked_with_capture(
         path,
         InventoryAction::DiscoveryStep {
             run_index: Some(index),
@@ -2709,6 +2712,7 @@ pub(crate) fn answer_outstanding_probe(
         &writer,
         false,
         false,
+        true,
     )?;
     let run = inspect_next_probe_run(path, Some(index), &writer)?;
     Ok(Some(
@@ -5280,7 +5284,10 @@ fn apply_locked_with_capture(
                 &mut state,
                 action,
                 &now,
-                boundary,
+                ApplyCapture {
+                    boundary,
+                    automatic: capture_mode,
+                },
                 writer,
                 &relay_guards,
             )?
@@ -5682,7 +5689,15 @@ fn apply_batch_item(
         BatchAction::ParserNotApplicable { .. }
         | BatchAction::ConfirmQuietSource { .. }
         | BatchAction::Reconcile { .. } => {
-            apply(path, state, action.into(), now, None, writer, &[])?;
+            apply(
+                path,
+                state,
+                action.into(),
+                now,
+                ApplyCapture::default(),
+                writer,
+                &[],
+            )?;
             Ok(())
         }
         BatchAction::ExcludeParser {
@@ -5701,7 +5716,7 @@ fn apply_batch_item(
                     reason: reason.clone(),
                 },
                 now,
-                None,
+                ApplyCapture::default(),
                 writer,
                 &[],
             )?;
@@ -5747,7 +5762,15 @@ fn apply_batch_item(
         }
         #[allow(unreachable_patterns)]
         other => {
-            apply(path, state, other.into(), now, None, writer, &[])?;
+            apply(
+                path,
+                state,
+                other.into(),
+                now,
+                ApplyCapture::default(),
+                writer,
+                &[],
+            )?;
             state.validate_using_parser_cache(validated_parsers)?;
             Ok(())
         }
@@ -7813,12 +7836,18 @@ fn discovery_run_index(
     }
     Ok(index)
 }
+#[derive(Default)]
+struct ApplyCapture {
+    boundary: Option<InventoryCaptureBoundary>,
+    automatic: bool,
+}
+
 fn apply(
     path: &Path,
     state: &mut InventoryState,
     action: InventoryAction,
     now: &str,
-    capture_boundary: Option<InventoryCaptureBoundary>,
+    capture: ApplyCapture,
     owner: &storage::Writer,
     relay_guards: &[Option<storage::Writer>],
 ) -> Result<Value, Diagnostic> {
@@ -8179,7 +8208,7 @@ fn apply(
             let changed = state.record_inventory_hints_with_boundary_and_pack(
                 &environment,
                 hints,
-                capture_boundary,
+                capture.boundary,
                 active_pack.as_ref(),
             )?;
             Ok(
@@ -8548,7 +8577,11 @@ fn apply(
                 .and_then(|bytes| serde_json::from_slice::<mcp::State>(bytes).ok())
                 .is_some_and(|s| mcp::is_resumable(&s));
             let checkpoint_sha256 = checkpoint.map(|bytes| cqlmatic::sha256_hex(&bytes));
-            let result = mcp::State::step_inventory(relay_guard, owner, &answers);
+            let result = if capture.automatic {
+                mcp::State::step_captured_inventory(relay_guard, owner, &answers)
+            } else {
+                mcp::State::step_inventory(relay_guard, owner, &answers)
+            };
             if let Err(diagnostic) = &result
                 && matches!(
                     diagnostic.code.as_str(),
