@@ -943,6 +943,31 @@ fn mapped_literal_shaped_fields_stay_readable() {
 }
 
 #[test]
+fn mapped_digit_leading_and_hash_shaped_fields_stay_readable() {
+    let Pack {
+        environment,
+        created_at,
+        mut data,
+        ..
+    } = pack();
+    let digest = "aB2d".repeat(8);
+    for name in ["7kernel", &digest] {
+        let mut field = data.fields[0].clone();
+        field["id"] = json!(format!("env:field:synthetic:{name}"));
+        field["path"] = json!(name);
+        data.fields.push(field);
+    }
+    let pack = Pack::new(environment, created_at, data).unwrap();
+    for name in ["7kernel", &digest] {
+        let query = format!("#type=synthetic | result := {name}");
+        let unresolved = check(&query);
+        assert_eq!(unresolved.outcome, Outcome::NeedsFix, "{unresolved:?}");
+        let resolved = check_with(&query, Some(&pack), false);
+        assert_eq!(resolved.outcome, Outcome::Ready, "{resolved:?}");
+    }
+}
+
+#[test]
 fn a_mapped_field_name_used_as_text_is_blocking() {
     let pack = pack();
     let query = r#"#type=synthetic | text:contains("user", substring=src_ip)"#;

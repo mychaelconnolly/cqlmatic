@@ -210,7 +210,7 @@ fn expression_literals_need_quoting_or_numeric_spelling() {
         assert_eq!(check(&fixed).outcome, Outcome::Ready, "{fixed}");
     }
     for query in [
-        "x := 5xx + 2fa_enabled + 3pi_name",
+        r#""5xx" := 1 | "2fa_enabled" := 2 | "3pi_name" := 3 | x := 5xx + 2fa_enabled + 3pi_name"#,
         "ip = 10.0.0.1",
         "a > 1e-3",
         "x := 1.5e3",
@@ -218,6 +218,56 @@ fn expression_literals_need_quoting_or_numeric_spelling() {
         "x := 2026 - 01 - 01",
         r#"x := "0x10" | count(as=TRUE)"#,
         r#""TRUE" := true | test(t == TRUE)"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+}
+
+#[test]
+fn hashes_and_digit_leading_text_need_quotes_in_expressions() {
+    let hashes = [32, 40, 56, 64, 96, 128].map(|len| "aB2d".repeat(len / 4));
+    for token in hashes
+        .iter()
+        .map(String::as_str)
+        .chain(["7kernel", "6d696e74"])
+    {
+        for expression in [
+            format!("result := {token}"),
+            format!("test(checksum == {token})"),
+            format!("text:contains(message, substring={token})"),
+        ] {
+            let result = check(&expression);
+            assert_eq!(
+                result.outcome,
+                Outcome::NeedsFix,
+                "{expression}: {result:?}"
+            );
+            assert!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "CQL_FIELD_LITERAL"
+                        && d.message.contains(&format!("double quotes: \"{token}\""))),
+                "{expression}: {result:?}"
+            );
+            let corrected = expression.replace(token, &format!("\"{token}\""));
+            let result = check(&corrected);
+            assert_eq!(result.outcome, Outcome::Ready, "{corrected}: {result:?}");
+        }
+        for query in [
+            format!("checksum={token}"),
+            format!("result := length({token})"),
+            format!("default(field=checksum, value={token})"),
+            format!("\"{token}\" := 12 | result := {token}"),
+        ] {
+            let result = check(&query);
+            assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        }
+    }
+    for query in [
+        "result := 12345678901234567890123456789012",
+        "result := abcdef",
     ] {
         let result = check(query);
         assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");

@@ -2,7 +2,7 @@
 - Check asks for parentheses when applying unary minus to a negation.
 - Check flags an arithmetic operator that joins a negative number to another operand and suggests a calculation with spaces.
 - Check warns when a leading plus in an expression reads a field name, including before digits.
-- Check points out unquoted addresses, versions, dates, uppercase Booleans and other literal spellings that an expression reads as fields or arithmetic.
+- Check points out unquoted addresses, versions, dates, hashes, digit-leading text, uppercase Booleans and other literal spellings that an expression reads as fields or arithmetic.
 - Check explains how to test for missing values when comparisons use bare `NULL`, `None` or `nil`.
 - Check flags accidental comparisons of Boolean results and order comparisons with nonnumeric text, and explains that copyEvent() works only in parsers.
 - Check flags fixed comparisons and quoted text that stands in for a field in text functions or coalesce(), and explains how getField() reads a name stored in a field.

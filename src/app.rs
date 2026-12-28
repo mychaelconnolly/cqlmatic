@@ -3102,7 +3102,9 @@ fn literal_read_advice(name: &str) -> Option<ReadAdvice> {
         format!("Write {} for a Boolean.", name.to_ascii_lowercase())
     } else if matches!(name, "NaN" | "nan" | "inf" | "Infinity") {
         "Use a finite number or omit the value.".into()
-    } else if name.split('.').count() >= 3 && name.split('.').all(all_digits)
+    } else if matches!(name.len(), 32 | 40 | 56 | 64 | 96 | 128)
+        && name.bytes().all(|b| b.is_ascii_hexdigit())
+        || name.split('.').count() >= 3 && name.split('.').all(all_digits)
         || name.contains(':') && name.parse::<std::net::Ipv6Addr>().is_ok()
     {
         format!("Put the literal text in double quotes: {text}.")
@@ -3152,6 +3154,10 @@ fn literal_read_advice(name: &str) -> Option<ReadAdvice> {
         && !unsigned.contains(['+', '-', '*', '/', '%', '^'])
     {
         format!("Use a plain number or write getField({text}) to read that field.")
+    } else if let Some(unit) = unit_read_advice(name) {
+        return Some(unit);
+    } else if name.starts_with(|c: char| c.is_ascii_digit()) && !name.contains(['%', '^', '*']) {
+        format!("Put the literal text in double quotes: {text}.")
     } else {
         return None;
     };
@@ -3210,11 +3216,7 @@ fn expression_fields(v: &Value, state: &Flow, out: &mut GroundingScan<'_>) {
         Value::Word(s) => {
             add(state, s, out);
             if local_binding(state, s).is_none() {
-                mark_read(
-                    state,
-                    out,
-                    literal_read_advice(s).or_else(|| unit_read_advice(s)),
-                );
+                mark_read(state, out, literal_read_advice(s));
             }
         }
         Value::Binary {
