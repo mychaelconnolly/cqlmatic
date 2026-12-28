@@ -712,6 +712,16 @@ struct PipelineState {
     rows: Option<u64>,
 }
 impl PipelineState {
+    /// Whether open rows still have event time. Rows of a file need a written value or a filter
+    /// that asks for it; other rows have it until a step removes it.
+    fn keeps_event_time(&self) -> bool {
+        self.projected.is_none()
+            && !self.removed.contains("@timestamp")
+            && (self.projected_origin != ProjectionOrigin::UnverifiedFileTime
+                || self.timestamp_written
+                || self.present.contains("@timestamp"))
+    }
+
     fn merge(branches: &[Self]) -> Self {
         let Some(first) = branches.first() else {
             return Self::default();
@@ -6218,10 +6228,7 @@ impl Checker<'_> {
                         &mut state,
                     );
                     if name == "query" {
-                        query_keeps_open_time = state.projected.is_none()
-                            && !state.replaced
-                            && !state.unknown_rows
-                            && !state.removed.contains("@timestamp");
+                        query_keeps_open_time = state.keeps_event_time();
                         query_projection = state.projected;
                         if state.implicit_time
                             && let Some(columns) = &mut query_projection

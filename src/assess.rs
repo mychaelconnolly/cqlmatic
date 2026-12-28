@@ -1067,10 +1067,7 @@ impl Inspection {
     }
 
     fn project(&mut self, mut selected: BTreeSet<String>) {
-        if self.implicit_time {
-            self.optional.remove(catalog::SELECT_IMPLICIT_TIMESTAMP);
-            self.implicit_time = false;
-        }
+        self.implicit_time = false;
         let patterns = selected
             .extract_if(.., |field| field.contains(['*', '?']))
             .collect::<BTreeSet<_>>();

@@ -465,6 +465,9 @@ fn lookup_columns_distinguish_visible_and_carried_time() {
         "defineTable(name=users, query={user=* | tail(5)}, include=*) | readFile(users) | bucket()",
         "defineTable(name=users, query={user=* | sort(user, limit=9)}, include=*) | readFile(users) | tail(2)",
         "defineTable(name=users, query={groupBy(user, function=tail(1))}, include=*) | readFile(users) | tail(2)",
+        r#"defineTable(name=users, query={readFile("a.csv") | @timestamp := now()}, include=*) | readFile(users) | tail(2)"#,
+        r#"defineTable(name=users, query={readFile("a.csv") | @timestamp=*}, include=*) | readFile(users) | tail(2)"#,
+        r#"defineTable(name=users, query={createEvents(["user=a"]) | kvParse()}, include=*) | readFile(users) | tail(2)"#,
         "drop(@timestamp) | join({user=* | select(user)}, field=user, include=[@timestamp], max=10) | tail(2)",
     ] {
         let result = check(query);
@@ -480,6 +483,7 @@ fn lookup_columns_distinguish_visible_and_carried_time() {
         "defineTable(name=users, query={drop(@timestamp) | head(5)}, include=*) | readFile(users) | tail(2)",
         "defineTable(name=users, query={user=* | groupBy(user)}, include=*) | readFile(users) | tail(2)",
         r#"defineTable(name=users, query={readFile("a.csv")}, include=*) | readFile(users) | tail(2)"#,
+        r#"defineTable(name=a, query={readFile("a.csv")}, include=*) | defineTable(name=users, query={readFile(a)}, include=*) | readFile(users) | tail(2)"#,
     ] {
         let result = check(query);
         assert_eq!(
