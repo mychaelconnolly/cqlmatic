@@ -102,7 +102,7 @@ pub fn generate_with_evidence(
             return result;
         }
     };
-    let result = finish(
+    let (result, option_drops) = finish(
         result,
         &parsed,
         &query,
@@ -112,7 +112,7 @@ pub fn generate_with_evidence(
         CheckOptions::default(),
     );
     // A typed plan carries no comments, so nothing in a generated query accepts a warning.
-    settle(result, &query, &[], true)
+    settle(result, &query, &[], true, option_drops)
 }
 pub fn check(request: CheckRequest, pack: Option<&Pack>) -> Analysis {
     check_with_evidence(request, pack, None)
@@ -193,7 +193,7 @@ fn check_inner(
     };
     match parsed {
         Ok((pipeline, line_comments, notes)) => {
-            let mut result = finish(
+            let (mut result, option_drops) = finish(
                 result,
                 &pipeline,
                 &request.query,
@@ -212,7 +212,7 @@ fn check_inner(
                 }
             }
             result.diagnostics.extend(notes);
-            settle(result, &request.query, &line_comments, false)
+            settle(result, &request.query, &line_comments, false, option_drops)
         }
         Err(e) => {
             result.outcome = if e.unsupported {
@@ -822,6 +822,7 @@ fn answer_blocking_warnings(
     diagnostics: &mut Vec<Diagnostic>,
     query: &str,
     line_comments: &[std::ops::Range<usize>],
+    option_drops: Vec<Diagnostic>,
 ) {
     struct Accept<'a> {
         code: &'a str,
@@ -889,6 +890,15 @@ fn answer_blocking_warnings(
             invalid.push((span, problem));
         }
     }
+    // Accepting the option advice affirms a field read, so its availability still matters.
+    if !option_drops.is_empty()
+        && accepts.iter().any(|a| a.code == "CQL_UNNAMED_LIST_OPTION")
+        && diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNNAMED_LIST_OPTION" && is_unanswered_blocking(d))
+    {
+        diagnostics.extend(option_drops);
+    }
     for diagnostic in diagnostics.iter_mut() {
         let optional_pipe =
             diagnostic.code == "CQL_EMPTY_STAGE" && diagnostic.severity == Severity::Info;
@@ -935,8 +945,9 @@ fn settle(
     query: &str,
     line_comments: &[std::ops::Range<usize>],
     emit_query: bool,
+    option_drops: Vec<Diagnostic>,
 ) -> Analysis {
-    answer_blocking_warnings(&mut result.diagnostics, query, line_comments);
+    answer_blocking_warnings(&mut result.diagnostics, query, line_comments, option_drops);
     if result.outcome == Outcome::Ready && result.diagnostics.iter().any(is_unanswered_blocking) {
         result.outcome = Outcome::NeedsFix;
         result.diagnostics.push(Diagnostic::error(
@@ -962,7 +973,7 @@ fn finish(
     pack: Option<&Pack>,
     evidence: Option<GroundingEvidence<'_>>,
     options: CheckOptions<'_>,
-) -> Analysis {
+) -> (Analysis, Vec<Diagnostic>) {
     let (dropped, unmapped, known_stars, explained_exports);
     let mut listed_reads = language::validate::ListedReads::new();
     (
@@ -1166,6 +1177,7 @@ fn finish(
             Diagnostic::error("CQL_RECORD_KIND_AMBIGUOUS", message)
         });
     }
+    let mut option_drops = Vec::new();
     for (field, diagnostic) in dropped {
         if report.dropped.contains(&field) {
             // One message per field: this one names the cause.
@@ -1177,12 +1189,14 @@ fn finish(
             {
                 general.message = diagnostic.message;
             }
-        } else if !diagnostic.span.as_ref().is_some_and(|span| {
+        } else if diagnostic.span.as_ref().is_some_and(|span| {
             report
                 .option_reads
                 .get(&(span.start, span.end))
                 .is_some_and(|fields| fields.contains(&field))
         }) {
+            option_drops.push(diagnostic);
+        } else {
             result.diagnostics.push(diagnostic);
         }
     }
@@ -1209,7 +1223,7 @@ fn finish(
         d.code != "CQL_FIELD_COMPARE_LITERAL"
             || d.span.as_ref().is_none_or(|s| !compared.contains(&s.start))
     }));
-    result
+    (result, option_drops)
 }
 
 #[derive(Clone, PartialEq)]

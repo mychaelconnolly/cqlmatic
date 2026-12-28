@@ -211,7 +211,7 @@ fn bare_parameter_names_include_star_and_slash_suffixes() {
         let (_, _, result) = temp.one(&["check", "--json", "--param", "host=oak", &query]);
         assert_eq!(result["outcome"], "unsupported", "{result}");
         let hint = if suffix == "*" {
-            r#"?"host"*"#
+            "include the star in the supplied value or default"
         } else {
             r#"?"host""#
         };
@@ -245,7 +245,10 @@ fn bare_parameter_names_include_star_and_slash_suffixes() {
         );
     }
     for (query, binding) in [
-        (r#"machine=?"host"* | count()"#, "host=oak"),
+        (
+            r#"machine=?"host" | machine=oakwood | count()"#,
+            "host=oak*",
+        ),
         (
             r#"machine=?"host" | machine="oak/bin" | count()"#,
             "host=oak/bin",
@@ -262,6 +265,20 @@ fn bare_parameter_names_include_star_and_slash_suffixes() {
         r#"machine=?"host"* | machine=oakwood | count()"#,
     ]);
     assert_eq!(result["outcome"], "needs-fix", "{result}");
+    let diagnostics = result["diagnostics"].as_array().unwrap();
+    for expected in ["CQL_FILTER_CONTRADICTION", "CQL_FILTER_GLUED_TEXT"] {
+        assert!(
+            diagnostics.iter().any(|d| d["code"] == expected),
+            "{result}"
+        );
+    }
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d["code"] == "CQL_FILTER_GLUED_TEXT"
+                && d["message"].as_str().unwrap().contains("value or default")),
+        "{result}"
+    );
     let (_, _, result) = temp.one(&[
         "check",
         "--json",
