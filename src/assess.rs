@@ -3316,7 +3316,7 @@ fn check_source_coverage(scope: &SourceCoverage, pack: &Pack, result: &mut Asses
                 || relationship
                     .record_kinds
                     .iter()
-                    .any(|kind| kind.truncated || kind.values.len() > 1)
+                    .any(|kind| !kind.values_only && (kind.truncated || kind.values.len() > 1))
         });
     let pack_fields = pack
         .data

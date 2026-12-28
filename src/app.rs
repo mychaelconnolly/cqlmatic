@@ -1343,8 +1343,14 @@ fn tag_values<'a>(
 }
 
 /// The advice for a filter on texts that are not among all the values the map lists for a field.
-/// The values that look like one of the texts come first, then the most frequent ones.
-fn unlisted_value(field: &str, sought: &[String], mut listed: Vec<&str>) -> String {
+/// The values that look like one of the texts come first, then the most frequent ones. `elsewhere`
+/// holds the other sources that list one of the texts.
+fn unlisted_value(
+    field: &str,
+    sought: &[String],
+    mut listed: Vec<&str>,
+    elsewhere: &BTreeSet<String>,
+) -> String {
     const SHOWN: usize = 12;
     let like = |value: &str| {
         sought.iter().any(|text| {
@@ -1362,8 +1368,16 @@ fn unlisted_value(field: &str, sought: &[String], mut listed: Vec<&str>) -> Stri
     let texts = texts
         .into_iter()
         .map(|text| display_name(text).into_owned());
+    let advice = if elsewhere.is_empty() {
+        "Use the listed value that you mean".into()
+    } else {
+        format!(
+            "Another source lists it: {}. Select the source that you mean, use a listed value",
+            few(elsewhere)
+        )
+    };
     format!(
-        "The map did not list {field}={} in its measured window. It lists {} for {field}. Use the listed value that you mean, or keep yours if it is rare or new.",
+        "The map did not list {field}={} in its measured window. It lists {} for {field}. {advice}, or keep yours if it is rare or new.",
         first_items(texts, 5),
         first_items(
             listed.into_iter().map(|v| display_name(v).into_owned()),
@@ -5824,7 +5838,7 @@ fn record_kind_gaps(
                 ids.insert(source.id.clone());
             }
             for kind in &relationship.record_kinds {
-                if kind.field == "#Vendor" {
+                if kind.field == "#Vendor" || kind.values_only {
                     continue;
                 }
                 let (values, ids, truncated) = kinds.entry(kind.field.clone()).or_default();
@@ -6340,10 +6354,7 @@ fn ground(
             && !r.uncertain_source
             && !r.field.starts_with(['#', '@'])
             && !r.sought.is_empty()
-            // A number is a known code more often than a guess.
-            && r.sought.iter().all(|text| {
-                !text.contains(['?', '\\']) && text.contains(|c: char| c.is_alphabetic())
-            })
+            && r.sought.iter().all(|text| !text.contains(['?', '\\']))
     };
     let check_case = primary.is_some() && reads.iter().any(case_comparison);
     let case_paths: HashSet<String> = if check_case {
@@ -7120,6 +7131,7 @@ fn ground(
                 .as_ref()
                 .is_none_or(|selectors| !event_family_mismatch(selectors, &r))
         };
+        let mut unlisted = false;
         if seeks_text(&r) {
             let (mut listed, mut closed) = (Vec::new(), true);
             for source in candidates.iter().filter(of_event) {
@@ -7133,26 +7145,40 @@ fn ground(
                         )
                     });
             }
-            if closed
+            let sent = |value: &str| r.sought.iter().any(|text| filter_text_matches(text, value));
+            let elsewhere = labels(mapped.iter().copied().filter(|source| {
+                !candidates.iter().any(|candidate| candidate.id == source.id)
+                    && tag_values(source, &r.field).0.any(|value| sent(value))
+            }));
+            // A number is a known code more often than a guess, unless another source sends it.
+            unlisted = closed
                 && !listed.is_empty()
-                && !r
-                    .sought
-                    .iter()
-                    .any(|text| listed.iter().any(|value| filter_text_matches(text, value)))
-            {
+                && !listed.iter().any(|value| sent(value))
+                && (!elsewhere.is_empty()
+                    || r.sought
+                        .iter()
+                        .all(|text| text.contains(char::is_alphabetic)));
+            if unlisted {
                 record_stage(
                     &mut unlisted_values,
-                    unlisted_value(&r.field, &r.sought, listed),
+                    unlisted_value(&r.field, &r.sought, listed, &elsewhere),
                     r.stage_range,
                 );
             }
         }
-        if check_case && case_comparison(&r) {
+        if check_case && !unlisted && case_comparison(&r) {
             let sources = candidates.iter().filter(of_event);
             let values = sources
                 .clone()
-                .filter_map(|s| samples.get(s.id.as_str())?.get(read.as_str()))
-                .flatten()
+                .flat_map(|s| {
+                    let sampled = samples
+                        .get(s.id.as_str())
+                        .and_then(|fields| fields.get(read.as_str()));
+                    sampled
+                        .into_iter()
+                        .flatten()
+                        .chain(tag_values(s, &r.field).0)
+                })
                 .collect::<Vec<_>>();
             if values.is_empty()
                 && sources

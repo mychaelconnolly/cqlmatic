@@ -335,6 +335,48 @@ fn explicit_record_kinds_field_triggers_ambiguity_and_groupby_resolves_it() {
 }
 
 #[test]
+fn values_listed_for_the_checks_are_no_kinds_of_records() {
+    let list = |values_only: bool| {
+        let mut kind =
+            json!({"field": "event.action", "values": ["allow", "deny"], "truncated": false});
+        if values_only {
+            kind["values_only"] = json!(true);
+        }
+        json!({"record_kinds": [kind]})
+    };
+    let query = "#repo=fw_repo | top(dst)";
+    let result = check(
+        query,
+        Some(&pack(Some(list(true)), "2026-01-01T00:00:00Z")),
+        false,
+    );
+    assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+    assert_no_ambiguity(&result);
+    ambiguity(&check(
+        query,
+        Some(&pack(Some(list(false)), "2026-01-01T00:00:00Z")),
+        false,
+    ));
+
+    // A run that asked for the kinds of the field outweighs one that only listed its values.
+    for (old, fresh, kept) in [
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        let merged = environment::merge(
+            &pack(Some(list(old)), "2026-01-01T00:00:00Z"),
+            &pack(Some(list(fresh)), "2026-02-01T00:00:00Z"),
+        )
+        .unwrap();
+        assert_eq!(
+            merged.data.sources[0]["relationship"]["record_kinds"],
+            list(kept)["record_kinds"]
+        );
+    }
+}
+
+#[test]
 fn merge_unions_record_kind_values_per_field_and_preserves_truncation() {
     let old = pack(
         Some(json!({"record_kinds": [

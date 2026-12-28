@@ -1199,9 +1199,9 @@ fn rate_and_work_boundary() {
             let earlier = mcp::cost(&mcp::inspect_state(&checkpoint).unwrap(), 0).searches;
             // The literal type selector's volume answers its #type facet. 0.1.16, 0.1.20 and the
             // current plan list datasets with the volume, and the current one can take a second
-            // value sample; 0.1.15 and the sampleless plan keep their own figures, the latter
+            // value sample and three value lists; 0.1.15 and the sampleless plan keep their own figures, the latter
             // without the value sample.
-            for (cost, high) in [(current, 21), (v6, 20), (v5, 20)] {
+            for (cost, high) in [(current, 24), (v6, 20), (v5, 20)] {
                 assert_eq!(
                     (cost.expected_low, cost.minimum_all_live, cost.expected_high),
                     (Some(3), Some(3), Some(high))

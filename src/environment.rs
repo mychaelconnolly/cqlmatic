@@ -642,6 +642,9 @@ pub struct RecordKind {
     pub field: String,
     pub values: Vec<String>,
     pub truncated: bool,
+    /// The values are listed for the checks. They do not tell kinds of records apart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub values_only: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -4386,6 +4389,7 @@ fn merge_fields(
                             }
                         }
                         existing.truncated |= entry.truncated;
+                        existing.values_only &= entry.values_only;
                     } else {
                         record_kinds.push(entry);
                     }

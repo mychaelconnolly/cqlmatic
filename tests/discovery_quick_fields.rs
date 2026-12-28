@@ -179,6 +179,8 @@ fn quick_map_observes_analyst_fields_without_another_population_search() {
             "fieldset",
             "tag-batch",
             "record-kind-facet",
+            // The values of event.action.
+            "record-kind-facet",
             "population",
             "value-sample",
             "value-facet"
@@ -207,14 +209,14 @@ fn quick_map_observes_analyst_fields_without_another_population_search() {
     assert!(checked.status.success(), "{result}");
 
     let expected = [&["@timezone", "Vendor.zzkind"][..], &ANALYST, &VENDOR[..3]].concat();
-    assert_eq!(searches[4]["fields"], json!(expected));
+    assert_eq!(searches[5]["fields"], json!(expected));
     let mut expected = expected;
     expected.sort_unstable();
     assert_eq!(measured(&pack), &json!(expected));
     // The value sample projects all twenty selected data fields: address, account and host
     // names first, then other lowercase names, other names and metadata.
     assert_eq!(
-        searches[5]["fields"],
+        searches[6]["fields"],
         json!([
             "destination.ip",
             "dns.question.name",
@@ -238,7 +240,7 @@ fn quick_map_observes_analyst_fields_without_another_population_search() {
             "@timezone"
         ])
     );
-    let query = searches[5]["mcp"]["arguments"]["query_string"]
+    let query = searches[6]["mcp"]["arguments"]["query_string"]
         .as_str()
         .unwrap();
     assert!(

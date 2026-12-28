@@ -1548,13 +1548,22 @@ fn a_text_that_is_not_among_the_listed_kinds_needs_an_answer() {
         // One of the alternatives is listed.
         "event.action=LOGIN or event.action=\"PROCESS/CREATE\"",
         "in(event.action, values=[LOGIN, \"PROCESS/CREATE\"])",
-        // A number is a known code more often than a guess.
+        // A number is a known code more often than a guess. No other source lists it either.
         "event.action=4624",
         "event.action := \"LOGIN\" | event.action=LOGIN",
         "event.action=/login/i",
     ] {
         quiet(&format!("{ALPHA} | {filter}"), &pack);
     }
+    // The listed values also show another letter case, and no sample is missing.
+    let mixed = check(
+        &format!("{ALPHA} | in(event.action, values=[\"process/create\", \"FILE/CREATE\"])"),
+        Some(&pack),
+        false,
+    );
+    no_warning(&mixed, "CQL_UNLISTED_VALUE");
+    one_warning(&mixed, "CQL_VALUE_CASE");
+    assert!(mixed.grounding.values_not_compared.is_empty());
     // The list of a source that also has the field is needed. One without the field does not count.
     let both = "(#repo=alpha_repo or #repo=beta_repo) | event.action=LOGIN";
     let one = check(both, Some(&pack), false);
@@ -1562,6 +1571,28 @@ fn a_text_that_is_not_among_the_listed_kinds_needs_an_answer() {
     let mut more = fields.clone();
     more.push(field("env:repo:beta", "event.action", true));
     quiet(both, &pack_from(sources.clone(), more, "synthetic-view"));
+    // The source that lists the value is named, also for a number.
+    sources[1]["relationship"] = kinds(&["4624", "LOGIN"], false);
+    let mut more = fields.clone();
+    more.push(field("env:repo:beta", "event.action", true));
+    let elsewhere = pack_from(sources.clone(), more, "synthetic-view");
+    for value in ["4624", "LOGIN"] {
+        let result = check(
+            &format!("{ALPHA} | event.action={value}"),
+            Some(&elsewhere),
+            false,
+        );
+        let message = one_warning(&result, "CQL_UNLISTED_VALUE");
+        assert!(
+            message.ends_with("Another source lists it: #repo=beta_repo #type=beta-syslog. Select the source that you mean, use a listed value, or keep yours if it is rare or new."),
+            "{message}"
+        );
+        quiet(
+            &format!("#repo=beta_repo | event.action={value}"),
+            &elsewhere,
+        );
+    }
+    quiet(&format!("{ALPHA} | event.action=4625"), &elsewhere);
     sources[0]["relationship"] = kinds(&listed, true);
     quiet(
         &format!("{ALPHA} | event.action=LOGIN"),
