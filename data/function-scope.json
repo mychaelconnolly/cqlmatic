@@ -1695,11 +1695,30 @@
       "forms": [
         {
           "id": "documented_signature",
-          "signature": "bitfield:extractFlags(field, [onlyTrue], output)",
+          "signature": "bitfield:extractFlags(field, output, [onlyTrue])",
           "conditions": [],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
           "qualification": "Only the argument values, nesting and placement of the linked synthetic cases are exercised; other optional-argument combinations and overloads are not implied.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "bitfield-extractFlags",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
+        },
+        {
+          "id": "omitted_argument_name",
+          "conditions": [],
+          "constraints": [
+            "The documented argument name may be omitted: field.",
+            "The first unnamed argument still supplies the required value."
+          ],
+          "assessment_status": "offline_tested",
+          "reason": "The linked case checks the unnamed value and its typed rendering.",
+          "qualification": "Only the first argument is unnamed in the linked case.",
           "assessment_evidence": [
             {
               "kind": "fixture",
@@ -1729,11 +1748,30 @@
       "forms": [
         {
           "id": "documented_signature",
-          "signature": "bitfield:extractFlagsAsArray([asArray], field, flagNames)",
+          "signature": "bitfield:extractFlagsAsArray(field, flagNames, [asArray])",
           "conditions": [],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
           "qualification": "Only the argument values, nesting and placement of the linked synthetic cases are exercised; other optional-argument combinations and overloads are not implied.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "bitfield-extractFlagsAsArray",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
+        },
+        {
+          "id": "omitted_argument_name",
+          "conditions": [],
+          "constraints": [
+            "The documented argument name may be omitted: field.",
+            "The first unnamed argument still supplies the required value."
+          ],
+          "assessment_status": "offline_tested",
+          "reason": "The linked case checks the unnamed value and its typed rendering.",
+          "qualification": "Only the first argument is unnamed in the linked case.",
           "assessment_evidence": [
             {
               "kind": "fixture",
@@ -1763,11 +1801,30 @@
       "forms": [
         {
           "id": "documented_signature",
-          "signature": "bitfield:extractFlagsAsString([as], field, flagNames, [separator])",
+          "signature": "bitfield:extractFlagsAsString(field, flagNames, [as], [separator])",
           "conditions": [],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
           "qualification": "Only the argument values, nesting and placement of the linked synthetic cases are exercised; other optional-argument combinations and overloads are not implied.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "bitfield-extractFlagsAsString",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
+        },
+        {
+          "id": "omitted_argument_name",
+          "conditions": [],
+          "constraints": [
+            "The documented argument name may be omitted: field.",
+            "The first unnamed argument still supplies the required value."
+          ],
+          "assessment_status": "offline_tested",
+          "reason": "The linked case checks the unnamed value and its typed rendering.",
+          "qualification": "Only the first argument is unnamed in the linked case.",
           "assessment_evidence": [
             {
               "kind": "fixture",
@@ -10330,6 +10387,25 @@
               "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
             }
           ]
+        },
+        {
+          "id": "omitted_argument_name",
+          "conditions": [],
+          "constraints": [
+            "The documented argument name may be omitted: target.",
+            "The first unnamed argument still supplies the required value."
+          ],
+          "assessment_status": "offline_tested",
+          "reason": "The linked case checks the unnamed value and its typed rendering.",
+          "qualification": "Only the first argument is unnamed in the linked case.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "setField",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
         }
       ],
       "catalog_id": "cql:function:setField"
@@ -11531,11 +11607,30 @@
       "forms": [
         {
           "id": "documented_signature",
-          "signature": "text:editDistance([allowTranspositions], [as], [ignoreCase], maxDistance, reference, target)",
+          "signature": "text:editDistance(target, reference, maxDistance, [allowTranspositions], [as], [ignoreCase])",
           "conditions": [],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
           "qualification": "Only the argument values, nesting and placement of the linked synthetic cases are exercised; other optional-argument combinations and overloads are not implied.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "text-editDistance",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
+        },
+        {
+          "id": "omitted_argument_name",
+          "conditions": [],
+          "constraints": [
+            "The documented argument name may be omitted: target.",
+            "The first unnamed argument still supplies the required value."
+          ],
+          "assessment_status": "offline_tested",
+          "reason": "The linked case checks the unnamed value and its typed rendering.",
+          "qualification": "Only the first argument is unnamed in the linked case.",
           "assessment_evidence": [
             {
               "kind": "fixture",
@@ -11588,7 +11683,7 @@
       "forms": [
         {
           "id": "documented_signature",
-          "signature": "text:editDistanceAsArray([allowTranspositions], [asArray], [ignoreCase], maxDistance, references, target)",
+          "signature": "text:editDistanceAsArray(target, references, maxDistance, [allowTranspositions], [asArray], [ignoreCase])",
           "conditions": [],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
@@ -11603,6 +11698,25 @@
           ],
           "constraints": [
             "asArray must end in [], for example \"distances[]\"."
+          ]
+        },
+        {
+          "id": "omitted_argument_name",
+          "conditions": [],
+          "constraints": [
+            "The documented argument name may be omitted: target.",
+            "The first unnamed argument still supplies the required value."
+          ],
+          "assessment_status": "offline_tested",
+          "reason": "The linked case checks the unnamed value and its typed rendering.",
+          "qualification": "Only the first argument is unnamed in the linked case.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "text-editDistanceAsArray",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
           ]
         }
       ],
@@ -13799,8 +13913,8 @@
     }
   ],
   "assessment_summary": {
-    "forms": 538,
-    "offline_tested": 513,
+    "forms": 544,
+    "offline_tested": 519,
     "runtime_pending": 7,
     "unqualified": 15,
     "unsupported": 3

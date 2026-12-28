@@ -3191,9 +3191,8 @@ fn unnamed_first_arguments_keep_named_field_grounding_and_outputs() {
         );
         assert_eq!(reads(&unnamed), reads(&named), "{unnamed}");
         assert!(reads(&unnamed).contains("src.ip"), "{unnamed}");
-        let suffix = output.map_or_else(String::new, |field| format!(" | {field}=*"));
-        let checked = check(&format!("{ALPHA} | {unnamed}{suffix}"), Some(&mapped), true);
-        let control = check(&format!("{ALPHA} | {named}{suffix}"), Some(&mapped), true);
+        let checked = check(&format!("{ALPHA} | {unnamed}"), Some(&mapped), true);
+        let control = check(&format!("{ALPHA} | {named}"), Some(&mapped), true);
         assert_eq!(
             checked.outcome,
             Outcome::Ready,
@@ -3205,6 +3204,31 @@ fn unnamed_first_arguments_keep_named_field_grounding_and_outputs() {
             "{unnamed}"
         );
         assert!(checked.grounding.basis["alpha_repo:alpha-json:src.ip"].starts_with("observed"));
+        if let Some(output) = output {
+            let with_read = |call| {
+                check(
+                    &format!("{ALPHA} | {call} | {output}=*"),
+                    Some(&mapped),
+                    false,
+                )
+            };
+            let checked = with_read(&unnamed);
+            let control = with_read(&named);
+            assert_eq!(checked.outcome, Outcome::Ready, "{unnamed}: {checked:?}");
+            assert_eq!(
+                checked.grounding.basis, control.grounding.basis,
+                "{unnamed}"
+            );
+            assert!(
+                checked
+                    .grounding
+                    .basis
+                    .values()
+                    .any(|basis| basis.starts_with("query-produced")),
+                "{unnamed}: {:?}",
+                checked.grounding.basis
+            );
+        }
         let unknown = check(
             &format!("{ALPHA} | {}", unnamed.replace("src.ip", "unseen")),
             Some(&mapped),

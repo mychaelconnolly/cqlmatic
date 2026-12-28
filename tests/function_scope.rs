@@ -634,8 +634,8 @@ fn form_dispositions_resolve_to_exact_evidence_and_preserve_runtime_limits() {
             }
         }
     }
-    assert_eq!(counts.values().sum::<usize>(), 538);
-    assert_eq!(scope["assessment_summary"]["forms"], 538);
+    assert_eq!(counts.values().sum::<usize>(), 544);
+    assert_eq!(scope["assessment_summary"]["forms"], 544);
     for (status, count) in counts {
         assert_eq!(scope["assessment_summary"][status], count, "{status}");
     }
@@ -662,12 +662,39 @@ fn bundled_parameter_names_match_the_compiled_signature() {
         let valid = |argument: &str| {
             spec.argument_kind(argument).is_some() || (name, argument) == ("replace", "replacement")
         };
-        let supplied: BTreeSet<_> = entry["parameters"]
-            .as_array()
-            .unwrap()
+        let parameters = entry["parameters"].as_array().unwrap();
+        let name_of = |parameter: &Value| parameter["name"].as_str().unwrap().to_owned();
+        let supplied: BTreeSet<_> = parameters.iter().map(name_of).collect();
+        let omittable: BTreeSet<_> = parameters
             .iter()
-            .map(|parameter| parameter["name"].as_str().unwrap())
+            .filter(|parameter| parameter["omittable_name"] == true)
+            .map(name_of)
             .collect();
+        let positional: BTreeSet<_> = spec
+            .positional
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
+        // These entries retain the distinction between the documented annotation and the profile.
+        let annotated_difference: (&[&str], &[&str]) = match name {
+            "getField" => (&["source"], &[]),
+            "math:cosh" => (&["field"], &[]),
+            "setTimeInterval" => (&[], &["start"]),
+            _ => (&[], &[]),
+        };
+        if !positional
+            .difference(&omittable)
+            .map(String::as_str)
+            .eq(annotated_difference.0.iter().copied())
+            || !omittable
+                .difference(&positional)
+                .map(String::as_str)
+                .eq(annotated_difference.1.iter().copied())
+        {
+            mismatches.push(format!(
+                "{name}: positional {positional:?}, omittable {omittable:?}"
+            ));
+        }
         for argument in &supplied {
             if !valid(argument) {
                 mismatches.push(format!("{name}: unknown parameter {argument}"));

@@ -646,7 +646,7 @@
           "minimum": null,
           "maximum": null,
           "default": null,
-          "omittable_name": false
+          "omittable_name": true
         },
         {
           "name": "onlyTrue",
@@ -687,7 +687,7 @@
           "minimum": null,
           "maximum": null,
           "default": null,
-          "omittable_name": false
+          "omittable_name": true
         },
         {
           "name": "flagNames",
@@ -717,7 +717,7 @@
           "minimum": null,
           "maximum": null,
           "default": null,
-          "omittable_name": false
+          "omittable_name": true
         },
         {
           "name": "flagNames",
@@ -5011,7 +5011,7 @@
           "minimum": null,
           "maximum": null,
           "default": "__setField",
-          "omittable_name": false
+          "omittable_name": true
         },
         {
           "name": "value",
@@ -5641,7 +5641,7 @@
           "minimum": null,
           "maximum": null,
           "default": null,
-          "omittable_name": false
+          "omittable_name": true
         }
       ]
     },
@@ -5701,7 +5701,7 @@
           "minimum": null,
           "maximum": null,
           "default": null,
-          "omittable_name": false
+          "omittable_name": true
         }
       ]
     },

@@ -140,6 +140,8 @@ If the combination of index patterns exceeds the analysis budget, the checker re
 
 An argument is `{"value": EXPRESSION}` for a positional argument or `{"name":"ARG","value":EXPRESSION}` for a named argument. `name` defaults to absent. The checker diagnoses duplicate resolved names, excess positional arguments, unknown arguments, and missing required arguments. In typed plans, pass multiple values in one array expression. Plans that supply multiple unnamed resources to `readFile` or multiple unnamed fields to `select` still generate a bracketed list in the original order. `math:mod` accepts only `field` unnamed. Give `divisor` by name, as in `math:mod(y, divisor=3)`.
 
+You may leave off `field=` on the first argument of the three `bitfield:extractFlags` forms. You may leave off `target=` on the first argument of `text:editDistance()` and `text:editDistanceAsArray()`. In `setField("label", value=message)`, the first argument is the target expression and the call writes `label`.
+
 Every expression uses `kind`:
 
 | `kind` | Required fields | Optional fields / behavior |
