@@ -2142,7 +2142,9 @@ impl QueryObservation {
                         comparisons(filter, out)?;
                     }
                 }
-                Filter::Compare { field, op, value } => {
+                Filter::Compare {
+                    field, op, value, ..
+                } => {
                     if let Pattern::Regex { pattern, .. } = value
                         && !crate::language::validate::regex_captures(pattern).is_empty()
                     {
@@ -3195,16 +3197,14 @@ pub fn disjunctive_type_source_hints(query: &str) -> Vec<InventoryHint> {
 
     fn collect_repo(filter: &Filter, repos: &mut BTreeSet<String>, uncertain: &mut bool) {
         match filter {
-            Filter::Compare { field, op, value } if field == "#repo" => {
-                match (op.as_str(), value) {
-                    ("=", Pattern::Text(text))
-                        if !text.trim().is_empty() && !text.contains('*') =>
-                    {
-                        repos.insert(text.clone());
-                    }
-                    _ => *uncertain = true,
+            Filter::Compare {
+                field, op, value, ..
+            } if field == "#repo" => match (op.as_str(), value) {
+                ("=", Pattern::Text(text)) if !text.trim().is_empty() && !text.contains('*') => {
+                    repos.insert(text.clone());
                 }
-            }
+                _ => *uncertain = true,
+            },
             Filter::And(items) => {
                 for item in items {
                     collect_repo(item, repos, uncertain);
@@ -3323,6 +3323,7 @@ pub fn disjunctive_type_source_hints(query: &str) -> Vec<InventoryHint> {
                 field,
                 op,
                 value: Pattern::Text(text),
+                ..
             } if field == "#type" && op == "=" => literal_type(text).map(|t| BTreeSet::from([t])),
             Filter::Or(items) if !items.is_empty() => {
                 let mut out = BTreeSet::new();

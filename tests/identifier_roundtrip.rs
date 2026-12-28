@@ -12,6 +12,7 @@ fn equality(field: &str) -> Filter {
         field: field.into(),
         op: "=".into(),
         value: Pattern::Text("alice".into()),
+        parameterized: false,
     }
 }
 

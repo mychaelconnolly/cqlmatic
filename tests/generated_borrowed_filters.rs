@@ -205,7 +205,9 @@ impl Event<'_> {
     }
     fn filter(&self, f: &Filter) -> bool {
         match f {
-            Filter::Compare { field, op, value } => {
+            Filter::Compare {
+                field, op, value, ..
+            } => {
                 let matched = self
                     .get(field)
                     .is_some_and(|s| matches_pattern(s, op, value));

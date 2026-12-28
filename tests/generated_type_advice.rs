@@ -106,6 +106,7 @@ fn known_tags(filter: &Filter, repo: &str, datasets: &[String]) -> bool {
             field,
             op,
             value: Pattern::Text(value),
+            ..
         } if op == "=" => match field.as_str() {
             "#repo" => value == repo,
             "#event.dataset" => datasets.contains(value),

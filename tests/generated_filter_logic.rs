@@ -135,7 +135,7 @@ struct Run {
     equal_numbers: bool,
     rename_removes: bool,
     start: Event,
-    /// An event that each `or` dropped, and one that got through each branch and the query.
+    /// An event each `or` dropped and one that passed each conjunction, branch and query.
     seen: Vec<(*const (), Event)>,
 }
 
@@ -166,7 +166,7 @@ impl Run {
             Or(_, all) => all.iter().filter(|x| self.cond(x, event)).count() > 0,
             Not(x) => !self.cond(x, event),
         };
-        if !result && is_or(cond) {
+        if !result && is_or(cond) || result && matches!(cond, And(..)) {
             self.see(from_ref(cond).cast());
         }
         result
@@ -211,24 +211,34 @@ struct Parts {
     conditions: Vec<Cond>,
     ors: Vec<Place>,
     branches: Vec<Place>,
+    conjunctions: Vec<Place>,
 }
 
 impl Parts {
-    fn cond(&mut self, cond: &Cond) {
+    fn cond(&mut self, cond: &Cond, positive: bool) {
         if is_or(cond) {
             self.ors.push((from_ref(cond).cast(), condition(cond)));
         }
         match cond {
             Is(..) | In(..) => self.conditions.push(cond.clone()),
-            And(_, all) | Or(_, all) => all.iter().for_each(|x| self.cond(x)),
-            Not(x) => self.cond(x),
+            And(_, all) => all.iter().for_each(|x| self.cond(x, positive)),
+            Or(_, all) => {
+                for alternative in all {
+                    if positive && matches!(alternative, And(..)) {
+                        self.conjunctions
+                            .push((from_ref(alternative).cast(), condition(alternative)));
+                    }
+                    self.cond(alternative, positive);
+                }
+            }
+            Not(x) => self.cond(x, false),
         }
     }
 
     fn steps(mut self, steps: &Steps) -> Self {
         for step in steps {
             match step {
-                Filter(cond) => self.cond(cond),
+                Filter(cond) => self.cond(cond, true),
                 Write(_) => {}
                 Branches(field, all) => {
                     for (guard, steps) in all {
@@ -435,7 +445,12 @@ fn try_reports(
 fn a_reported_contradiction_lets_no_event_through() {
     let places = |query: &Steps, parts: &Parts| {
         let query = (from_ref(query).cast(), text(query));
-        [vec![query], parts.branches.clone()].concat()
+        [
+            vec![query],
+            parts.branches.clone(),
+            parts.conjunctions.clone(),
+        ]
+        .concat()
     };
     try_reports([1400, 73], "CQL_FILTER_CONTRADICTION", places, Parts::clash);
 }
@@ -524,4 +539,240 @@ fn two_texts_for_one_field_are_not_ready() {
             Ok(result.outcome == Outcome::Ready)
         },
     );
+}
+
+/// A required literal can make an OR arm impossible or make the whole OR redundant.
+#[test]
+fn required_equalities_predict_no_effect_in_flat_rows_and_groups() {
+    let atom = || (0..3usize, select(vec!["x", "y", "z"]));
+    let inputs = (
+        atom(),
+        atom(),
+        atom(),
+        prop::option::of(atom()),
+        any::<bool>(),
+        any::<bool>(),
+    );
+    holds(
+        [400, 53],
+        inputs,
+        |(required, left, right, extra, explicit_and, reverse)| {
+            let fields = ["hue", "mark", "zone"];
+            let spelling = |(field, value): (usize, &str)| format!("{}={value}", fields[field]);
+            let beside = spelling(required);
+            let right_text = match extra {
+                Some(extra) => format!("({} {})", spelling(right), spelling(extra)),
+                None => spelling(right),
+            };
+            let or = format!("{} or {right_text}", spelling(left));
+            let and = if explicit_and { " and " } else { " " };
+            let text = if reverse {
+                format!("{or}{and}{beside}")
+            } else {
+                format!("{beside}{and}{or}")
+            };
+
+            let values = [None, Some("x"), Some("y"), Some("z"), Some("w")];
+            let mut seen = [false; 3];
+            for x in values {
+                for y in values {
+                    for z in values {
+                        let event = [x, y, z];
+                        let matches = |(field, value): (usize, &str)| event[field] == Some(value);
+                        if matches(required) {
+                            let a = matches(left);
+                            let b = matches(right) && extra.is_none_or(matches);
+                            seen[0] |= a;
+                            seen[1] |= b;
+                            seen[2] |= !(a || b);
+                        }
+                    }
+                }
+            }
+            let never = !seen[0] || !seen[1];
+            let always = !seen[2];
+            let (result, found) = check(&text)?;
+            let diagnostic = result
+                .diagnostics
+                .iter()
+                .find(|d| d.code == "CQL_OR_NO_EFFECT");
+            if extra.is_none() {
+                prop_assert_eq!(
+                    diagnostic.is_some(),
+                    never || always,
+                    "\n{}\n{}",
+                    text,
+                    found
+                );
+            }
+            if let Some(diagnostic) = diagnostic {
+                if diagnostic.message.contains("always matches") {
+                    prop_assert!(always, "\n{text}\n{found}");
+                } else {
+                    let rendered =
+                        |(field, value): (usize, &str)| format!("{} = \"{value}\"", fields[field]);
+                    let [l, r] = [left, right].map(rendered);
+                    let r = match extra {
+                        Some(extra) => format!("({r} AND {})", rendered(extra)),
+                        None => r,
+                    };
+                    let named = |arm| {
+                        diagnostic
+                            .message
+                            .contains(&format!("`{arm}` never matches"))
+                    };
+                    prop_assert!(
+                        (!seen[0] && named(l)) || (!seen[1] && named(r)),
+                        "\n{text}\n{found}"
+                    );
+                }
+            }
+            Ok(extra.is_none() && (never || always))
+        },
+    );
+}
+
+/// A suggested grouping keeps each OR-separated row and all of its filters.
+#[test]
+fn rewrites_match_the_original_rows_as_groups() {
+    use cqlmatic::language::{ast, parser};
+
+    const TYPES: [&str; 4] = ["amber", "violet", "indigo", "copper"];
+    const NAMES: [&str; 3] = ["hue", "mark", "zone"];
+
+    fn matches(filter: &ast::Filter, kind: Option<&str>, values: &[Option<&str>; 3]) -> bool {
+        use ast::{Filter, Pattern};
+        match filter {
+            Filter::Compare {
+                field,
+                op,
+                value: Pattern::Text(text),
+                ..
+            } if op == "=" => {
+                let actual = if field == "#type" {
+                    kind
+                } else {
+                    values[NAMES.iter().position(|name| name == field).unwrap()]
+                };
+                actual == Some(text)
+            }
+            Filter::And(terms) => terms.iter().all(|term| matches(term, kind, values)),
+            Filter::Or(terms) => terms.iter().any(|term| matches(term, kind, values)),
+            Filter::Not(term) => !matches(term, kind, values),
+            other => panic!("unexpected rewrite filter {other:?}"),
+        }
+    }
+
+    let field = (0..3usize, select(vec!["x", "y", "z"]), any::<bool>());
+    let rows = vec(field, 2..=4);
+    holds([240, 110], rows, |rows| {
+        let query = rows
+            .iter()
+            .enumerate()
+            .map(|(i, &(name, value, negate))| {
+                let not = if negate { "not " } else { "" };
+                format!("#type={} {not}{}={value}", TYPES[i], NAMES[name])
+            })
+            .collect::<Vec<_>>()
+            .join(" or ");
+        let (result, found) = check(&query)?;
+        let warning = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_OR_NO_EFFECT");
+        let suggestion = warning
+            .and_then(|d| d.message.split_once("write `"))
+            .and_then(|(_, text)| text.split_once('`'))
+            .map(|(text, _)| text);
+        let Some(text) = suggestion else {
+            return Err(TestCaseError::fail(format!("{query}\n{found}\nNo rewrite")));
+        };
+        let parsed = parser::parse(text).unwrap();
+        let [ast::Step::Filter(filter)] = parsed.steps.as_slice() else {
+            return Err(TestCaseError::fail(format!("Unexpected rewrite: {text}")));
+        };
+        let values = [None, Some("x"), Some("y"), Some("z"), Some("w")];
+        for kind in TYPES.map(Some).into_iter().chain([None, Some("other")]) {
+            for a in values {
+                for b in values {
+                    for c in values {
+                        let event = [a, b, c];
+                        let expected =
+                            rows.iter().enumerate().any(|(i, &(field, value, negate))| {
+                                kind == Some(TYPES[i]) && (event[field] == Some(value)) != negate
+                            });
+                        let got = matches(filter, kind, &event);
+                        prop_assert_eq!(
+                            got,
+                            expected,
+                            "{}\n{}\n{:?} {:?}",
+                            query,
+                            text,
+                            kind,
+                            event
+                        );
+                    }
+                }
+            }
+        }
+        Ok(true)
+    });
+}
+
+/// A warning in an alternative describes that alternative's filters even when another alternative
+/// passes. Removing an always-true OR preserves matching, and a contradictory AND passes no event.
+#[test]
+fn a_diagnostic_inside_an_alternative_has_the_reported_effect() {
+    let inputs = (0..2usize, any::<bool>(), any::<bool>(), 0..4usize);
+    holds([200, 50], inputs, |(name, inequality, same, depth)| {
+        let op = if inequality { "!=" } else { "=" };
+        let second = if same { "al" } else { "bob" };
+        let terms = vec![Is(name, false, op, "al"), Is(name, false, op, second)];
+        let predicate = if inequality {
+            Or(true, terms)
+        } else {
+            And(" ", terms)
+        };
+        let guard = Is(2, false, "=", "al");
+        let in_branch = |part| And(" ", vec![guard.clone(), part]);
+        let alternate = Is(2, false, "=", "bob");
+        let wrap = |part| {
+            let branch = in_branch(part);
+            let mut filter = Or(true, vec![alternate.clone(), branch]);
+            for _ in 0..depth {
+                filter = Or(true, vec![alternate.clone(), in_branch(filter)]);
+            }
+            filter
+        };
+        let filter = wrap(predicate.clone());
+        let without = wrap(And(" ", vec![]));
+        let query = condition(&filter);
+        let (result, found) = check(&query)?;
+        let code = if inequality {
+            "CQL_FILTER_NO_EFFECT"
+        } else {
+            "CQL_FILTER_CONTRADICTION"
+        };
+        let reports = result.diagnostics.iter().filter(|d| d.code == code).count();
+        let mut eval = Run {
+            equal_numbers: false,
+            rename_removes: false,
+            start: [None; 4],
+            seen: vec![],
+        };
+        let mut equivalent = true;
+        let mut can_pass = false;
+        for val in [None, Some("al"), Some("bob"), Some("Al")] {
+            for tag in [None, Some("al"), Some("bob")] {
+                let mut event = [None; 4];
+                event[name] = val;
+                event[2] = tag;
+                equivalent &= eval.cond(&filter, &event) == eval.cond(&without, &event);
+                can_pass |= eval.cond(&predicate, &event);
+            }
+        }
+        let expected = if inequality { equivalent } else { !can_pass };
+        prop_assert_eq!(reports, usize::from(expected), "{}\n{}", query, found);
+        Ok(expected)
+    });
 }

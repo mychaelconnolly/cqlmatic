@@ -555,6 +555,11 @@ const CASES: &[(&str, &str, &str)] = &[
     ),
     ("CQL_FILTER_NO_EFFECT", "a!=x OR a!=y", "a!=x a!=y"),
     (
+        "CQL_OR_NO_EFFECT",
+        "hue=x mark=y or hue=z",
+        "(hue=x mark=y) or (hue=z)",
+    ),
+    (
         "CQL_UNREACHABLE_BRANCH",
         "case { *; a=x }",
         "case { a=x; * }",

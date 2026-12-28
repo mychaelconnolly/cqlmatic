@@ -64,6 +64,8 @@ pub enum Filter {
         field: String,
         op: String,
         value: Pattern,
+        /// A runtime parameter supplied part of this value, even if it has a default.
+        parameterized: bool,
     },
     And(Vec<Filter>),
     Or(Vec<Filter>),
@@ -568,6 +570,7 @@ impl Filter {
                 field: f,
                 op,
                 value,
+                ..
             } => format!("{} {op} {}", field(f), value.render()),
             Self::And(xs) => format!(
                 "({})",

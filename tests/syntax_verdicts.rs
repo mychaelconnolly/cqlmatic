@@ -1578,7 +1578,7 @@ fn conflicting_filter_constants_require_a_fix() {
         (
             r#"FileName=cmd.exe AND FileName=powershell.exe"#,
             "CQL_FILTER_CONTRADICTION",
-            r#"in(FileName, values=["cmd.exe", "powershell.exe"])"#,
+            r#"(FileName="cmd.exe" or FileName="powershell.exe")"#,
         ),
         (
             "#event_simpleName=ProcessRollup2 | #event_simpleName=DnsRequest | count()",
@@ -1633,7 +1633,7 @@ fn conflicting_filter_constants_require_a_fix() {
         (
             "a!=x OR a!=y",
             "CQL_FILTER_NO_EFFECT",
-            r#"not in(a, values=["x", "y"])"#,
+            r#"(a!="x" and a!="y")"#,
         ),
         (
             "not a=x or (not a=y or b!=z)",

@@ -1208,10 +1208,15 @@ impl Checker<'_> {
             }
             match original_step {
                 Step::Filter(f) if !f.has_call() && !filter_sets_fields(f) => {
-                    if let Some(message) = check_conjunction(f, &mut filter_facts) {
-                        self.emit("CQL_FILTER_CONTRADICTION", message, None, true);
+                    if let Some(conflict) = check_conjunction(f, &mut filter_facts, None) {
+                        self.emit(
+                            "CQL_FILTER_CONTRADICTION",
+                            conflict.message(false),
+                            None,
+                            true,
+                        );
                     }
-                    self.check_inequality_disjunctions(f);
+                    self.check_inequality_disjunctions(f, false);
                 }
                 Step::Assign { field, value } if !matches!(value, Value::Call(_)) => {
                     filter_facts.remove(field.as_str());
@@ -1227,6 +1232,7 @@ impl Checker<'_> {
                         field,
                         op,
                         value: Pattern::Text(text),
+                        ..
                     } = f
                         && matches!(op.as_str(), "=" | "!=")
                         && let Some(day) = [
@@ -2427,22 +2433,28 @@ impl Checker<'_> {
             self.emit("CQL_UNREACHABLE_BRANCH", message, None, true);
         }
     }
-    fn check_inequality_disjunctions(&mut self, f: &Filter) {
+    fn check_inequality_disjunctions(&mut self, f: &Filter, same_disjunction: bool) {
         match f {
             Filter::And(terms) => {
                 for term in terms {
-                    self.check_inequality_disjunctions(term);
+                    self.check_inequality_disjunctions(term, false);
                 }
             }
-            Filter::Or(_) => {
-                if let Some((name, first, second)) = disjoint_inequalities(f, &mut BTreeMap::new())
+            Filter::Or(terms) => {
+                if !same_disjunction
+                    && let Some((name, first, second)) =
+                        disjoint_inequalities(f, &mut BTreeMap::new())
                 {
                     let name = field(name);
                     let first = quote(first);
                     let second = quote(second);
                     self.emit("CQL_FILTER_NO_EFFECT", format!(
-                        "This OR always matches because {name} cannot equal both {first} and {second}. To exclude both values, write not in({name}, values=[{first}, {second}])."
+                        "This OR always matches because {name} cannot equal both {first} and {second}. To exclude both values, write ({name}!={first} and {name}!={second})."
                     ), None, true);
+                }
+                // The same disjunction already includes every descendant joined only by OR.
+                for term in terms {
+                    self.check_inequality_disjunctions(term, true);
                 }
             }
             _ => {}
@@ -2459,6 +2471,7 @@ impl Checker<'_> {
                 field,
                 op,
                 value: Pattern::Text(text),
+                ..
             } if op == "!=" && text.is_empty() => {
                 Some((field.as_str(), format!("{field} != \"\"")))
             }
@@ -2467,6 +2480,7 @@ impl Checker<'_> {
                     field,
                     op,
                     value: Pattern::Text(text),
+                    ..
                 } if op == "=" && text.is_empty() => {
                     Some((field.as_str(), format!("not {field} = \"\"")))
                 }
@@ -2824,7 +2838,9 @@ impl Checker<'_> {
             self.raw_scan_note(None);
         }
         match f {
-            Filter::Compare { field, op, value } => {
+            Filter::Compare {
+                field, op, value, ..
+            } => {
                 self.field(field);
                 self.pattern(
                     value,
@@ -6509,7 +6525,9 @@ fn uses_letter_case(step: &Step, field: &str) -> bool {
 
 fn filter_uses_letter_case(filter: &Filter, input: &str) -> bool {
     match filter {
-        Filter::Compare { field, op, value } if field == input => match value {
+        Filter::Compare {
+            field, op, value, ..
+        } if field == input => match value {
             Pattern::Regex { flags, .. } => !flags.contains('i'),
             Pattern::Text(text) => {
                 matches!(op.as_str(), "=" | "!=") && text.chars().any(char::is_alphabetic)
@@ -8746,7 +8764,7 @@ fn sets_fields(p: &Pipeline) -> bool {
     })
 }
 
-fn filter_sets_fields(filter: &Filter) -> bool {
+pub(super) fn filter_sets_fields(filter: &Filter) -> bool {
     match filter {
         Filter::Compare {
             op,
@@ -8760,7 +8778,7 @@ fn filter_sets_fields(filter: &Filter) -> bool {
     }
 }
 
-fn keeps_fields(call: &Call) -> bool {
+pub(super) fn keeps_fields(call: &Call) -> bool {
     catalog::function(&call.name).is_some_and(|f| f.effect == Effect::Filter)
         && !call_sets_fields(call)
 }
@@ -9527,7 +9545,9 @@ fn narrowing_call(call: &Call) -> bool {
 
 fn narrowing_filter(filter: &Filter) -> bool {
     match filter {
-        Filter::Compare { field, op, value } => {
+        Filter::Compare {
+            field, op, value, ..
+        } => {
             field != "@rawstring"
                 && matches!(op.as_str(), "=" | ">" | ">=" | "<" | "<=")
                 && match value {
@@ -9898,6 +9918,7 @@ fn scalar_comparison(filter: &Filter) -> Option<(&str, &str, bool)> {
         field,
         op,
         value: Pattern::Text(text),
+        parameterized: false,
     } = filter
     else {
         return None;
@@ -9908,7 +9929,7 @@ fn scalar_comparison(filter: &Filter) -> Option<(&str, &str, bool)> {
     Some((field, text, (op == "=") != negated))
 }
 
-fn exact_filter_value(text: &str) -> bool {
+pub(super) fn exact_filter_value(text: &str) -> bool {
     !text.contains(['*', '?'])
 }
 
@@ -10033,18 +10054,55 @@ pub(crate) fn text_pattern(text: &str) -> Option<TextPattern> {
     .then_some(TextPattern::Regex)
 }
 
-fn different_exact_values(a: &str, b: &str) -> bool {
+pub(super) fn different_exact_values(a: &str, b: &str) -> bool {
     a != b && !matches!((a.parse::<f64>(), b.parse::<f64>()), (Ok(a), Ok(b)) if a == b)
+}
+
+#[derive(Clone, Copy)]
+enum ConjunctionConflict<'a> {
+    Presence(&'a str),
+    Exact(&'a str, &'a str, &'a str),
+}
+
+impl ConjunctionConflict<'_> {
+    fn message(self, in_alternative: bool) -> String {
+        let mut message = match self {
+            Self::Presence(name) => format!(
+                "These filters require {} to be both present and absent. Keep only the intended condition.",
+                field(name)
+            ),
+            Self::Exact(name, a, b) => {
+                let name = field(name);
+                let a = quote(a);
+                let b = quote(b);
+                format!(
+                    "{name}={a} and {name}={b} cannot both match. To match either value, write ({name}={a} or {name}={b})."
+                )
+            }
+        };
+        if in_alternative {
+            message.insert_str(0, "This alternative never matches. ");
+        }
+        message
+    }
+}
+
+pub(super) fn alternative_contradiction(
+    filter: &Filter,
+    reported: Option<(&str, &str, &str)>,
+) -> Option<String> {
+    check_conjunction(filter, &mut BTreeMap::new(), reported).map(|conflict| conflict.message(true))
 }
 
 fn check_conjunction<'a>(
     filter: &'a Filter,
     required: &mut BTreeMap<&'a str, RequiredValue<'a>>,
-) -> Option<String> {
+    reported: Option<(&str, &str, &str)>,
+) -> Option<ConjunctionConflict<'a>> {
     if let Filter::And(terms) = filter {
         return terms
             .iter()
-            .find_map(|term| check_conjunction(term, required));
+            .find_map(|term| check_conjunction(term, required, reported));
     }
     let (name, text, equal) = scalar_comparison(filter)?;
     let next = if text == "*" {
@@ -10062,23 +10120,12 @@ fn check_conjunction<'a>(
     let prior = required.entry(name).or_insert(next);
     match (*prior, next) {
         (Absent, Present | Exact(_)) | (Present | Exact(_), Absent) => {
-            let name = field(name);
-            Some(format!(
-                "These filters require {name} to be both present and absent. Keep only the intended condition."
-            ))
+            Some(ConjunctionConflict::Presence(name))
         }
         (Exact(a), Exact(b)) if different_exact_values(a, b) => {
-            let name = field(name);
-            let a = quote(a);
-            let b = quote(b);
-            let filters =
-                format!("{name}={a} and {name}={b} cannot both match. To match either value,");
-            let alternatives = if name.starts_with('#') {
-                format!("write ({name}={a} or {name}={b}).")
-            } else {
-                format!("write in({name}, values=[{a}, {b}]).")
-            };
-            Some(format!("{filters} {alternatives}"))
+            let duplicate = reported
+                .is_some_and(|(f, x, y)| f == name && ((x, y) == (a, b) || (y, x) == (a, b)));
+            (!duplicate).then_some(ConjunctionConflict::Exact(name, a, b))
         }
         (Present, Exact(_)) => {
             *prior = next;
@@ -10289,6 +10336,7 @@ fn leading_fixed_time(pipeline: &Pipeline) -> bool {
                 field,
                 op,
                 value: Pattern::Text(text),
+                ..
             } => {
                 field == "@timestamp"
                     && matches!(op.as_str(), "<" | "<=" | ">" | ">=")

@@ -110,6 +110,7 @@ pub(crate) fn equality(f: &str, v: &Scalar) -> Result<Filter> {
             if s.contains('*') {
                 // CQL quoting does not escape globs; absolute regex anchors preserve literal equality.
                 Ok(Filter::Compare {
+                    parameterized: false,
                     field: f.into(),
                     op: "=".into(),
                     value: Pattern::Regex {
@@ -119,6 +120,7 @@ pub(crate) fn equality(f: &str, v: &Scalar) -> Result<Filter> {
                 })
             } else {
                 Ok(Filter::Compare {
+                    parameterized: false,
                     field: f.into(),
                     op: "=".into(),
                     value: Pattern::Text(s.clone()),
@@ -126,11 +128,13 @@ pub(crate) fn equality(f: &str, v: &Scalar) -> Result<Filter> {
             }
         }
         Scalar::Number(n) => Ok(Filter::Compare {
+            parameterized: false,
             field: f.into(),
             op: "=".into(),
             value: Pattern::Text(number_text(n, Some(f), true)?),
         }),
         Scalar::Boolean(b) => Ok(Filter::Compare {
+            parameterized: false,
             field: f.into(),
             op: "=".into(),
             value: Pattern::Text(b.to_string()),
@@ -139,6 +143,7 @@ pub(crate) fn equality(f: &str, v: &Scalar) -> Result<Filter> {
 }
 fn exists(f: &str, present: bool) -> Filter {
     Filter::Compare {
+        parameterized: false,
         field: f.into(),
         op: if present { "=" } else { "!=" }.into(),
         value: Pattern::Text("*".into()),
@@ -180,6 +185,7 @@ pub fn predicate(p: &Predicate, depth: usize) -> Result<Filter> {
             checked_field(field)?;
             checked_text(pattern)?;
             Ok(Filter::Compare {
+                parameterized: false,
                 field: field.clone(),
                 op: "like".into(),
                 value: Pattern::Text(pattern.clone()),
@@ -242,6 +248,7 @@ pub fn predicate(p: &Predicate, depth: usize) -> Result<Filter> {
             checked_text(pattern)?;
             let positive = match p {
                 Predicate::Glob { .. } => Filter::Compare {
+                    parameterized: false,
                     field: field.clone(),
                     op: "=".into(),
                     value: Pattern::Text(pattern.clone()),
@@ -284,6 +291,7 @@ pub fn predicate(p: &Predicate, depth: usize) -> Result<Filter> {
         } => {
             checked_field(field)?;
             Ok(Filter::Compare {
+                parameterized: false,
                 field: field.clone(),
                 op: comparison(*operator, false).into(),
                 value: Pattern::Text(number_text(value, Some(field), false)?),
