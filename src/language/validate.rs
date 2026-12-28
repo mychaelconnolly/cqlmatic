@@ -5968,21 +5968,37 @@ impl Checker<'_> {
                 }
             }
         }
+        let parameter_rules = catalog::parameter_rules(spec.name);
         for key in ["limit", "max", "maxPerRoot"] {
             if matches!(spec.argument_kind(key), Some("i" | "l"))
-                && !(key == "limit" && matches!(spec.name, "head" | "tail" | "regex"))
-                && let Some(v) = known_args.get(key)
-                && v.unsigned_integer() == Some(0)
+                && !(key == "limit" && matches!(spec.name, "bucket" | "timeChart" | "regex"))
+                && known_args
+                    .get(key)
+                    .and_then(|value| value.unsigned_integer())
+                    == Some(0)
             {
+                let rule = parameter_rules.iter().find(|rule| rule.name == key);
+                if rule
+                    .and_then(|rule| rule.minimum)
+                    .is_some_and(|minimum| minimum > 0.0)
+                {
+                    continue;
+                }
                 self.emit(
                     "CQL_ARGUMENT_RANGE",
-                    format!("'{key}' must be positive."),
+                    argument_range_message(
+                        spec.name,
+                        key,
+                        Some(1.0),
+                        rule.and_then(|rule| rule.maximum),
+                        spec.argument_kind(key) == Some("l"),
+                    ),
                     Some(c),
                     false,
                 );
             }
         }
-        for rule in catalog::parameter_rules(spec.name) {
+        for rule in parameter_rules {
             if neighbor_shown && rule.name == "direction" {
                 continue;
             }

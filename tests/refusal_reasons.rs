@@ -90,7 +90,7 @@ fn timestamp_zone_override_only_applies_to_zone_directives() {
         );
         let text = message(&result, code);
         assert!(
-            text.contains("ignored") && text.contains("Leave out timezone"),
+            text.contains("ignores") && text.contains("Leave out timezone"),
             "{text}"
         );
     }
