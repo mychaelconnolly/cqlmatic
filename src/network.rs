@@ -93,7 +93,7 @@ impl Credentials {
                     d
                 }
             })?;
-            Self::from_bytes(&raw)?
+            Self::from_bytes(storage::text_input(&raw)?)?
         } else {
             Self{client_id:std::env::var("FALCON_CLIENT_ID").map_err(|_|Diagnostic::error("AUTH_MISSING","Set FALCON_CLIENT_ID/FALCON_CLIENT_SECRET or use a protected credential file."))?,client_secret:std::env::var("FALCON_CLIENT_SECRET").map_err(|_|Diagnostic::error("AUTH_MISSING","FALCON_CLIENT_SECRET is missing."))?,member_cid:std::env::var("FALCON_MEMBER_CID").ok(),base_url:std::env::var("FALCON_BASE_URL").ok()}
         };

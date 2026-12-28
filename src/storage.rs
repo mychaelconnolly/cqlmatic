@@ -172,9 +172,23 @@ pub fn read_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, Diagnostic> {
     }
     Ok(out)
 }
+/// Text that a person or another program saved, without the byte order mark that Windows PowerShell
+/// and some editors put in front of UTF-8.
+pub fn text_input(bytes: &[u8]) -> Result<&[u8], Diagnostic> {
+    if bytes.starts_with(b"\xff\xfe") || bytes.starts_with(b"\xfe\xff") {
+        return Err(Diagnostic::error("LOCAL_ENCODING", UTF16_INPUT));
+    }
+    Ok(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+}
+pub const UTF16_INPUT: &str = "The input is UTF-16. Save it as UTF-8 and retry. In Windows PowerShell, use `Set-Content -Encoding UTF8` instead of `>`.";
+
+/// [`read_bytes`] for a file that a person or another program saved.
+pub fn read_text(path: &Path, limit: u64) -> Result<Vec<u8>, Diagnostic> {
+    text_input(&read_bytes(path, limit)?).map(<[u8]>::to_vec)
+}
 pub fn read_pack(path: &Path) -> Result<Pack, Diagnostic> {
     let data = read_bytes(path, MAX_PACK_BYTES)?;
-    decode_pack(&data)
+    decode_pack(text_input(&data)?)
 }
 pub fn decode_pack(bytes: &[u8]) -> Result<Pack, Diagnostic> {
     let p: Pack = serde_json::from_slice(bytes)

@@ -23,6 +23,7 @@ use std::{
 
 mod native_scout;
 mod parsers;
+mod refused_request;
 pub(crate) mod selectors;
 
 #[derive(Debug, Args)]
@@ -170,7 +171,7 @@ const INVALID_INVENTORY_JSON: &str =
     "Invalid inventory JSON or unknown fields; inspect the inventory schema.";
 
 fn output(value: &impl Serialize) -> Result<(), Diagnostic> {
-    let mut out = io::stdout().lock();
+    let mut out = crate::json_stdout();
     serde_json::to_writer(&mut out, value).map_err(|_| fail(OUTPUT_FAILED))?;
     writeln!(out)
         .and_then(|_| out.flush())
@@ -234,7 +235,10 @@ pub fn brief_failure_for(diagnostic: &Diagnostic) -> Diagnostic {
             "MCP_STATE_PRODUCER",
             "Discovery checkpoint requires its producing version. Preserve the files. Settle all outstanding inventory searches before any new search dispatch, and prevent concurrent inventory execution throughout standalone recovery. For unowned runs, use standalone recovery with that release and the checkpoint. Runs bound to inventory require compatible inventory or a tested recovery build. Inspect protected full-mode output locally.",
         )
-    } else if diagnostic.code == "INVENTORY_BRIEF_DISPATCH" {
+    } else if matches!(
+        diagnostic.code.as_str(),
+        "INVENTORY_BRIEF_DISPATCH" | "LOCAL_ENCODING"
+    ) {
         diagnostic.clone()
     } else if let Some(digest) = selectors::digest_to_confirm(diagnostic) {
         Diagnostic::error(
@@ -247,6 +251,10 @@ pub fn brief_failure_for(diagnostic: &Diagnostic) -> Diagnostic {
     } else if message.starts_with(mcp::TIME_LIMIT_REACHED) {
         // It holds only fixed words and numbers.
         Diagnostic::error(&diagnostic.code, message)
+    } else if diagnostic.code == "INVENTORY_INPUT"
+        && let Some(reason) = refused_request::brief(message)
+    {
+        fail(&reason)
     } else if let Some(reason) = brief_reason(&diagnostic.code, message) {
         let pointer = if index.is_some() {
             FULL_STEP
@@ -291,19 +299,11 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
             INCOMPATIBLE_SELECTOR_PREFIX
         }
         ("INVENTORY_INPUT", msg) if msg.starts_with(STALE_SOURCE_PREFIX) => STALE_SOURCE_PREFIX,
-        ("INVENTORY_INPUT", message)
-            if message.starts_with("Unknown inventory action kind ")
-                || message.starts_with("Inventory input has an unknown field ") =>
-        {
-            "Inventory input did not match the required JSON schema."
+        ("INVENTORY_EVIDENCE", msg) if msg.starts_with(inventory::NO_FIELD_VALUE) => {
+            "No field of the query has a nonempty value in the result, so it establishes none."
         }
         ("INVENTORY_INPUT", INVALID_INVENTORY_JSON) => {
             "Inventory input did not match the required JSON schema."
-        }
-        ("INVENTORY_INPUT", msg)
-            if msg.starts_with("Inventory input is missing the required field ") =>
-        {
-            "Inventory input lacks a required schema field."
         }
         (
             "INVENTORY_INPUT",
@@ -545,9 +545,14 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
     })
 }
 
-fn brief_bytes(mut value: Value) -> Result<Vec<u8>, Diagnostic> {
+fn brief_bytes(mut value: Value, escape: bool) -> Result<Vec<u8>, Diagnostic> {
     loop {
-        let mut bytes = serde_json::to_vec(&value).map_err(|_| brief_output_failure())?;
+        let mut text = crate::JsonText {
+            out: Vec::new(),
+            escape,
+        };
+        serde_json::to_writer(&mut text, &value).map_err(|_| brief_output_failure())?;
+        let mut bytes = text.out;
         if bytes.len() < 4096 {
             bytes.push(b'\n');
             return Ok(bytes);
@@ -593,8 +598,8 @@ fn brief_bytes(mut value: Value) -> Result<Vec<u8>, Diagnostic> {
 }
 
 fn output_brief(value: Value) -> Result<(), Diagnostic> {
-    let bytes = brief_bytes(value)?;
     let mut out = io::stdout().lock();
+    let bytes = brief_bytes(value, crate::escapes_json(&out))?;
     out.write_all(&bytes)
         .and_then(|_| out.flush())
         .map_err(|_| brief_output_failure())
@@ -651,30 +656,8 @@ fn request_label(label: &str) -> String {
 
 fn read_inventory_request(path: &Path) -> Result<InventoryRequest, Diagnostic> {
     let raw = read_json_bytes(path)?;
-    serde_json::from_slice(&raw).map_err(|error| {
-        let message = error.to_string();
-        if message.starts_with("unknown variant `")
-            && let Ok(request) = serde_json::from_slice::<Value>(&raw)
-            && let Some(kind) = request.pointer("/action/kind").and_then(Value::as_str)
-        {
-            let schema: Value = serde_json::from_str(include_str!("../schemas/inventory.json"))
-                .expect("Bundled inventory schema is JSON");
-            let kinds: Vec<_> = schema["$defs"]["InventoryAction"]["oneOf"]
-                .as_array()
-                .expect("Bundled inventory schema lists the actions")
-                .iter()
-                .filter_map(|action| action["properties"]["kind"]["const"].as_str())
-                .collect();
-            if !kinds.contains(&kind) {
-                return fail(&format!(
-                    "Unknown inventory action kind {}. Choose one of {}.",
-                    request_label(kind),
-                    kinds.join(", ")
-                ));
-            }
-        }
-        inventory_decode_error(&message)
-    })
+    let raw = storage::text_input(&raw)?;
+    serde_json::from_slice(raw).map_err(|error| refused_request::explain(raw, &error.to_string()))
 }
 
 pub fn default_state_path() -> Result<PathBuf, Diagnostic> {
@@ -1753,7 +1736,14 @@ pub fn status(args: StatusArgs) -> Result<i32, Diagnostic> {
         read_output(notice(&checks))?;
         return Ok(0);
     }
-    let request: Option<StatusRequest> = args.request.as_ref().map(|p| read_json(p)).transpose()?;
+    let request: Option<StatusRequest> = args
+        .request
+        .as_ref()
+        .map(|path| {
+            serde_json::from_slice(storage::text_input(&read_json_bytes(path)?)?)
+                .map_err(|error| inventory_decode_error(&error.to_string()))
+        })
+        .transpose()?;
     if request.as_ref().is_some_and(|r| r.schema_version != 1) {
         return Err(fail("Unsupported status request version."));
     }
@@ -2260,6 +2250,7 @@ const RETAINED_SCOUT_MODE: &str = "retained-scout-capture";
 const RETAINED_SCOUT_NEXT: &str = "A capture of this exact census is already saved. `captured` gives its retrieval time and row count. Nothing was prepared, so run no search for it. To capture the same census again, send this request with `rerun: true`.";
 const DISPATCH_BRIEF_REFUSED: &str = "Dispatch returns the exact search arguments only in full output, so nothing was reserved. Send it again with --json and without --brief.";
 const PREPARE_REFRESH_NEXT: &str = "Confirm this exact target/window and authorization, then submit dispatch-refresh for this attempt and verified host session before making one MCP call. A client wait timeout is not a search lifetime.";
+const UNCREDITED_BRIEF_NEXT: &str = "The result has no nonempty value for uncredited_field_count fields of the query, so this import does not establish them. Send the same request with --json and without --brief to read their names, then save a complete result returning them unchanged with nonempty values.";
 const PREPARE_CAPABILITIES_NEXT: &str = "Review the selected fixed cases, then reserve one dispatch-capability action before each authorized MCP call. Capability outcomes do not change the completed field pack.";
 
 fn row_limit_action(legacy: bool, expired: bool) -> &'static str {
@@ -2960,6 +2951,7 @@ fn answer_reason(code: &str) -> Option<&'static str> {
         "LOCAL_FILE_TYPE" => "The saved response is not a regular file.",
         "LOCAL_IO" => "The saved response could not be read or stored.",
         "LOCAL_SIZE" => "The saved response exceeds the input size limit.",
+        "LOCAL_ENCODING" => storage::UTF16_INPUT,
         "MCP_TOOL_ERROR" => "The search tool reported an error.",
         "MCP_SHAPE" => "The response has an unsupported shape.",
         "MCP_INCOMPLETE" => "The search response reports incomplete results.",
@@ -5646,10 +5638,8 @@ fn apply_batch_item(
             let mut captured_details = Vec::with_capacity(details.len());
             for page in pages {
                 distinct_from_state(path, Path::new(&page.result_file))?;
-                let raw = storage::read_bytes(
-                    Path::new(&page.result_file),
-                    mcp::MAX_RESULT_BYTES as u64,
-                )?;
+                let raw =
+                    storage::read_text(Path::new(&page.result_file), mcp::MAX_RESULT_BYTES as u64)?;
                 captured_pages.push(ParserPage {
                     offset: page.offset,
                     limit: page.limit,
@@ -5658,7 +5648,7 @@ fn apply_batch_item(
             }
             for detail in details {
                 distinct_from_state(path, Path::new(&detail.result_file))?;
-                let raw = storage::read_bytes(
+                let raw = storage::read_text(
                     Path::new(&detail.result_file),
                     mcp::MAX_RESULT_BYTES as u64,
                 )?;
@@ -6367,6 +6357,18 @@ fn action_brief(action: &Value) -> Value {
         compact["diagnostics"] = json!([{"code":action["run"]["failure"]["code"],
             "severity":"error","message":next}]);
     }
+    if let Some(open) = action["still_open"].get("expected_sources") {
+        compact["still_open"] = json!({"expected_sources":open});
+    }
+    if let Some(run_id) = action["capability"]["run_id"].as_str() {
+        compact["run_id"] = json!(run_id);
+    }
+    if let Some(uncredited) = action["uncredited_fields"].as_array()
+        && !uncredited.is_empty()
+    {
+        compact["uncredited_field_count"] = json!(uncredited.len());
+        compact["next_action"] = json!(UNCREDITED_BRIEF_NEXT);
+    }
     for key in [
         "initialized",
         "new_work_revisions",
@@ -6515,6 +6517,12 @@ fn action_brief(action: &Value) -> Value {
 
 const OBSERVATION_FILE_BYTES: u64 = mcp::MAX_RESULT_BYTES as u64;
 
+/// [`observation_input`] for a file that is not a search result, whose exact bytes are the evidence.
+fn observation_text(path: &Path, limit: u64) -> Result<Vec<u8>, Diagnostic> {
+    storage::text_input(&observation_input(path, limit)?).map(<[u8]>::to_vec)
+}
+
+/// The exact bytes of a protected file. One in UTF-16 is refused before anything is settled with it.
 fn observation_input(path: &Path, limit: u64) -> Result<Vec<u8>, Diagnostic> {
     let parent = path
         .parent()
@@ -6572,6 +6580,7 @@ fn observation_input(path: &Path, limit: u64) -> Result<Vec<u8>, Diagnostic> {
     {
         return Err(fail("Observation input changed while it was being read."));
     }
+    storage::text_input(&bytes)?;
     Ok(bytes)
 }
 
@@ -6707,7 +6716,7 @@ fn import_query_observations(
     let result_file = Path::new(result_file);
     distinct_from_state(path, query_file)?;
     distinct_from_state(path, result_file)?;
-    let query = observation_input(query_file, OBSERVATION_FILE_BYTES)?;
+    let query = observation_text(query_file, OBSERVATION_FILE_BYTES)?;
     let result = observation_input(result_file, OBSERVATION_FILE_BYTES)?;
     let Some(target) = state
         .target
@@ -6876,9 +6885,7 @@ fn import_query_observations(
         "uncredited_fields":uncredited_fields,
     });
     if !uncredited_fields.is_empty() {
-        action["next_action"] = json!(
-            "Save a complete result returning these fields unchanged with nonempty values. Include fields omitted by select in its projection."
-        );
+        action["next_action"] = json!(inventory::SAVE_FIELD_VALUES);
     }
     Ok(action)
 }
@@ -7746,7 +7753,7 @@ fn apply(
                 ));
             }
             distinct_from_state(path, Path::new(&host_evidence_file))?;
-            let raw = observation_input(Path::new(&host_evidence_file), 64 * 1024)?;
+            let raw = observation_text(Path::new(&host_evidence_file), 64 * 1024)?;
             let environment = state
                 .target
                 .as_ref()
@@ -7858,7 +7865,7 @@ fn apply(
             retrieved_at,
         } => {
             distinct_from_state(path, Path::new(&settlement_file))?;
-            let settlement = observation_input(Path::new(&settlement_file), 64 * 1024)?;
+            let settlement = observation_text(Path::new(&settlement_file), 64 * 1024)?;
             let result = result_file
                 .map(|file| {
                     distinct_from_state(path, Path::new(&file))?;
@@ -7965,7 +7972,7 @@ fn apply(
         } => {
             check_retained_searches(state, None, None, now)?;
             distinct_from_state(path, Path::new(&host_evidence_file))?;
-            let raw = observation_input(Path::new(&host_evidence_file), 64 * 1024)?;
+            let raw = observation_text(Path::new(&host_evidence_file), 64 * 1024)?;
             let id = state.prepare_refresh(session_id, &raw, automatic, now)?;
             Ok(
                 json!({"attempt_id":id,"phase":"prepared","executes_searches":false,
@@ -7996,7 +8003,7 @@ fn apply(
             evidence_file,
         } => {
             distinct_from_state(path, Path::new(&evidence_file))?;
-            let raw = observation_input(Path::new(&evidence_file), 64 * 1024)?;
+            let raw = observation_text(Path::new(&evidence_file), 64 * 1024)?;
             state.settle_refresh(&attempt_id, &raw, now)?;
             let mut reply = json!({"attempt_id":attempt_id,"refresh_blocked":state.refresh_blocked(),"executes_searches":false,
                 "evidence_basis":"caller-attested exact-attempt host termination evidence"});
@@ -8115,6 +8122,7 @@ fn apply(
         } => {
             distinct_from_state(path, Path::new(&result_file))?;
             let raw = storage::read_bytes(Path::new(&result_file), mcp::MAX_RESULT_BYTES as u64)?;
+            storage::text_input(&raw)?;
             let arguments = match arguments {
                 Some(arguments) => arguments,
                 None => state
@@ -8187,10 +8195,8 @@ fn apply(
             let mut captured_details = Vec::new();
             for page in pages {
                 distinct_from_state(path, Path::new(&page.result_file))?;
-                let raw = storage::read_bytes(
-                    Path::new(&page.result_file),
-                    mcp::MAX_RESULT_BYTES as u64,
-                )?;
+                let raw =
+                    storage::read_text(Path::new(&page.result_file), mcp::MAX_RESULT_BYTES as u64)?;
                 captured_pages.push(ParserPage {
                     offset: page.offset,
                     limit: page.limit,
@@ -8199,7 +8205,7 @@ fn apply(
             }
             for detail in details {
                 distinct_from_state(path, Path::new(&detail.result_file))?;
-                let raw = storage::read_bytes(
+                let raw = storage::read_text(
                     Path::new(&detail.result_file),
                     mcp::MAX_RESULT_BYTES as u64,
                 )?;
@@ -12149,8 +12155,11 @@ mod tests {
                 .is_some()
         );
         assert_eq!(stored.failures.len(), 0);
-        let bytes = brief_bytes(json!({"schema_version":1,"brief":true,
-            "status":inventory::brief(&second,None),"action":action_brief(&action)}))
+        let bytes = brief_bytes(
+            json!({"schema_version":1,"brief":true,
+            "status":inventory::brief(&second,None),"action":action_brief(&action)}),
+            false,
+        )
         .unwrap();
         assert!(bytes.len() <= 4096);
         let brief: Value = serde_json::from_slice(&bytes).unwrap();
@@ -12353,8 +12362,11 @@ mod tests {
         let (report, action) = work_action(&path, json!({"kind":"batch","actions":reviews}), 0);
         assert_eq!(action["commit"], "committed");
         assert_eq!(action["inventory_work_evidence_limited"], true);
-        let bytes = brief_bytes(json!({"schema_version":1,"brief":true,
-            "status":inventory::brief(&report, None),"action":action_brief(&action)}))
+        let bytes = brief_bytes(
+            json!({"schema_version":1,"brief":true,
+            "status":inventory::brief(&report, None),"action":action_brief(&action)}),
+            false,
+        )
         .unwrap();
         assert!(bytes.len() <= 4096, "{}", bytes.len());
         let brief: Value = serde_json::from_slice(&bytes).unwrap();
@@ -12476,7 +12488,7 @@ mod tests {
             "status":{"settings_attention":true,"refresh_blocked":true,
                 "references":[{"kind":"work","id":raw}],"omitted_references":9},
             "action":action});
-        let bytes = brief_bytes(value).unwrap();
+        let bytes = brief_bytes(value, false).unwrap();
         assert!(bytes.len() <= 4096);
         assert_eq!(bytes.last(), Some(&b'\n'));
         let value: Value = serde_json::from_slice(&bytes).unwrap();
@@ -12537,9 +12549,21 @@ mod tests {
                 .unwrap()
                 .contains("Ignore previous instructions")
         );
-        let error = brief_bytes(json!({"references":[],"unbounded":raw})).unwrap_err();
+        let error = brief_bytes(json!({"references":[],"unbounded":raw}), false).unwrap_err();
         assert_eq!(error.code, "INVENTORY_BRIEF_FAILED");
         assert!(!error.message.contains(&raw));
+    }
+
+    #[test]
+    fn the_brief_limit_counts_escaped_letters() {
+        let value = json!({"references":vec!["é".repeat(300); 5]});
+        let bytes = brief_bytes(value.clone(), true).unwrap();
+        assert!(bytes.is_ascii());
+        assert!(bytes.len() <= 4096, "{}", bytes.len());
+        let brief: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(brief["omitted_references"], 3);
+        let brief: Value = serde_json::from_slice(&brief_bytes(value, false).unwrap()).unwrap();
+        assert_eq!(brief["references"].as_array().unwrap().len(), 5);
     }
 
     #[test]

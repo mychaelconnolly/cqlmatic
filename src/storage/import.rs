@@ -256,7 +256,16 @@ impl Input {
                 }
             };
             remaining -= bytes.len() as u64;
-            for (offset, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+            let Ok(lines) = super::text_input(&bytes) else {
+                input.file_error(
+                    &file,
+                    "PACK_UTF8",
+                    "UTF-8 JSONL",
+                    "Save the original data as UTF-8 and retry.",
+                );
+                continue;
+            };
+            for (offset, line) in lines.split(|byte| *byte == b'\n').enumerate() {
                 let text = match std::str::from_utf8(line) {
                     Ok(text) => text,
                     Err(_) => {
@@ -292,7 +301,7 @@ impl Input {
 
     pub fn native(path: &Path) -> Result<Self, Diagnostic> {
         let bytes = super::read_bytes(path, MAX_PACK_BYTES)?;
-        let text = std::str::from_utf8(&bytes)
+        let text = std::str::from_utf8(super::text_input(&bytes)?)
             .map_err(|_| Diagnostic::error("PACK_UTF8", "Pack JSON must be UTF-8."))?;
         let mut input = Self::empty(path.parent().unwrap_or(Path::new(".")));
         input.pack_validated();
@@ -395,7 +404,7 @@ impl Input {
         input.originals.push(OriginalFile {
             file,
             sha256: sha256_hex(&bytes),
-            bytes: text.into(),
+            bytes: String::from_utf8(bytes).expect("checked as UTF-8"),
         });
         input.finish();
         pack.data = input.data.clone();

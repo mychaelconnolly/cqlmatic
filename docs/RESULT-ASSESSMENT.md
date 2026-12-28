@@ -48,7 +48,7 @@ The raw result-file limit is 8 MiB. Full request/JSONL input is limited to 1 MiB
 | --- | --- |
 | `schema_version`, `id` | Version `1` and successfully decoded optional request ID. |
 | `outcome` | `no-findings`, `advisory`, `inconclusive`, or `error`. |
-| `query_sha256` | SHA-256 of the supplied query's exact UTF-8 bytes; whitespace/newlines matter. |
+| `query_sha256` | SHA-256 of the supplied query's exact UTF-8 bytes; whitespace/newlines matter. A byte order mark at the start of the file is not part of the query. |
 | `rows` | Number of normalized result rows, not necessarily total matches. |
 | `caps` | Known numeric limits as `{stage,cap,defaulted}`; includes nested dependencies and is not an execution trace. Limits with unknown numeric values are omitted here and reported in findings. |
 | `columns` | Map from inspected output-column name to `{present,null,empty}` counts; at most the first 1,000 columns by name. |

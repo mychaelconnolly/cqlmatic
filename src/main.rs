@@ -22,7 +22,7 @@ use inventory_cli::default_inventory::Selected;
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, IsTerminal, Read, Write},
     path::{Component, Path, PathBuf},
     process::ExitCode,
     sync::atomic::Ordering,
@@ -175,7 +175,10 @@ struct CheckArgs {
         help = "Emit compact JSON check output with bounded shared notices and no tenant identifier; requires --json or --jsonl"
     )]
     brief: bool,
-    #[arg(value_name = "QUERY", help = "CQL text, or '-' to read stdin")]
+    #[arg(
+        value_name = "QUERY",
+        help = "CQL text, or '-' to read stdin; in Windows PowerShell, put the query into a file and use --file"
+    )]
     query: Option<String>,
     #[arg(long, value_name = "FILE", help = "Read CQL from a file")]
     file: Option<PathBuf>,
@@ -299,7 +302,7 @@ enum EnvCommand {
         full: bool,
         #[arg(
             long,
-            help = "Filter fields by path substring, ignoring ASCII letter case; returns compact paged fields[]/values[] unless --full is set"
+            help = "Filter fields by path substring, ignoring ASCII letter case; a leading # selects tags; returns compact paged fields[]/values[] unless --full is set"
         )]
         field: Option<String>,
         #[arg(
@@ -491,18 +494,53 @@ fn bytes(path: &Path, limit: usize) -> Result<Vec<u8>, Diagnostic> {
         if bytes.len() > limit {
             return Err(input_error("Input byte budget exceeded."));
         }
-        Ok(bytes)
+        storage::text_input(&bytes).map(<[u8]>::to_vec)
     } else {
-        storage::read_bytes(path, limit as u64)
+        storage::read_text(path, limit as u64)
     }
 }
 fn json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Diagnostic> {
     serde_json::from_slice(&bytes(path, MAX_REQUEST_BYTES)?)
         .map_err(|e| Diagnostic::error("REQUEST_JSON", format!("Invalid request: {e}")))
 }
+/// PowerShell reads what a program prints in the console's code page, which changes every letter
+/// outside ASCII. A person at a terminal still sees the letters.
+pub(crate) fn escapes_json(output: &impl IsTerminal) -> bool {
+    cfg!(windows) && !output.is_terminal()
+}
+/// Passes JSON text on, with `\u` escapes for the characters outside ASCII when `escape` is set.
+pub(crate) struct JsonText<W> {
+    pub out: W,
+    pub escape: bool,
+}
+impl<W: Write> Write for JsonText<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.escape {
+            // serde_json hands over whole characters.
+            let text = std::str::from_utf8(bytes).map_err(io::Error::other)?;
+            self.out
+                .write_all(capture_cli::ascii_text(text).as_bytes())?;
+        } else {
+            self.out.write_all(bytes)?;
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+pub(crate) fn json_stdout() -> JsonText<io::StdoutLock<'static>> {
+    let out = io::stdout().lock();
+    let escape = escapes_json(&out);
+    JsonText { out, escape }
+}
+fn json_stderr(text: &str) {
+    let out = io::stderr().lock();
+    let escape = escapes_json(&out);
+    let _ = writeln!(JsonText { out, escape }, "{text}");
+}
 fn output(value: &impl serde::Serialize, pretty: bool) -> Result<(), Diagnostic> {
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
+    let mut out = json_stdout();
     if pretty {
         serde_json::to_writer_pretty(&mut out, value)
     } else {
@@ -1525,13 +1563,18 @@ fn jsonl<T: serde::de::DeserializeOwned>(
         next_line(&mut reader).map_err(|_| input_error("Cannot read request stream."))?
     {
         row += 1;
+        let line = if row == 1 {
+            storage::text_input(&line)?
+        } else {
+            &line
+        };
         if !oversized && line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
         let result = if oversized {
             failed(input_error("Request line exceeds 1 MiB.").at(&format!("/line/{row}")))
         } else {
-            match serde_json::from_slice::<T>(&line) {
+            match serde_json::from_slice::<T>(line) {
                 Ok(r) => analyze(r),
                 Err(e) => failed(
                     Diagnostic::error("REQUEST_JSON", format!("Line {row}: {e}"))
@@ -1785,6 +1828,11 @@ fn assess_jsonl(args: &AssessArgs, pack: Option<&Pack>) -> Result<i32, Diagnosti
         next_line(&mut reader).map_err(|_| input_error("Cannot read request stream."))?
     {
         row += 1;
+        let line = if row == 1 {
+            storage::text_input(&line)?
+        } else {
+            &line
+        };
         if !oversized && line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
@@ -1795,7 +1843,7 @@ fn assess_jsonl(args: &AssessArgs, pack: Option<&Pack>) -> Result<i32, Diagnosti
                 input_error("Request line exceeds 1 MiB.").at(&format!("/line/{row}")),
             )
         } else {
-            match parse_assess_request(&line) {
+            match parse_assess_request(line) {
                 Ok(request) => analyze_assess(request, args, pack),
                 Err(mut diagnostic) => {
                     diagnostic.message = format!("Line {row}: {}", diagnostic.message);
@@ -2074,6 +2122,14 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
             })?;
             // An explicit pack is read alone; otherwise the inventory's saved observations
             // add the value shapes they saw.
+            let input = match (&file, &state) {
+                (Some(file), _) => format!(" {}", capture_cli::shell_word(&file.to_string_lossy())),
+                (None, Some(state)) => format!(
+                    " {}",
+                    capture_cli::shell_flag("--state", &state.to_string_lossy())
+                ),
+                (None, None) => String::new(),
+            };
             let (state, mut p) = match file {
                 Some(file) => (None, storage::read_pack(&file)?),
                 None => {
@@ -2082,7 +2138,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 }
             };
             if let Some(warning) = inventory_cli::selectors::notice(&p)? {
-                eprintln!("{}", json!(warning));
+                json_stderr(&json!(warning).to_string());
             }
             let shapes = || derived_value_shapes(&p, state.as_ref());
             let source_matches = |row: &Value| {
@@ -2093,11 +2149,9 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 })
             };
             let field_matches = |row: &Value| {
-                field.as_deref().is_none_or(|q| {
-                    row["path"]
-                        .as_str()
-                        .is_some_and(|path| inspect_paging::field_matches(path, q))
-                })
+                field
+                    .as_deref()
+                    .is_none_or(|q| inspect_paging::field_matches(row, q))
             };
             if summary {
                 if full || field.is_some() || source.is_some() {
@@ -2106,6 +2160,10 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                     ));
                 }
                 let notes = source_notes(&p, state.as_ref());
+                let mut field_counts = BTreeMap::<&str, usize>::new();
+                for id in p.data.fields.iter().filter_map(|f| f["source_id"].as_str()) {
+                    *field_counts.entry(id).or_default() += 1;
+                }
                 let sources = p
                     .data
                     .sources
@@ -2114,7 +2172,7 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                         let id = source["id"].as_str().unwrap_or("");
                         let mut row = json!({"id":id,"name":source["name"],"selectors":source["selectors"],
                             "inventory_status":source["inventory_status"],
-                            "field_count":p.data.fields.iter().filter(|field| field["source_id"] == id).count()});
+                            "field_count":field_counts.get(id).copied().unwrap_or(0)});
                         add_inventory_source_id(&mut row);
                         add_source_notes(&mut row, &notes);
                         row
@@ -2229,8 +2287,11 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 let mut view = inspect_paging::build_filtered_page(
                     &p,
                     &shapes,
-                    source.as_deref(),
-                    field.as_deref(),
+                    inspect_paging::Selection {
+                        input: &input,
+                        source: source.as_deref(),
+                        field: field.as_deref(),
+                    },
                     limit,
                     offset.unwrap_or(0),
                     continuation.as_deref(),
@@ -2956,10 +3017,8 @@ fn emit_native_discovery(state: &Path, step: mcp::StepOutput) -> Result<i32, Dia
 }
 
 fn emit_failure(diagnostic: &Diagnostic) {
-    let _ = writeln!(
-        io::stderr().lock(),
-        "{}",
-        serde_json::to_string(diagnostic).unwrap_or_else(|_| "{\"code\":\"ERROR\"}".into())
+    json_stderr(
+        &serde_json::to_string(diagnostic).unwrap_or_else(|_| "{\"code\":\"ERROR\"}".into()),
     );
 }
 
@@ -3061,6 +3120,36 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    #[test]
+    fn escaped_json_text_is_ascii_and_holds_the_same_values() {
+        let value = json!({"José":["Müller","😀\n\"","plain"],"n":1});
+        for pretty in [false, true] {
+            let written = |escape| {
+                let mut text = JsonText {
+                    out: Vec::new(),
+                    escape,
+                };
+                if pretty {
+                    serde_json::to_writer_pretty(&mut text, &value).unwrap();
+                } else {
+                    serde_json::to_writer(&mut text, &value).unwrap();
+                }
+                text.out
+            };
+            assert!(written(true).is_ascii());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&written(true)).unwrap(),
+                value
+            );
+            let plain = if pretty {
+                serde_json::to_vec_pretty(&value)
+            } else {
+                serde_json::to_vec(&value)
+            };
+            assert_eq!(written(false), plain.unwrap());
+        }
+    }
 
     fn parsed_discovery(args: Vec<OsString>) -> Result<i32, Diagnostic> {
         let cli = Cli::try_parse_from(args).map_err(|e| input_error(&e.to_string()))?;
