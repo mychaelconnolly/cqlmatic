@@ -850,7 +850,7 @@ fn daily_runs_use_the_import_date_for_undated_negative_fields() {
 }
 
 #[test]
-fn a_legacy_cumulative_map_uses_the_parent_date_after_field_evidence() {
+fn a_legacy_cumulative_map_freezes_the_current_date_on_first_write() {
     let mut initial = pack(
         "2026-01-02T00:00:00Z",
         "2026-01-03T00:00:00Z",
@@ -890,12 +890,20 @@ fn a_legacy_cumulative_map_uses_the_parent_date_after_field_evidence() {
     set_start(&mut new, "2026-01-04T00:00:00Z");
     let (kept, notices) = environment::merge_with_notices(&legacy, &new).unwrap();
     assert_eq!(field(&kept), field(&initial));
-    assert!(notices[0].message.contains(&initial.created_at));
+    assert!(notices[0].message.contains(&legacy.created_at));
     set_start(&mut new, "2026-01-05T00:00:00Z");
     let updated = environment::import_update(&legacy, &new, &BTreeSet::new()).unwrap();
-    assert_eq!(field(&updated.pack), field(&new));
-    let (refreshed, notices) = environment::merge_with_notices(&legacy, &new).unwrap();
-    assert_eq!(field(&refreshed), field(&new));
+    assert_eq!(field(&updated.pack), field(&initial));
+    let mut followup = pack(
+        "2026-01-07T06:00:00Z",
+        "2026-01-07T07:00:00Z",
+        "2026-01-07T08:00:00Z",
+        true,
+        None,
+    );
+    set_start(&mut followup, "2026-01-06T03:00:00Z");
+    let (refreshed, notices) = environment::merge_with_notices(&kept, &followup).unwrap();
+    assert_eq!(field(&refreshed), field(&followup));
     assert!(notices.is_empty(), "{notices:?}");
 }
 
