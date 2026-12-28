@@ -138,7 +138,7 @@ impl Outputs {
         }
         match step {
             Step::Assign { field, value } => {
-                self.assign(field, value);
+                self.assign(field, value, reads);
                 if let Some(call) = catalog::aliased_call(field, value)
                     && call.name.eq_ignore_ascii_case("rename")
                     && let Some(resolved) = catalog::resolve(&call)
@@ -162,9 +162,9 @@ impl Outputs {
         self.read_inputs.retain(|name| !absent(name));
     }
 
-    pub(super) fn assign(&mut self, name: &str, value: &Value) {
-        self.writes_pipe |=
-            holds_pipe(value) || matches!(value, Value::Word(input) if self.pipes.contains(input));
+    /// Records one assignment. `reads` are the fields of its own expression.
+    pub(super) fn assign(&mut self, name: &str, value: &Value, reads: &BTreeSet<String>) {
+        self.writes_pipe = holds_pipe(value) || reads.iter().any(|name| self.pipes.contains(name));
         let fact = match value {
             Value::Call(call) => catalog::resolve(call).and_then(|r| call_fact(&r)),
             Value::Word(input) => self.facts.get(input).cloned(),

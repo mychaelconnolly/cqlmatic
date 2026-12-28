@@ -249,7 +249,21 @@ fn pipes_that_belong_to_the_text_stay_quiet() {
     ] {
         ready(&format!("{pair}{rest}"));
     }
-    ready(r#"eval(pair=format("%s|%s", field=[bird, tree])) | pair="owl|oak""#);
+    for rest in [
+        r#"key=lower(bird)) | pair="owl|oak""#,
+        r#"key=lower(pair)) | key="owl|oak""#,
+        r#"key=pair) | key="owl|oak""#,
+    ] {
+        ready(&format!(
+            r#"eval(pair=format("%s|%s", field=[bird, tree]), {rest}"#
+        ));
+    }
+    // Each assignment of eval() has its own text.
+    warns(
+        r#"eval(pair=format("%s|%s", field=[bird, tree]), key=lower(bird)) | key="owl|newt""#,
+        "CQL_PATTERN_AS_TEXT",
+        "key=/^(?:owl|newt)$/",
+    );
     for (rest, fixed) in [
         (r#"bird="owl|newt""#, "bird=/^(?:owl|newt)$/"),
         (
