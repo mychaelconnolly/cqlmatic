@@ -200,7 +200,10 @@ fn object_array_distances_have_bounded_expression_lists_and_no_scalar_result() {
             .iter()
             .any(|d| d.code == "CQL_ASSIGN_ALIAS")
     );
-    for references in ["[]", "[{}]", "[[\"alice\"]]", "\"alice\""] {
+    ready(check(
+        r#"text:editDistanceAsArray(target=user,references="alice",maxDistance=5)"#,
+    ));
+    for references in ["[]", "[{}]", "[[\"alice\"]]"] {
         assert_ne!(
             check(&format!(
                 "text:editDistanceAsArray(target=user,references={references},maxDistance=5)"

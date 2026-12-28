@@ -139,7 +139,7 @@ fn composite_sequences_inherit_order_and_enforce_child_cardinality() {
 }
 
 #[test]
-fn foreign_tables_do_not_borrow_observations_and_prefixes_preserve_tag_immutability() {
+fn foreign_tables_do_not_borrow_observations() {
     for query in [
         "remoteTable(connection=\"demo\",name=t,query=\"select user from events\")|readFile(t,include=[user])|select([user])",
         "remoteTable(connection=\"demo\",name=t,query={#repo=example|select([user])},include=[user])|readFile(t)|select([user])",
@@ -155,14 +155,22 @@ fn foreign_tables_do_not_borrow_observations_and_prefixes_preserve_tag_immutabil
             "{result:?}"
         );
     }
+}
+
+#[test]
+fn output_prefixes_can_start_with_a_hash() {
     for query in [
         "parseXml(prefix=\"#tag\")",
         "parseCEF(headerprefix=\"#tag\")",
         "parseJson(prefix=\"#tag\")",
         "eventInternals(prefix=\"#tag\")",
     ] {
-        assert_eq!(check(query, false).outcome, Outcome::Invalid, "{query}");
+        assert_eq!(check(query, false).outcome, Outcome::Ready, "{query}");
     }
+}
+
+#[test]
+fn event_metadata_calls_require_pipeline_context() {
     assert_eq!(
         check("x:=eventSize()+1", false).outcome,
         Outcome::Unsupported
@@ -178,7 +186,7 @@ fn lowercase_checks_mutations_in_every_include_mode() {
     for mode in [None, Some("values"), Some("fields"), Some("both")] {
         for (field, outcome) in [
             ("Message", Outcome::Ready),
-            ("#repo", Outcome::Invalid),
+            ("#repo", Outcome::Ready),
             ("*", Outcome::Unsupported),
         ] {
             let suffix = mode
@@ -208,19 +216,11 @@ fn lowercase_checks_mutations_in_every_include_mode() {
                     matches!(mode, Some("fields" | "both")),
                     "{field} {mode:?}: {result:?}"
                 );
-                if outcome == Outcome::Invalid {
-                    assert!(
-                        result
-                            .diagnostics
-                            .iter()
-                            .any(|d| d.code == "CQL_OUTPUT_FIELD")
-                    );
-                }
             }
         }
     }
     let unresolved = check("lowercase([\"#repo\",?field],include=values)", false);
-    assert_eq!(unresolved.outcome, Outcome::Invalid, "{unresolved:?}");
+    assert_eq!(unresolved.outcome, Outcome::Unsupported, "{unresolved:?}");
     assert!(
         unresolved
             .diagnostics

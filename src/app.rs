@@ -1971,9 +1971,9 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
     let resolved = crate::catalog::resolve(c)?;
     if resolved.function.name == "in"
         && resolved.arguments.get("field").is_some_and(|value| {
-            fields_of(value)
-                .iter()
-                .any(|field| matches!(field.as_str(), "#repo" | "#type"))
+            fields_of(value).iter().any(|field| {
+                matches!(field.as_str(), "#repo" | "#type") && !wrote_field(state, field)
+            })
         })
     {
         state.in_selector.set(true);
@@ -1985,13 +1985,7 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
         let aggregations = resolved
             .arguments
             .get("aggregation")
-            .and_then(|v| {
-                if let Value::Array(xs) = v {
-                    Some(xs.as_slice())
-                } else {
-                    None
-                }
-            })
+            .map(|v| v.items())
             .unwrap_or_default();
         let queries = resolved
             .queries
@@ -2471,6 +2465,16 @@ fn scan_queries(value: &Value, state: &Flow, out: &mut GroundingScan<'_>) {
         _ => {}
     }
 }
+/// True when an earlier step wrote the field, or a parser with a prefix such as `#` could have.
+fn wrote_field(state: &Flow, field: &str) -> bool {
+    state.derived.contains(field)
+        || state.conditional.contains(field)
+        || state
+            .unknown_prefixes
+            .iter()
+            .any(|prefix| !prefix.is_empty() && field.starts_with(prefix))
+}
+
 fn selectors(filter: &Filter, found: &mut [BTreeSet<String>; 3]) {
     match filter {
         Filter::Compare {
@@ -2673,26 +2677,26 @@ fn branches_available(branches: &[Flow]) -> Option<BTreeSet<String>> {
 // `ignore_event`: an ordinary map comparison. An event filter only narrows the
 // sources that #repo and #type name, so it cannot make them uncertain.
 fn mentions_source(filter: &Filter, ignore_event: bool) -> bool {
-    mentions_field(filter, "#repo")
-        || mentions_field(filter, "#type")
-        || !ignore_event && mentions_field(filter, "#event_simpleName")
+    mentions_field(filter, &|field| {
+        matches!(field, "#repo" | "#type") || !ignore_event && field == "#event_simpleName"
+    })
 }
-fn positive_discriminators(filter: &Filter, ignore_event: bool) -> bool {
+fn positive_discriminators(filter: &Filter, is_selector: &impl Fn(&str) -> bool) -> bool {
     match filter {
-        _ if !mentions_source(filter, ignore_event) => true,
+        _ if !mentions_field(filter, is_selector) => true,
         Filter::Compare { field, op, value } => {
             field != "#repo"
                 && matches!(value, Pattern::Text(text) if op == "=" && (text == "*" || !text.contains('*')))
         }
         Filter::And(xs) | Filter::Or(xs) => {
-            xs.iter().all(|x| positive_discriminators(x, ignore_event))
+            xs.iter().all(|x| positive_discriminators(x, is_selector))
         }
         _ => false,
     }
 }
-fn mentions_field(filter: &Filter, selected: &str) -> bool {
+fn mentions_field(filter: &Filter, selected: &impl Fn(&str) -> bool) -> bool {
     match filter {
-        Filter::Compare { field, .. } => field == selected,
+        Filter::Compare { field, .. } => selected(field),
         Filter::And(xs) | Filter::Or(xs) => xs.iter().any(|x| mentions_field(x, selected)),
         Filter::Not(x) => mentions_field(x, selected),
         _ => false,
@@ -2704,7 +2708,7 @@ fn relaxed_selector(filter: &Filter, selected: &str) -> bool {
             field == selected && op == "=" && matches!(value, Pattern::Text(text) if text == "*")
         }
         Filter::And(xs) => xs.iter().any(|x| relaxed_selector(x, selected)),
-        Filter::Or(_) => mentions_field(filter, selected),
+        Filter::Or(_) => mentions_field(filter, &|field| field == selected),
         _ => false,
     }
 }
@@ -2740,17 +2744,21 @@ enum SourceAnchor {
     Unresolved,
     Repository,
 }
-fn unresolved_selector(filter: &Filter, anchor: SourceAnchor, ignore_event: bool) -> bool {
+fn unresolved_selector(
+    filter: &Filter,
+    anchor: SourceAnchor,
+    is_selector: &impl Fn(&str) -> bool,
+) -> bool {
     let anchored =
-        || anchor == SourceAnchor::Repository && positive_discriminators(filter, ignore_event);
+        || anchor == SourceAnchor::Repository && positive_discriminators(filter, is_selector);
     match filter {
-        _ if !mentions_source(filter, ignore_event) => false,
+        _ if !mentions_field(filter, is_selector) => false,
         Filter::Compare { op, value, .. } => {
             !matches!(value, Pattern::Text(text) if op == "=" && !text.contains('*')) && !anchored()
         }
         Filter::And(xs) => xs
             .iter()
-            .any(|x| unresolved_selector(x, anchor, ignore_event)),
+            .any(|x| unresolved_selector(x, anchor, is_selector)),
         Filter::Or(_) => !anchored(),
         _ => true,
     }
@@ -2773,14 +2781,20 @@ fn constrain(state: &mut Flow, steps: &[Step], ignore_event: bool) {
             _ => break,
         }
     }
-    for ((slot, ignored), mut values) in [
-        (&mut state.scope.repo, false),
-        (&mut state.scope.type_, false),
-        (&mut state.scope.event, ignore_event),
+    let repo_written = wrote_field(state, "#repo");
+    let type_written = wrote_field(state, "#type");
+    let event_written = wrote_field(state, "#event_simpleName");
+    for ((slot, ignored, written), mut values) in [
+        (&mut state.scope.repo, false, repo_written),
+        (&mut state.scope.type_, false, type_written),
+        (&mut state.scope.event, ignore_event, event_written),
     ]
     .into_iter()
     .zip(found)
     {
+        if written {
+            continue;
+        }
         if let Some(existing) = slot.as_ref() {
             values.insert(existing.clone());
         }
@@ -2799,12 +2813,19 @@ fn constrain(state: &mut Flow, steps: &[Step], ignore_event: bool) {
     } else {
         SourceAnchor::Unresolved
     };
+    let is_selector = |field: &str| match field {
+        "#repo" => !repo_written,
+        "#type" => !type_written,
+        "#event_simpleName" => !ignore_event && !event_written,
+        _ => false,
+    };
     for filter in &filters {
-        let unresolved = unresolved_selector(filter, anchor, ignore_event);
+        let unresolved = unresolved_selector(filter, anchor, &is_selector);
         // Relaxing an event family does not relax a source's type namespace.
         // Keep each restriction so one discriminator cannot broaden the other.
-        state.relaxed_type |= !unresolved && relaxed_selector(filter, "#type");
-        state.relaxed_event |= !unresolved && relaxed_selector(filter, "#event_simpleName");
+        state.relaxed_type |= !type_written && !unresolved && relaxed_selector(filter, "#type");
+        state.relaxed_event |=
+            !event_written && !unresolved && relaxed_selector(filter, "#event_simpleName");
         state.uncertain_source |= unresolved;
     }
 }
@@ -3030,7 +3051,9 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
     if !std::mem::take(&mut out.skip_next_kind_check) && (root || state.scope == Scope::default()) {
         check_record_kinds(p, &state, out, !root);
     }
-    if let Some(types) = first_filters(p, "#type") {
+    if !wrote_field(&state, "#type")
+        && let Some(types) = first_filters(p, "#type")
+    {
         let outer = state.types.as_deref().cloned();
         state.types = Some(Rc::new(outer.into_iter().fold(types, Names::and)));
     }
@@ -3049,7 +3072,7 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
             && index == next_event_block
         {
             let (found, steps) = event_filters(&p.steps[index..], query, out.literal_equalities);
-            if !found.is_empty() {
+            if !found.is_empty() && !wrote_field(&state, "#event_simpleName") {
                 Rc::make_mut(&mut state.event_families).extend(found);
             }
             next_event_block += steps;

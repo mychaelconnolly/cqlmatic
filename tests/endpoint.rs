@@ -143,6 +143,7 @@ fn endpoint_signatures_accept_supported_forms_and_reject_invalid_arguments() {
         "default(field=[user,other],value=0)",
         "format(\"%s\",field=user)",
         "rename([[user,principal],[host,endpoint]])",
+        "rename([[user,\"#type\"]])",
         "lower(user,type=en_US)",
     ] {
         let r = check(q, false);
@@ -169,7 +170,6 @@ fn endpoint_signatures_accept_supported_forms_and_reject_invalid_arguments() {
         "format(\"%s\")",
         "format(\"%s\",field=user,locale=en)",
         "rename(user)",
-        "rename([[user,\"#type\"]])",
         "default(field=user,value=count())",
         "x:=regex(\"x\",strict=false)",
     ] {
