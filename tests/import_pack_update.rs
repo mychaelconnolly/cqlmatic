@@ -630,6 +630,21 @@ fn observation_order_table_covers_sources_and_fields() {
 }
 
 #[test]
+fn a_source_without_selectors_cannot_date_its_fields() {
+    let mut old = measured(5, 4, Some(true), Some(true), "prov:retained");
+    let mut input = measured(8, 7, Some(false), Some(false), "prov:incoming");
+    for pack in [&mut old, &mut input] {
+        pack.data.sources[0]["selectors"] = Value::Null;
+        reseal(pack);
+    }
+    let result = update(&old, &input);
+    assert_eq!(result.not_applied.len(), 1, "{result:?}");
+    assert_eq!(result.not_applied[0].id, FIELD);
+    assert_eq!(result.not_applied[0].reason, "unqualified-incoming");
+    assert_eq!(result.pack.data.fields, old.data.fields);
+}
+
+#[test]
 fn applied_measurements_keep_only_new_deployment_and_old_non_deployment_proofs() {
     let mut old = measured(5, 4, Some(false), Some(false), "prov:stale");
     old.data.provenance[0]["coverage_status"] = json!("stale");

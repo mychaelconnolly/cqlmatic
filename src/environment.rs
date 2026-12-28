@@ -811,8 +811,8 @@ fn deployment_provenance(value: &Value) -> bool {
     )
 }
 
-fn linked_stale_in(provenance: &[Value], ids: &[String]) -> bool {
-    provenance.iter().any(|value| {
+fn linked_stale_in<'a>(provenance: impl IntoIterator<Item = &'a Value>, ids: &[String]) -> bool {
+    provenance.into_iter().any(|value| {
         deployment_provenance(value)
             && value["coverage_status"] == "stale"
             && ids.iter().any(|id| value["id"] == *id)
@@ -829,8 +829,8 @@ type MeasurementKey = (
     time::OffsetDateTime,
 );
 
-fn measurement_key_in(
-    provenance: &[Value],
+fn measurement_key_in<'a>(
+    provenance: impl IntoIterator<Item = &'a Value>,
     created: time::OffsetDateTime,
     provenance_ids: &[String],
     window: &str,
@@ -842,7 +842,7 @@ fn measurement_key_in(
         return None;
     }
     let retrieved = provenance
-        .iter()
+        .into_iter()
         .filter(|value| {
             deployment_provenance(value)
                 && provenance_ids.iter().any(|id| value["id"] == *id)
@@ -1194,31 +1194,28 @@ fn source_measurement_at(
 }
 
 pub(crate) fn field_measurement(pack: &Pack, field: &LegacyField) -> Option<FieldMeasurement> {
-    field_measurement_at(pack, field, parse_time(&pack.created_at).ok()?)
+    let mut sources = pack.data.sources.iter();
+    let source = sources.find(|value| value["id"] == field.source_id);
+    let created = parse_time(&pack.created_at).ok()?;
+    field_measurement_in(source, &pack.data.provenance, field, created)
 }
 
-fn field_measurement_at(
-    pack: &Pack,
+fn field_measurement_in<'a>(
+    source: Option<&Value>,
+    provenance: impl IntoIterator<Item = &'a Value> + Clone,
     field: &LegacyField,
     created: time::OffsetDateTime,
 ) -> Option<FieldMeasurement> {
     if field.evidence_kind != "observed"
         || field.refresh_status.is_some()
-        || linked_stale(pack, &field.provenance_ids)
+        || linked_stale_in(provenance.clone(), &field.provenance_ids)
         || field.is_tag.is_none()
         || field.path.starts_with('#') && field.is_tag == Some(false)
     {
         return None;
     }
     let observed = field.coverage.as_ref()?.observed?;
-    let source = source(
-        pack.data
-            .sources
-            .iter()
-            .find(|value| value["id"] == field.source_id)?,
-    )
-    .ok()?;
-    let selectors = source.selectors?;
+    let selectors: Selectors = typed(source?.get("selectors")?, "source").ok()?;
     if !selectors
         .repo
         .as_ref()
@@ -1230,8 +1227,8 @@ fn field_measurement_at(
     {
         return None;
     }
-    let (end, start, retrieved_at) = measurement_key(
-        pack,
+    let (end, start, retrieved_at) = measurement_key_in(
+        provenance,
         created,
         &field.provenance_ids,
         field.observation_window.as_deref()?,
@@ -1243,6 +1240,48 @@ fn field_measurement_at(
         observed,
         rate: field.coverage.as_ref().and_then(|coverage| coverage.rate),
     })
+}
+
+/// A pack with its sources and proofs by ID. A loop over the fields of a large map would otherwise
+/// search all of them again for each field.
+struct PackIndex<'a> {
+    pack: &'a Pack,
+    sources: BTreeMap<&'a str, usize>,
+    proofs: BTreeMap<&'a str, usize>,
+}
+
+impl<'a> PackIndex<'a> {
+    fn new(pack: &'a Pack) -> Self {
+        Self {
+            pack,
+            sources: record_indices(&pack.data.sources),
+            proofs: record_indices(&pack.data.provenance),
+        }
+    }
+
+    fn proof(&self, id: &str) -> Option<&'a Value> {
+        let index = self.proofs.get(id)?;
+        Some(&self.pack.data.provenance[*index])
+    }
+
+    /// The proofs that a record names.
+    fn linked(&self, ids: &[String]) -> impl Iterator<Item = &'a Value> + Clone {
+        ids.iter().filter_map(|id| self.proof(id))
+    }
+
+    fn linked_stale(&self, ids: &[String]) -> bool {
+        linked_stale_in(self.linked(ids), ids)
+    }
+
+    fn field_measurement(
+        &self,
+        field: &LegacyField,
+        created: time::OffsetDateTime,
+    ) -> Option<FieldMeasurement> {
+        let source = self.sources.get(field.source_id.as_str());
+        let source = source.map(|&index| &self.pack.data.sources[index]);
+        field_measurement_in(source, self.linked(&field.provenance_ids), field, created)
+    }
 }
 
 fn compatible_field_decisions(left: &LegacyField, right: &LegacyField) -> bool {
@@ -2265,7 +2304,7 @@ struct UpdateObservation {
 }
 
 fn update_observation(
-    pack: &Pack,
+    index: &PackIndex<'_>,
     kind: UpdatedRecord,
     record: &Value,
     created: time::OffsetDateTime,
@@ -2273,9 +2312,10 @@ fn update_observation(
     Ok(match kind {
         UpdatedRecord::Source => {
             let record = source(record)?;
-            let stale = source_stale(pack, &record);
+            let stale = source_stale(index.pack, &record);
             let observed = record.evidence.as_ref().and_then(|e| e.observed);
-            let key = source_qualified_measurement_in(&pack.data.provenance, &record, created);
+            let provenance = &index.pack.data.provenance;
+            let key = source_qualified_measurement_in(provenance, &record, created);
             UpdateObservation {
                 key,
                 observed,
@@ -2285,8 +2325,9 @@ fn update_observation(
         UpdatedRecord::Field => {
             let record = field(record)?;
             let stale =
-                record.refresh_status.is_some() || linked_stale(pack, &record.provenance_ids);
-            let key = field_measurement_at(pack, &record, created).map(FieldMeasurement::key);
+                record.refresh_status.is_some() || index.linked_stale(&record.provenance_ids);
+            let measurement = index.field_measurement(&record, created);
+            let key = measurement.map(FieldMeasurement::key);
             let observed = record.coverage.and_then(|c| c.observed);
             UpdateObservation {
                 key,
@@ -2299,32 +2340,31 @@ fn update_observation(
 
 /// The measurement key exposed to existing pack readers (`source_measurement` / `field_measurement`).
 fn pack_reader_measurement(
-    pack: &Pack,
+    index: &PackIndex<'_>,
     kind: UpdatedRecord,
     record: &Value,
     created: time::OffsetDateTime,
 ) -> Result<Option<MeasurementKey>, Diagnostic> {
     Ok(match kind {
-        UpdatedRecord::Source => source_measurement_at(pack, &source(record)?, created),
-        UpdatedRecord::Field => {
-            field_measurement_at(pack, &field(record)?, created).map(FieldMeasurement::key)
-        }
+        UpdatedRecord::Source => source_measurement_at(index.pack, &source(record)?, created),
+        UpdatedRecord::Field => index
+            .field_measurement(&field(record)?, created)
+            .map(FieldMeasurement::key),
     })
 }
 
 /// Latest qualifying own-clock deployment retrieval linked by an applied value observation.
 fn value_qualifying_retrieved_at(
-    pack: &Pack,
+    index: &PackIndex<'_>,
     created: time::OffsetDateTime,
     all_proofs: &[String],
     linked_proofs: &BTreeSet<&str>,
 ) -> Option<time::OffsetDateTime> {
-    if linked_proofs.is_empty() || linked_stale(pack, all_proofs) {
+    if linked_proofs.is_empty() || index.linked_stale(all_proofs) {
         return None;
     }
-    pack.data
-        .provenance
-        .iter()
+    index
+        .linked(all_proofs)
         .filter(|value| {
             deployment_provenance(value)
                 && linked_proofs.contains(id(value))
@@ -2517,12 +2557,13 @@ struct UpdateClockInputs<'a> {
 }
 
 fn protect_update_clock(
-    old: &Pack,
-    candidate: &Pack,
+    old_index: &PackIndex<'_>,
+    new_index: &PackIndex<'_>,
     data: &mut PackData,
     inputs: &UpdateClockInputs<'_>,
     skipped: &mut Vec<NotAppliedRecord>,
 ) -> Result<(time::OffsetDateTime, BTreeSet<String>), Diagnostic> {
+    let old = old_index.pack;
     let retained = &old.data;
     let old_clock = parse_time(&old.created_at)?;
     let mut children = BTreeMap::<_, Vec<_>>::new();
@@ -2561,8 +2602,8 @@ fn protect_update_clock(
             if stripped {
                 continue;
             }
-            if update_observation(candidate, kind, record, clock)?.key != key
-                || pack_reader_measurement(candidate, kind, record, clock)? != raw_key
+            if update_observation(new_index, kind, record, clock)?.key != key
+                || pack_reader_measurement(new_index, kind, record, clock)? != raw_key
             {
                 next_blocked.insert(target.to_owned());
             }
@@ -2611,10 +2652,10 @@ fn protect_update_clock(
                 {
                     continue;
                 }
-                let before_obs = update_observation(old, kind, record, old_clock)?.key;
-                let after_obs = update_observation(old, kind, record, clock)?.key;
-                let before_raw = pack_reader_measurement(old, kind, record, old_clock)?;
-                let after_raw = pack_reader_measurement(old, kind, record, clock)?;
+                let before_obs = update_observation(old_index, kind, record, old_clock)?.key;
+                let after_obs = update_observation(old_index, kind, record, clock)?.key;
+                let before_raw = pack_reader_measurement(old_index, kind, record, old_clock)?;
+                let after_raw = pack_reader_measurement(old_index, kind, record, clock)?;
                 if after_obs != before_obs || after_raw != before_raw {
                     let (_, _, retrieved_at) = after_obs
                         .filter(|_| after_obs != before_obs)
@@ -2646,6 +2687,7 @@ pub fn import_update(
     let retained = &old.data;
     let incoming = &candidate.data;
     let mut ids = import_ids(retained, incoming)?;
+    let (old_index, new_index) = (PackIndex::new(old), PackIndex::new(candidate));
     let old_clock = parse_time(&old.created_at)?;
     let input_clock = parse_time(&candidate.created_at)?;
     let post_clock_incoming: BTreeSet<_> = incoming
@@ -2691,8 +2733,8 @@ pub fn import_update(
         rewrite_proof(&mut fresh, &ids.provenance);
         let kind = UpdatedRecord::Source;
         let Some(&index) = old_sources.get(target) else {
-            let measurement = update_observation(candidate, kind, record, input_clock)?;
-            let raw_key = pack_reader_measurement(candidate, kind, record, input_clock)?;
+            let measurement = update_observation(&new_index, kind, record, input_clock)?;
+            let raw_key = pack_reader_measurement(&new_index, kind, record, input_clock)?;
             let stripped = measurement.key.is_some() || raw_key.is_some();
             if stripped {
                 strip_post_clock_incoming_proofs(
@@ -2751,8 +2793,8 @@ pub fn import_update(
         if fresh == *metadata {
             continue;
         }
-        let measurement = update_observation(candidate, kind, record, input_clock)?;
-        let previous = update_observation(old, kind, prior, old_clock)?;
+        let measurement = update_observation(&new_index, kind, record, input_clock)?;
+        let previous = update_observation(&old_index, kind, prior, old_clock)?;
         let source_boundary = source_evidence_boundary_at(old, prior, old_clock)?.0;
         if let Some(reason) = keep_observation(kind, &measurement, &previous, source_boundary) {
             not_applied(&mut skipped, "sources", original, reason);
@@ -2790,8 +2832,8 @@ pub fn import_update(
             if resolve_unmatched_field_shape(&mut fresh).is_some() {
                 unmatched_shape_conflicts.push((original, target));
             }
-            let measurement = update_observation(candidate, kind, record, input_clock)?;
-            let raw_key = pack_reader_measurement(candidate, kind, record, input_clock)?;
+            let measurement = update_observation(&new_index, kind, record, input_clock)?;
+            let raw_key = pack_reader_measurement(&new_index, kind, record, input_clock)?;
             let stripped = measurement.key.is_some() || raw_key.is_some();
             if stripped {
                 strip_post_clock_incoming_proofs(
@@ -2839,10 +2881,11 @@ pub fn import_update(
             }
             continue;
         }
-        let measurement = update_observation(candidate, kind, record, input_clock)?;
+        let measurement = update_observation(&new_index, kind, record, input_clock)?;
         let mut reason = None;
         for &index in matches {
-            let previous = update_observation(old, kind, &retained.fields[index], old_clock)?;
+            let previous =
+                update_observation(&old_index, kind, &retained.fields[index], old_clock)?;
             reason = keep_observation(kind, &measurement, &previous, old_clock);
             if reason.is_some() {
                 break;
@@ -2929,7 +2972,7 @@ pub fn import_update(
                 .collect()
         };
         if let Some(retrieved_at) =
-            value_qualifying_retrieved_at(candidate, input_clock, &all_proofs, &newly_linked)
+            value_qualifying_retrieved_at(&new_index, input_clock, &all_proofs, &newly_linked)
         {
             value_clocks.push((field_target, retrieved_at));
         }
@@ -2941,8 +2984,13 @@ pub fn import_update(
         additions: &additions,
         value_clocks: &value_clocks,
     };
-    let (clock, date_blocked) =
-        protect_update_clock(old, candidate, &mut data, &clock_inputs, &mut skipped)?;
+    let (clock, date_blocked) = protect_update_clock(
+        &old_index,
+        &new_index,
+        &mut data,
+        &clock_inputs,
+        &mut skipped,
+    )?;
     for (original, target) in unmatched_shape_conflicts {
         if !date_blocked.contains(target) {
             not_applied(&mut skipped, "fields", original, ARRAY_SHAPE_CONFLICT);
@@ -3269,7 +3317,7 @@ impl HeldFields<'_> {
 }
 
 fn field_update(
-    old: &Pack,
+    old: &PackIndex<'_>,
     retained: &LegacyField,
     fresh: &LegacyField,
     retained_measurement: Option<FieldMeasurement>,
@@ -3284,13 +3332,13 @@ fn field_update(
     if incoming_observed.is_none() || (in_batch == Some(false) && incoming_measurement.is_none()) {
         return Ok(FieldUpdate::Keep);
     }
-    let stale = retained.refresh_status.is_some() || linked_stale(old, &retained.provenance_ids);
+    let stale = retained.refresh_status.is_some() || old.linked_stale(&retained.provenance_ids);
     let retained_observed = retained.coverage.as_ref().and_then(|c| c.observed);
     let retained_negative = stale || retained_observed == Some(false);
     let after_undated_negative = retained_measurement.is_none()
         && retained_negative
         && incoming_measurement.is_some_and(|measurement| {
-            parse_time(&old.created_at).is_ok_and(|created| measurement.start > created)
+            parse_time(&old.pack.created_at).is_ok_and(|created| measurement.start > created)
         });
     let conflict = |reason| {
         invalid(&format!(
@@ -3339,7 +3387,7 @@ fn field_update(
                 observed: retained_observed,
                 stale,
             },
-            parse_time(&old.created_at)?,
+            parse_time(&old.pack.created_at)?,
         );
         return Ok(match reason {
             Some(reason) if !compatible => FieldUpdate::Held(reason),
@@ -3721,7 +3769,7 @@ fn array_shape_conflict_notice(
 fn retain_field_metadata(
     fresh: &mut Value,
     matches: &[&Value],
-    provenance: &[Value],
+    old: &PackIndex<'_>,
     field_merge: FieldMerge,
 ) {
     // Preserve explicit nulls on single-record refreshes. A fold can fill them from another match.
@@ -3742,7 +3790,7 @@ fn retain_field_metadata(
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|pid| provenance.iter().find(|p| p["id"] == *pid))
+                .filter_map(|pid| old.proof(pid.as_str()?))
                 .filter_map(|p| p["retrieved_at"].as_str())
                 .collect::<BTreeSet<_>>();
             fresh["retained_context"] =
@@ -3778,9 +3826,9 @@ fn retain_field_metadata(
         }
         for proof in prior["provenance_ids"].as_array().into_iter().flatten() {
             if !evidence.contains(proof)
-                && !provenance
-                    .iter()
-                    .any(|p| p["id"] == *proof && deployment_provenance(p))
+                && !old
+                    .proof(proof.as_str().unwrap_or_default())
+                    .is_some_and(deployment_provenance)
             {
                 evidence.push(proof.clone());
             }
@@ -4250,6 +4298,8 @@ fn merge_fields(
             .or_default()
             .push(prior);
     }
+    let (old_index, new_index) = (PackIndex::new(old), PackIndex::new(candidate));
+    let old_fields = record_indices(&old.data.fields);
     for record in &candidate.data.fields {
         let fresh = field(record)?;
         let (original_source, path, is_tag) = record_field_parts(record);
@@ -4277,7 +4327,8 @@ fn merge_fields(
         }
         f["source_id"] = Value::String(source_id.clone());
         let mut colliding_field = false;
-        if let Some(prior) = old.data.fields.iter().find(|prior| id(prior) == fresh.id) {
+        if let Some(&index) = old_fields.get(fresh.id.as_str()) {
+            let prior = &old.data.fields[index];
             let (prior_source, prior_path, prior_tag) = record_field_parts(prior);
             if field_merge.identity(prior_source, prior_path, prior_tag) != identity {
                 if !colliding_source || prior_source == source_id {
@@ -4290,7 +4341,7 @@ fn merge_fields(
         }
         if let Some(matches) = retained_fields.get(&identity) {
             let first = matches[0];
-            let incoming_measurement = field_measurement(candidate, &fresh);
+            let incoming_measurement = new_index.field_measurement(&fresh, cand_clock);
             let in_batch = field_batches
                 .get(source_id)
                 .map(|batch| field_merge.batch_contains(batch, path, is_tag));
@@ -4300,14 +4351,14 @@ fn merge_fields(
             let mut newest_measurement = None;
             for &prior in matches {
                 let retained = field(prior)?;
-                let prior_measurement = field_measurement(old, &retained);
+                let prior_measurement = old_index.field_measurement(&retained, old_clock);
                 let key = prior_measurement.map(FieldMeasurement::key);
                 if key > newest_measurement {
                     newest = prior;
                     newest_measurement = key;
                 }
                 match field_update(
-                    old,
+                    &old_index,
                     &retained,
                     &fresh,
                     prior_measurement,
@@ -4398,7 +4449,7 @@ fn merge_fields(
             {
                 f["refresh_status"] = Value::String("not-reobserved".into());
             }
-            retain_field_metadata(&mut f, matches, &data.provenance, field_merge);
+            retain_field_metadata(&mut f, matches, &old_index, field_merge);
             if field_merge == FieldMerge::Canonical
                 && let Some(conflict) = resolve_field_shape(&mut f, old, matches, Some(old_clock))
             {
@@ -4461,37 +4512,38 @@ fn merge_fields(
         }
     }
     let selected: BTreeSet<_> = source_ids.values().map(String::as_str).collect();
+    let fresh_by_id = record_indices(&fresh_fields);
     for prior in &mut data.fields {
         let (source_id, path, is_tag) = record_field_parts(prior);
         if !selected.contains(source_id) {
             continue;
         }
-        if let Some(f) = fresh_fields.iter().find(|f| id(f) == id(prior)) {
-            *prior = f.clone();
+        if let Some(&index) = fresh_by_id.get(id(prior)) {
+            *prior = fresh_fields[index].clone();
         } else if !matched_fields.contains(id(prior))
             && field_batches
                 .get(source_id)
                 .is_none_or(|batch| field_merge.batch_contains(batch, path, is_tag))
             && (field_merge == FieldMerge::Historical
-                || field_measurement(old, &field(prior)?).is_none_or(|measurement| {
-                    omission_measurements
-                        .get(source_id)
-                        .is_some_and(|batch| *batch > measurement.key())
-                }))
+                || old_index
+                    .field_measurement(&field(prior)?, old_clock)
+                    .is_none_or(|measurement| {
+                        omission_measurements
+                            .get(source_id)
+                            .is_some_and(|batch| *batch > measurement.key())
+                    }))
         {
             prior["refresh_status"] = Value::String("not-reobserved".into());
         }
     }
-    for f in fresh_fields {
-        if !data.fields.iter().any(|p| id(p) == id(&f)) {
-            data.fields.push(f);
-        }
-    }
+    let new_fields = fresh_fields.into_iter();
+    data.fields
+        .extend(new_fields.filter(|f| !old_fields.contains_key(id(f))));
     for p in &candidate.data.provenance {
         if field_merge == FieldMerge::Canonical && is_source_boundary_record(p) {
             continue;
         }
-        if let Some(prior) = data.provenance.iter().find(|x| id(x) == id(p)) {
+        if let Some(prior) = old_index.proof(id(p)) {
             if prior != p {
                 return Err(invalid(
                     "Conflicting provenance IDs; use a new dated run identity.",
@@ -4501,6 +4553,7 @@ fn merge_fields(
             data.provenance.push(p.clone());
         }
     }
+    let old_values = record_indices(&old.data.values);
     let mut incoming_value_ids: BTreeSet<_> = candidate
         .data
         .values
@@ -4550,7 +4603,7 @@ fn merge_fields(
             used_ids.insert(final_id.clone());
             v["id"] = Value::String(final_id);
         }
-        if let Some(index) = data.values.iter().position(|p| id(p) == id(&v)) {
+        if let Some(&index) = old_values.get(id(&v)) {
             let prior = &data.values[index];
             if prior["field_id"] != v["field_id"] || prior["value"] != v["value"] {
                 return Err(invalid(
