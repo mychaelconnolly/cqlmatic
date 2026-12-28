@@ -1,5 +1,5 @@
 //! Show the two saved checks without reading credentials or contacting either service.
-use super::{InventoryState, ParserRun, load, state_path};
+use super::{InventoryState, ParserRun, default_inventory, load, selected_state};
 use crate::setup_cli;
 use cqlmatic::{
     contracts::Cloud,
@@ -22,12 +22,17 @@ pub(crate) struct ParserAccess {
 
 impl ParserAccess {
     pub(crate) fn read(path: Option<PathBuf>) -> Self {
-        match state_path(path).and_then(|path| load(&path)) {
+        let read = selected_state(path)
+            .and_then(|selected| load(&selected.path).map_err(|error| selected.explain(error)));
+        match read {
             Ok(state) => Self::from_inventory(&state),
-            Err(_) => Self {
-                cloud: None,
-                line: "   CrowdStrike API          Saved inventory unavailable".into(),
-            },
+            Err(error) => {
+                let mut line = "   CrowdStrike API          Saved inventory unavailable".to_owned();
+                if default_inventory::is_explained(&error) {
+                    line = format!("{line}. {}", error.message);
+                }
+                Self { cloud: None, line }
+            }
         }
     }
 
