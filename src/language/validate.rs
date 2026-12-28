@@ -4583,11 +4583,23 @@ impl Checker<'_> {
                 let Some(value) = known_args.get(name) else {
                     continue;
                 };
-                *parsed = interval_value(value, runtime_forms);
                 if let Some(message) = date_text(self.query, value).and_then(endpoint_date_advice) {
                     self.unsupported("CQL_UNSUPPORTED_DURATION", message, Some(c), false);
                     continue;
                 }
+                if value
+                    .text()
+                    .is_some_and(|text| text.trim_start().starts_with('+'))
+                {
+                    self.unsupported(
+                        "CQL_UNSUPPORTED_DURATION",
+                        format!("'{name}' starts with a plus sign, which {} does not support. Write {name}=5m, use now, or write epoch milliseconds without a plus sign.", spec.name),
+                        Some(c),
+                        false,
+                    );
+                    continue;
+                }
+                *parsed = interval_value(value, runtime_forms);
                 if let Some(literal) = value.text()
                     && let Some(milliseconds) = epoch_seconds(literal)
                 {
@@ -4609,18 +4621,6 @@ impl Checker<'_> {
                         format!("A minus sign in '{name}' points {target}. A time without a sign looks back, so write {name}={}.", lookback.render()),
                         Some(c),
                         true,
-                    );
-                    continue;
-                }
-                if value
-                    .text()
-                    .is_some_and(|text| text.trim_start().starts_with('+'))
-                {
-                    self.unsupported(
-                        "CQL_UNSUPPORTED_DURATION",
-                        format!("'{name}' starts with a plus sign, which {} does not support. Write now, a lookback such as 5m, or epoch milliseconds.", spec.name),
-                        Some(c),
-                        false,
                     );
                     continue;
                 }

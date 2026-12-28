@@ -149,6 +149,14 @@ fn malformed_interval_endpoints_do_not_get_order_advice() {
     for (query, name) in [
         (r#"setTimeInterval(start="- 6m")"#, "start"),
         (r#"setTimeInterval(start=9m, end="- 6m")"#, "end"),
+        (
+            r#"setTimeInterval(start="+1700000000000", end=1600000000000)"#,
+            "start",
+        ),
+        (
+            r#"setTimeInterval(start=1700000000000, end="+1600000000000")"#,
+            "end",
+        ),
         (r#"setTimeInterval(start="6mins")"#, "start"),
         (
             r#"join(query={count()}, field=label, start="- 6m")"#,
