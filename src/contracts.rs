@@ -625,6 +625,17 @@ pub struct Grounding {
     pub missing: Vec<String>,
     pub conflicting: Vec<String>,
     pub stale: Vec<String>,
+    /// Mapped sources that the query selects by `#repo` or `#type`, oldest observation first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mapped_sources: Vec<MappedSource>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct MappedSource {
+    pub selector: String,
+    /// When the map last observed the source, or null without a dated observation.
+    pub last_observed: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]

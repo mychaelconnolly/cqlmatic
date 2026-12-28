@@ -80,7 +80,7 @@ fn regex_literal(s: &str) -> String {
     out
 }
 
-fn equality(f: &str, v: &Scalar) -> Result<Filter> {
+pub(crate) fn equality(f: &str, v: &Scalar) -> Result<Filter> {
     checked_field(f)?;
     match v {
         Scalar::Text(s) => {

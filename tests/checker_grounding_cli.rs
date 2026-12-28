@@ -469,6 +469,21 @@ fn unscoped_view_unknown_repo_blocks_check_generate_and_both_guards() {
                 .unwrap()
                 .contains("CQL_UNMAPPED_SOURCE")
         );
+        let new_type = run_guard(
+            &profile,
+            client,
+            &state_path,
+            "#repo=alpha_repo #type=new-parser | select([@timestamp])",
+        )
+        .expect("guard deny");
+        let reason = new_type["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap();
+        assert!(
+            reason.contains("#type is the name of the parser")
+                && reason.contains("does not name it: `#repo=alpha_repo`"),
+            "{reason}"
+        );
 
         let allowed = run_guard(
             &profile,
