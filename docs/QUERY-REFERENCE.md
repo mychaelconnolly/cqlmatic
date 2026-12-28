@@ -147,6 +147,8 @@ An argument is `{"value": EXPRESSION}` for a positional argument or `{"name":"AR
 
 You may leave off `field=` on the first argument of the three `bitfield:extractFlags` forms. You may leave off `target=` on the first argument of `text:editDistance()` and `text:editDistanceAsArray()`. In `setField("label", value=message)`, the first argument is the target expression and the call writes `label`.
 
+The expression arguments to `test()`, `if()`, `coalesce()`, and the `text:` functions for contains, prefix, suffix, length, trim, substring, position, and edit distance read quoted values as text. Use an unquoted field name or `getField("user-name")` to read its value.
+
 Every expression uses `kind`:
 
 | `kind` | Required fields | Optional fields / behavior |

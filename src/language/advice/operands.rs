@@ -1,8 +1,127 @@
 use super::{super::ast::*, checked_filter_edit, comparison_operator, filter_scope::trivia};
+use crate::catalog::{ArgumentRole, Function};
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 const TRUTH: &str = "CQL_TRUTH_OPERAND";
 const TEXT_ORDER: &str = "CQL_TEXT_ORDER";
+
+fn field_read_hint(message: &mut String, name: &str) {
+    if field(name) == name {
+        message.push_str(&format!(" To read the field, write {name} without quotes."));
+    } else if super::super::plan::checked_field(name).is_ok() {
+        message.push_str(&format!(
+            " To read the field, use getField({}).",
+            quote(name)
+        ));
+    }
+}
+
+fn fixed(value: &Value) -> bool {
+    match value {
+        Value::String(_) | Value::Bool(_) | Value::Number(_) => true,
+        Value::Unary { value, .. } => fixed(value),
+        Value::Binary { left, right, .. } => fixed(left) && fixed(right),
+        Value::Array(items) => items.iter().all(fixed),
+        _ => false,
+    }
+}
+
+pub(in crate::language) fn constant_comparison(left: &Value, right: &Value) -> Option<String> {
+    if !(fixed(left) && fixed(right)) {
+        return None;
+    }
+    let operands = if matches!((left, right), (Value::String(_), Value::String(_))) {
+        "fixed texts"
+    } else {
+        "fixed values"
+    };
+    let mut message =
+        format!("This comparison uses {operands} and gives the same result for every event.");
+    for value in [left, right] {
+        if let Value::String(name) = value
+            && name.parse::<f64>().is_err()
+            && !name.is_empty()
+        {
+            field_read_hint(&mut message, name);
+            break;
+        }
+    }
+    Some(message)
+}
+
+pub(in crate::language) fn quoted_text_call(
+    spec: &Function,
+    args: &BTreeMap<String, &Value>,
+    known_field: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let subject = match spec.name {
+        "text:contains" | "text:startsWith" | "text:endsWith" | "text:length" | "text:trim"
+        | "text:substring" | "text:positionOf" => "string",
+        "text:editDistance" | "text:editDistanceAsArray" => "target",
+        _ => return None,
+    };
+    let examined = args.get(subject)?;
+    let constant = args
+        .iter()
+        .all(|(name, value)| spec.argument_role(name) != ArgumentRole::Expression || fixed(value));
+    let name = match examined {
+        Value::String(name) => Some(name.as_str()),
+        _ => None,
+    };
+    if !constant && !name.is_some_and(known_field) {
+        return None;
+    }
+    let mut message = if let Some(name) = name {
+        format!(
+            "{}() reads {} as text for {subject}.",
+            spec.name,
+            quote(name)
+        )
+    } else {
+        format!("{}() calculates from fixed values.", spec.name)
+    };
+    if constant {
+        message.push_str(" The result is the same for every event.");
+    }
+    if let Some(name) = name {
+        field_read_hint(&mut message, name);
+    }
+    Some(message)
+}
+
+pub(in crate::language) fn coalesce_literal(args: &BTreeMap<String, &Value>) -> Option<String> {
+    let items = args.get("expressions")?.items();
+    let candidates = if items.len() > 1 {
+        &items[..items.len() - 1]
+    } else {
+        items
+    };
+    let keeps_empty = args.get("ignoreEmpty").and_then(|option| option.boolean()) == Some(false);
+    let (index, value) = candidates.iter().enumerate().find(|(_, item)| match item {
+        Value::String(text) => !text.is_empty() || keeps_empty,
+        Value::Bool(_) => true,
+        _ => super::super::validate::numeric_literal(item).is_some(),
+    })?;
+    let literal = if matches!(value, Value::String(_)) {
+        "text"
+    } else {
+        "a fixed value"
+    };
+    let mut message = format!("coalesce() reads {} as {literal}.", value.render());
+    if index == 0 {
+        message.push_str(" It returns that value for every event.");
+    } else {
+        message.push_str(" It returns that value if no earlier item supplies one.");
+    }
+    if items.len() > 1 {
+        message.push_str(" The later items are never used.");
+    }
+    if let Value::String(name) = value {
+        field_read_hint(&mut message, name);
+    }
+    Some(message)
+}
 
 fn truth(value: &Value) -> bool {
     matches!(value, Value::Bool(_))

@@ -768,11 +768,11 @@ fn catalog_numeric_bounds_have_literal_boundary_controls() {
         (("tail", "limit"), "tail(BOUND)"),
         (
             ("text:editDistance", "maxDistance"),
-            "text:editDistance(reference=\"x\",target=\"y\",maxDistance=BOUND)",
+            "text:editDistance(reference=\"x\",target=subject,maxDistance=BOUND)",
         ),
         (
             ("text:editDistanceAsArray", "maxDistance"),
-            "text:editDistanceAsArray(references=[\"x\"],target=\"y\",maxDistance=BOUND)",
+            "text:editDistanceAsArray(references=[\"x\"],target=subject,maxDistance=BOUND)",
         ),
         (("timeChart", "buckets"), "timeChart(buckets=BOUND)"),
         (("timeChart", "limit"), "timeChart(limit=BOUND)"),

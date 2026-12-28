@@ -1984,7 +1984,9 @@ impl Checker<'_> {
                         present.contains(name) || tested_present.contains(name)
                     });
                     let previous = std::mem::take(&mut self.fields);
+                    std::mem::swap(&mut self.held_input, &mut held);
                     self.filter(f, tables, true, false, None, false);
+                    std::mem::swap(&mut self.held_input, &mut held);
                     self.show_step_command(first_diagnostic);
                     if self.advises
                         && after_aggregate
@@ -2107,6 +2109,7 @@ impl Checker<'_> {
                             self.emit("CQL_ASSIGN_ALIAS", "Direct assignment and an explicit as argument cannot be combined; choose one output name.", Some(call), false);
                         }
                     }
+                    std::mem::swap(&mut self.held_input, &mut held);
                     if let Some(call) = catalog::aliased_call(field, value) {
                         let args = self.function(&call, tables, false, false, false);
                         self.projected_reads(
@@ -2170,6 +2173,7 @@ impl Checker<'_> {
                             present.insert(field.clone());
                         }
                     }
+                    std::mem::swap(&mut self.held_input, &mut held);
                     timestamp_written |= field == "@timestamp";
                     implicit_time &= field != catalog::SELECT_IMPLICIT_TIMESTAMP;
                     if self.track_times {
@@ -4386,9 +4390,15 @@ impl Checker<'_> {
                         );
                     }
                 }
-                if let Some((code, message)) =
-                    advice::operands::warning(v, self.query, self.stage_range, self.advises)
-                {
+                let operand_warning =
+                    advice::operands::warning(v, self.query, self.stage_range, self.advises);
+                let constant_warning = if comparison {
+                    advice::operands::constant_comparison(left, right)
+                        .map(|message| ("CQL_CONSTANT_TEST", message))
+                } else {
+                    None
+                };
+                for (code, message) in operand_warning.into_iter().chain(constant_warning) {
                     let mut diagnostic = Diagnostic::warning(code, message);
                     diagnostic.span = range
                         .as_ref()
@@ -4896,33 +4906,18 @@ impl Checker<'_> {
                 args.get("ignoreCase").and_then(|value| value.boolean()) == Some(true);
             self.check_text_patterns(name, &values, negated, ignore_case, Some(c), None);
         }
-        if spec.name == "test"
-            && let Some(Value::Binary {
-                left, op, right, ..
-            }) = args.get("expression")
-            && matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=")
-            && left != right
-            && let Value::String(name) = left.as_ref()
-            && (matches!(right.as_ref(), Value::String(_) | Value::Bool(_))
-                || numeric_literal(right).is_some())
-            && name.parse::<f64>().is_err()
-        {
-            let values = if matches!(right.as_ref(), Value::String(_)) {
-                "fixed texts"
-            } else {
-                "fixed values"
-            };
-            let mut message =
-                format!("This test compares {values} and gives the same result for every event.");
-            if field(name) == *name {
-                message.push_str(&format!(" To read the field, write {name} without quotes."));
-            } else if super::plan::checked_field(name).is_ok() {
-                message.push_str(&format!(
-                    " To read the field, use getField({}).",
-                    quote(name)
-                ));
-            }
+        if let Some(message) = advice::operands::quoted_text_call(spec, &args, |name| {
+            self.known_field(name)
+                || self.fields.contains(name)
+                || self.held_input.contains(name)
+                || self.local_binding(name).is_some()
+        }) {
             self.emit("CQL_CONSTANT_TEST", message, Some(c), true);
+        }
+        if spec.name == "coalesce"
+            && let Some(message) = advice::operands::coalesce_literal(&args)
+        {
+            self.emit("CQL_COALESCE_TEXT", message, Some(c), true);
         }
         if spec.name == "concat"
             && let Some(Value::Array(fields)) = args.get("field")
@@ -6789,12 +6784,13 @@ impl Checker<'_> {
             }
         }
         if spec.name == "getField" && !matches!(args.get("source"), Some(Value::String(_))) {
-            self.emit(
-                "CQL_DYNAMIC_FIELD",
-                "The runtime field name is not statically grounded.",
-                Some(c),
-                true,
-            );
+            let message = match args.get("source") {
+                Some(Value::Word(name)) => format!(
+                    "getField({name}) reads the field whose name is stored in {name}. To read {name} itself, write {name}."
+                ),
+                _ => "The runtime field name is not statically grounded.".into(),
+            };
+            self.emit("CQL_DYNAMIC_FIELD", message, Some(c), true);
         }
         args
     }

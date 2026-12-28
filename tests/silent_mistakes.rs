@@ -181,7 +181,7 @@ fn bare_units_read_fields_in_expressions() {
 fn expression_literals_need_quoting_or_numeric_spelling() {
     for (query, raw, replacement) in [
         ("test(ip == 10.0.0.1)", "10.0.0.1", r#""10.0.0.1""#),
-        ("x := coalesce([1.2.3, 0])", "1.2.3", r#""1.2.3""#),
+        ("x := coalesce([candidate, 1.2.3])", "1.2.3", r#""1.2.3""#),
         ("x := if(TRUE, then=1, else=2)", "TRUE", "true"),
         ("eval(x = FALSE)", "FALSE", "false"),
         ("x := 0xC0000234", "0xC0000234", "3221226036"),

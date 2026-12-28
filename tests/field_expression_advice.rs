@@ -263,6 +263,7 @@ fn a_quoted_field_in_a_constant_test_is_blocking() {
         r#"test("event.action" == "deny")"#,
         r#"test("event.action" != "deny")"#,
         r#"test("bytes" > 1000)"#,
+        r#"test("bytes" == "bytes")"#,
     ] {
         expect(query, Outcome::NeedsFix, "CQL_CONSTANT_TEST");
     }
@@ -270,10 +271,189 @@ fn a_quoted_field_in_a_constant_test_is_blocking() {
         r#"test(event.action == "deny")"#,
         r#"test("event.action" == observed_label)"#,
         r#"test(event.action == "event.action")"#,
-        r#"test("bytes" == "bytes")"#,
     ] {
         quiet(query, "CQL_CONSTANT_TEST");
     }
+}
+
+#[test]
+fn fixed_comparisons_warn_in_nested_expressions() {
+    for (query, fixed) in [
+        (
+            r#"x := if("status" == "ok", then=1, else=0)"#,
+            r#"x := if(status == "ok", then=1, else=0)"#,
+        ),
+        (
+            "case { test(1 < 2) | x := 1; * }",
+            "case { test(rank < 2) | x := 1; * }",
+        ),
+        (r#"x := !("status" == "ok")"#, r#"x := !(status == "ok")"#),
+        (
+            "x := coalesce([true == false, flag])",
+            "x := coalesce([flag == false, fallback])",
+        ),
+        (
+            r#"eval(x = "region" == "east")"#,
+            r#"eval(x = region == "east")"#,
+        ),
+    ] {
+        let message = expect(query, Outcome::NeedsFix, "CQL_CONSTANT_TEST");
+        assert!(
+            message.contains("same result for every event"),
+            "{query}: {message}"
+        );
+        quiet(fixed, "CQL_CONSTANT_TEST");
+    }
+    for query in ["test(true)", "x := 1", "x := if(true, then=1, else=0)"] {
+        quiet(query, "CQL_CONSTANT_TEST");
+    }
+}
+
+#[test]
+fn quoted_text_arguments_warn_when_fixed_or_when_the_subject_is_a_known_field() {
+    for (query, field, fixed) in [
+        (
+            r#"text:contains(string="message", substring="alert")"#,
+            "message",
+            r#"text:contains(string=message, substring="alert")"#,
+        ),
+        (
+            r#"text:startsWith(string="message", substring="a")"#,
+            "message",
+            r#"text:startsWith(string=message, substring="a")"#,
+        ),
+        (
+            r#"text:endsWith(string="message", substring="z")"#,
+            "message",
+            r#"text:endsWith(string=message, substring="z")"#,
+        ),
+        (
+            r#"x := text:length("message")"#,
+            "message",
+            "x := text:length(message)",
+        ),
+        (
+            r#"x := text:trim("message")"#,
+            "message",
+            "x := text:trim(message)",
+        ),
+        (
+            r#"x := text:substring("message", begin=0, end=3)"#,
+            "message",
+            "x := text:substring(message, begin=0, end=3)",
+        ),
+        (
+            r#"x := text:positionOf("message", character="a")"#,
+            "message",
+            r#"x := text:positionOf(message, character="a")"#,
+        ),
+        (
+            r#"x := text:editDistance("message", reference="alert", maxDistance=9)"#,
+            "message",
+            r#"x := text:editDistance(message, reference="alert", maxDistance=9)"#,
+        ),
+        (
+            r#"text:editDistanceAsArray("message", references=["alert", "ok"], maxDistance=9)"#,
+            "message",
+            r#"text:editDistanceAsArray(message, references=["alert", "ok"], maxDistance=9)"#,
+        ),
+        (
+            r#"message := "data" | text:contains("message", substring=needle)"#,
+            "message",
+            r#"message := "data" | text:contains(message, substring=needle)"#,
+        ),
+        (
+            r#"x := length(message) | text:contains("message", substring=needle)"#,
+            "message",
+            r#"x := length(message) | text:contains(message, substring=needle)"#,
+        ),
+        (
+            r#"x := length(message) | y := text:substring("message", begin=start)"#,
+            "message",
+            "x := length(message) | y := text:substring(message, begin=start)",
+        ),
+    ] {
+        let message = expect(query, Outcome::NeedsFix, "CQL_CONSTANT_TEST");
+        assert!(
+            message.contains(&format!("write {field} without quotes")),
+            "{query}: {message}"
+        );
+        quiet(fixed, "CQL_CONSTANT_TEST");
+    }
+    let message = expect(
+        r#"x := text:length("error-message")"#,
+        Outcome::NeedsFix,
+        "CQL_CONSTANT_TEST",
+    );
+    assert!(
+        message.contains(r#"getField("error-message")"#),
+        "{message}"
+    );
+    quiet(
+        r#"x := text:length(getField("error-message"))"#,
+        "CQL_CONSTANT_TEST",
+    );
+    for query in [
+        r#"text:contains(string="one,two", substring=label)"#,
+        r#"text:contains(string=lower("message"), substring="alert")"#,
+        r#"text:positionOf(message, character="delimiter")"#,
+        r#"length("message") | lower("message") | upper("message") | round("n")"#,
+        r#"concat(["a","b"]) | format("%s", field=["a"]) | regex("ok", field="message")"#,
+    ] {
+        quiet(query, "CQL_CONSTANT_TEST");
+    }
+}
+
+#[test]
+fn coalesce_reports_literals_that_preempt_field_reads() {
+    for (query, hint, fixed) in [
+        (
+            r#"x := coalesce(["primary", backup])"#,
+            "write primary without quotes",
+            "x := coalesce([primary, backup])",
+        ),
+        (
+            r#"x := coalesce([missing, "fallback", backup])"#,
+            "if no earlier item supplies one",
+            r#"x := coalesce([missing, backup, "fallback"])"#,
+        ),
+        (
+            r#"x := coalesce("primary", "backup")"#,
+            "later items are never used",
+            "x := coalesce(primary, backup)",
+        ),
+        (
+            r#"x := coalesce("primary")"#,
+            "for every event",
+            "x := coalesce(primary)",
+        ),
+        (
+            r#"x := coalesce(["", primary], ignoreEmpty=false)"#,
+            "later items are never used",
+            r#"x := coalesce([primary, ""], ignoreEmpty=false)"#,
+        ),
+        (
+            "x := coalesce([0, primary])",
+            "reads 0 as a fixed value",
+            "x := coalesce([primary, 0])",
+        ),
+    ] {
+        let message = expect(query, Outcome::NeedsFix, "CQL_COALESCE_TEXT");
+        assert!(message.contains(hint), "{query}: {message}");
+        quiet(fixed, "CQL_COALESCE_TEXT");
+    }
+    quiet(r#"x := coalesce(["", primary])"#, "CQL_COALESCE_TEXT");
+}
+
+#[test]
+fn dynamic_field_diagnostic_explains_name_indirection() {
+    let message = expect("x := getField(key)", Outcome::Ready, "CQL_DYNAMIC_FIELD");
+    assert_eq!(
+        message,
+        "getField(key) reads the field whose name is stored in key. To read key itself, write key."
+    );
+    quiet("x := key", "CQL_DYNAMIC_FIELD");
+    quiet(r#"x := getField("key")"#, "CQL_DYNAMIC_FIELD");
 }
 
 #[test]

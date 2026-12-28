@@ -123,7 +123,9 @@ If an argument or a function is missing from this release's reference, check its
 | `CQL_UNSUPPORTED_DURATION` | Write a positive whole number with a unit, such as `5m` or `7d`. A time interval endpoint can also be `now` or epoch milliseconds. For a date, the message gives the milliseconds. |
 | `CQL_OPERATOR_SPACING` | Write spaces around arithmetic operators after negative numbers. For multiplication, use `x := -1 * b`. Without the spaces, `-1*b` reads one field. |
 | `CQL_MODULO_SPACING` | Put spaces around `%`, as in `bytes % 1024`. Without them, `bytes%1024` is the name of one field and nothing is calculated. A filter compares a field and calculates nothing, so assign the remainder first, as in `rest := bytes % 1024 \| rest=0`. If a field has such a name, write `getField("cpu%used")` in a calculation and put the name in double quotes elsewhere. |
-| `CQL_TEXT_ARITHMETIC`, `CQL_CONSTANT_TEST` | Use `format()` to join text. Calculate with the original numbers before formatting the result. In `test()`, use an unquoted field name or `getField("user-name")` for a name with punctuation. Keep literal values quoted. |
+| `CQL_TEXT_ARITHMETIC` | Use `format()` to join text. Calculate with the original numbers before formatting the result. |
+| `CQL_CONSTANT_TEST` | Fixed inputs give the same result for every event. To read a field in an expression, write its name without quotes or use `getField("user-name")` for a name with punctuation. |
+| `CQL_COALESCE_TEXT` | A nonempty literal ends the search for a value. Put literal defaults last, after the fields to try. |
 | `CQL_REPLACE_BACKSLASH_GROUP` | Use `with="$2$1"` to insert capture groups 2 and 1. Backslash-digit sequences write the digits. |
 | `CQL_ARRAY_LITERAL_WILDCARD` | `array:contains()` compares the whole value. Use `array:regex("items[]", regex="^stem")` to match a prefix. An isolated star can be an exact value. |
 | `CQL_IN_COMMA_TEXT` | Write `values=["owl", "newt"]` for two alternatives. A single quoted value containing a comma compares as one piece of text. |

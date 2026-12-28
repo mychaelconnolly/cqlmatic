@@ -108,10 +108,10 @@ fn text_computations_share_typed_raw_and_nested_contexts() {
         (
             "text:trim",
             vec![
-                arg(None, literal(json!(" x "))),
+                arg(None, field("message")),
                 arg(Some("mode"), literal(json!("start"))),
             ],
-            r#"text:trim(" x ", mode=start)"#,
+            "text:trim(message, mode=start)",
             "_trim",
         ),
         (

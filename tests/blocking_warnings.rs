@@ -437,6 +437,11 @@ const CASES: &[(&str, &str, &str)] = &[
         r#"test(user == "bob")"#,
     ),
     (
+        "CQL_COALESCE_TEXT",
+        r#"x := coalesce(["primary", secondary])"#,
+        "x := coalesce([primary, secondary])",
+    ),
+    (
         "CQL_SPLIT_SEPARATOR",
         r#"splitString(ip, by=".", index=0)"#,
         r#"splitString(ip, by="[.]", index=0)"#,
@@ -935,6 +940,26 @@ fn plus_in_an_expression_reads_a_field_name() {
 fn mapped_literal_shaped_fields_stay_readable() {
     let result = check_with("#type=synthetic | test(TRUE == true)", Some(&pack()), false);
     assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+}
+
+#[test]
+fn a_mapped_field_name_used_as_text_is_blocking() {
+    let pack = pack();
+    let query = r#"#type=synthetic | text:contains("user", substring=src_ip)"#;
+    let ungrounded = check_with(query, None, false);
+    assert_eq!(ungrounded.outcome, Outcome::Ready, "{ungrounded:?}");
+    let grounded = check_with(query, Some(&pack), false);
+    assert_eq!(grounded.outcome, Outcome::NeedsFix, "{grounded:?}");
+    assert!(grounded.diagnostics.iter().any(|diagnostic| {
+        diagnostic.code == "CQL_CONSTANT_TEST"
+            && diagnostic.message.contains("write user without quotes")
+    }));
+    let corrected = check_with(
+        "#type=synthetic | text:contains(user, substring=src_ip)",
+        Some(&pack),
+        false,
+    );
+    assert_eq!(corrected.outcome, Outcome::Ready, "{corrected:?}");
 }
 
 #[test]
