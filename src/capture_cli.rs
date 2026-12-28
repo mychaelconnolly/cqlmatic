@@ -449,26 +449,67 @@ fn ascii_json(value: Value) -> String {
     text
 }
 
+/// The heading and the lines within the limits. The longest lines are shortened first. Only when
+/// there are too many for that are lines left out, from the end.
 fn fit(heading: &str, lines: Vec<String>, (most_lines, most_characters): (usize, usize)) -> String {
-    let total = lines.len();
-    let mut kept = lines;
-    loop {
-        let mut text = vec![heading.to_owned()];
-        text.extend(kept.iter().cloned());
-        if kept.len() < total {
-            text.push(format!(
-                "- and {} more. Run cqlmatic check on the query to see all.",
-                total - kept.len()
-            ));
-        }
-        let joined = text.join("\n");
-        if kept.is_empty()
-            || text.len() <= most_lines && joined.encode_utf16().count() <= most_characters
-        {
-            return joined;
-        }
-        kept.pop();
+    const SHORTEST: usize = 120;
+    const LAST_LINE: usize = 100;
+    let size = |text: &str| text.encode_utf16().count();
+    let all: Vec<&str> = std::iter::once(heading)
+        .chain(lines.iter().map(String::as_str))
+        .collect();
+    let joined = all.join("\n");
+    if all.len() <= most_lines && size(&joined) <= most_characters {
+        return joined;
     }
+    let accepted = lines
+        .first()
+        .is_some_and(|line| line.starts_with("- Accepted blocking warnings in this query: "));
+    let (fixed, lines) = lines.split_at(usize::from(accepted));
+    let fixed_size: usize = fixed.iter().map(|line| size(line) + 1).sum();
+    let room = most_characters.saturating_sub(size(heading) + fixed_size + LAST_LINE);
+    let kept = lines
+        .len()
+        .min(most_lines.saturating_sub(2 + fixed.len()))
+        .min(room / (SHORTEST + 1));
+    // The most characters a line may have so that all kept lines fit.
+    let mut sizes: Vec<_> = lines[..kept].iter().map(|line| size(line)).collect();
+    sizes.sort_unstable();
+    let (mut left, mut most) = (room.saturating_sub(kept), usize::MAX);
+    for (done, size) in sizes.iter().enumerate() {
+        let share = left / (kept - done);
+        if *size > share {
+            most = share;
+            break;
+        }
+        left -= size;
+    }
+    let mut text = vec![heading.to_owned()];
+    text.extend_from_slice(fixed);
+    text.extend(lines[..kept].iter().map(|line| shortened(line, most)));
+    text.push(if kept < lines.len() {
+        format!(
+            "- and {} more. Run cqlmatic check on the query to see all.",
+            lines.len() - kept
+        )
+    } else {
+        "- A line that ends in ... is shortened. Run cqlmatic check on the query to see all.".into()
+    });
+    text.join("\n")
+}
+
+/// The line, cut so that it has at most `most` UTF-16 units with the three dots that show the cut.
+fn shortened(line: &str, most: usize) -> String {
+    if line.encode_utf16().count() <= most {
+        return line.to_owned();
+    }
+    let mut left = most.saturating_sub(3);
+    let fits = |c: &char| {
+        let fits = c.len_utf16() <= left;
+        left = left.saturating_sub(c.len_utf16());
+        fits
+    };
+    line.chars().take_while(fits).collect::<String>() + "..."
 }
 
 #[cfg(test)]

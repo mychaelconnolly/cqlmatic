@@ -683,6 +683,73 @@ fn unordered_or_overlapping_measurements_cannot_be_revived() {
 }
 
 #[test]
+fn a_dated_negative_is_overruled_by_a_search_over_a_later_window_even_an_overlapping_one() {
+    // The saved search covers 2026-02-01 to 2026-02-02 and was read on 2026-02-03.
+    for (window, retrieved_at, overruled) in [
+        // The run was made after the start of the searched window.
+        (
+            "2026-01-30T00:00:00Z/2026-01-31T00:00:00Z",
+            "2026-02-02T12:00:00Z",
+            true,
+        ),
+        (
+            "2026-01-01T00:00:00Z/2026-02-01T12:00:00Z",
+            "2026-02-02T12:00:00Z",
+            true,
+        ),
+        (
+            "2026-02-01T00:00:00Z/2026-02-02T00:00:00Z",
+            "2026-02-02T12:00:00Z",
+            true,
+        ),
+        (
+            "2026-02-01T00:00:00Z/2026-02-02T00:00:00Z",
+            "2026-02-04T00:00:00Z",
+            false,
+        ),
+        (
+            "2026-02-01T23:45:00Z/2026-02-02T00:00:00Z",
+            "2026-02-02T12:00:00Z",
+            false,
+        ),
+        (
+            "2026-01-01T00:00:00Z/2026-02-02T06:00:00Z",
+            "2026-02-02T12:00:00Z",
+            false,
+        ),
+    ] {
+        for negative in ["field", "source", "measured name"] {
+            let mut d = data();
+            d.provenance[0]["observation_window"] = json!(window);
+            d.provenance[0]["retrieved_at"] = json!(retrieved_at);
+            d.fields[0]["observation_window"] = json!(window);
+            d.sources[0]["evidence"]["observation_window"] = json!(window);
+            match negative {
+                "field" => d.fields[0]["coverage"]["observed"] = json!(false),
+                "source" => d.sources[0]["evidence"]["observed"] = json!(false),
+                _ => {
+                    d.fields.clear();
+                    d.sources[0]["evidence"]["measured_fields"] = json!(["user"]);
+                }
+            }
+            let active = pack(d, "2026-02-05T00:00:00Z");
+            let result = checked(
+                "#repo=synthetic | user=*",
+                None,
+                Some(&active),
+                &[observation()],
+            );
+            let basis = &result.grounding.basis["synthetic:*:user"];
+            assert_eq!(
+                result.outcome == Outcome::Ready,
+                overruled,
+                "{negative}, {window}, {retrieved_at}: {basis}"
+            );
+        }
+    }
+}
+
+#[test]
 fn record_kind_guard_unions_active_and_explicit_evidence_in_both_directions() {
     let with_kinds = |kinds: Value, time| {
         let mut d = data();

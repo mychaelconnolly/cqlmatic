@@ -299,7 +299,7 @@ enum EnvCommand {
         full: bool,
         #[arg(
             long,
-            help = "Filter fields by case-sensitive path substring; returns compact paged fields[]/values[] unless --full is set"
+            help = "Filter fields by path substring, ignoring ASCII letter case; returns compact paged fields[]/values[] unless --full is set"
         )]
         field: Option<String>,
         #[arg(
@@ -604,6 +604,24 @@ fn emit_analysis(a: &Analysis, common: &Common, generated: bool) -> Result<i32, 
         if let Some(dates) = app::map_last_observed(&a.grounding) {
             writeln!(io::stderr().lock(), "map last observed: {}", human(&dates))
                 .map_err(|_| Diagnostic::error("OUTPUT_IO", "Cannot write diagnostics."))?;
+        }
+        let unchecked = &a.grounding.values_not_compared;
+        if !unchecked.is_empty() {
+            let mut fields = unchecked
+                .iter()
+                .take(5)
+                .map(|field| cqlmatic::language::ast::field(field))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if unchecked.len() > 5 {
+                fields.push_str(&format!(" and {} more", unchecked.len() - 5));
+            }
+            writeln!(
+                io::stderr().lock(),
+                "No sampled values to compare for {}.",
+                human(&fields)
+            )
+            .map_err(|_| Diagnostic::error("OUTPUT_IO", "Cannot write diagnostics."))?;
         }
         for (label, fields) in [
             ("missing context", &a.grounding.missing),
@@ -2057,9 +2075,11 @@ fn env(command: EnvCommand) -> Result<i32, Diagnostic> {
                 })
             };
             let field_matches = |row: &Value| {
-                field
-                    .as_deref()
-                    .is_none_or(|q| row["path"].as_str().is_some_and(|path| path.contains(q)))
+                field.as_deref().is_none_or(|q| {
+                    row["path"]
+                        .as_str()
+                        .is_some_and(|path| inspect_paging::field_matches(path, q))
+                })
             };
             if summary {
                 if full || field.is_some() || source.is_some() {

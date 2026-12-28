@@ -879,7 +879,7 @@ fn arrays_the_query_creates_are_not_reported() {
         false,
     );
     let message = one_warning(&result, "CQL_UNMAPPED_FIELD");
-    assert!(message.starts_with("picked[] "), "{message}");
+    assert!(message.starts_with("\"picked[]\" "), "{message}");
 }
 
 #[test]
@@ -1326,6 +1326,77 @@ fn case_advisory_checks_literal_filters_against_scoped_samples() {
         &check("#repo=alpha_repo | FileName=sample.exe", Some(&pack), true),
         "CQL_VALUE_CASE",
     );
+}
+
+#[test]
+fn the_second_comparison_on_the_same_field_can_trigger_a_case_warning() {
+    let mut data = pack().data;
+    let field_id = "env:field:env:repo:alpha:user.name";
+    for value in ["ok", "failure"] {
+        data.values.push(json!({
+            "id": format!("env:value:alpha:{value}"), "field_id": field_id,
+            "value_kind": "sample", "vocabulary": "sampled", "evidence_kind": "observed",
+            "value": value, "provenance_ids": ["prov:synthetic"]
+        }));
+    }
+    let pack = Pack::new(pack().environment, "2026-01-02T00:00:00Z".into(), data).unwrap();
+    let result = check(
+        &format!("{ALPHA} | user.name=ok or user.name=Failure"),
+        Some(&pack),
+        false,
+    );
+    assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+    assert!(one_warning(&result, "CQL_VALUE_CASE").contains("user.name"));
+    let result = check(
+        &format!("{ALPHA} | user.name=ok or user.name=failure"),
+        Some(&pack),
+        false,
+    );
+    no_warning(&result, "CQL_VALUE_CASE");
+}
+
+#[test]
+fn a_value_that_the_map_cannot_check_is_named_in_the_grounding() {
+    let mut data = pack().data;
+    for name in ["event.action", "event.outcome", "source.address"] {
+        data.fields.push(field("env:repo:alpha", name, true));
+    }
+    data.values.push(json!({
+        "id": "env:value:alpha:outcome", "field_id": "env:field:env:repo:alpha:event.outcome",
+        "value_kind": "sample", "vocabulary": "sampled", "evidence_kind": "observed",
+        "value": "failure", "provenance_ids": ["prov:synthetic"]
+    }));
+    let pack = Pack::new(pack().environment, "2026-01-02T00:00:00Z".into(), data).unwrap();
+    for (filter, expected) in [
+        ("event.action=Deny", vec!["event.action"]),
+        (
+            "event.action!=Deny event.outcome=failure",
+            vec!["event.action"],
+        ),
+        (
+            "in(event.action, values=[Deny, Allow])",
+            vec!["event.action"],
+        ),
+        // The map has values of this one, whether they match or not.
+        ("event.outcome=other", vec![]),
+        // Letter case makes no difference to these.
+        ("source.address=192.0.2.1", vec![]),
+        ("event.action=*", vec![]),
+        ("event.action=/deny/i", vec![]),
+        // The warning about the field says more.
+        ("event.actoin=Deny", vec![]),
+        ("event.action := \"Deny\" | event.action=Deny", vec![]),
+    ] {
+        for strict in [false, true] {
+            let result = check(&format!("{ALPHA} | {filter}"), Some(&pack), strict);
+            let grounding = serde_json::to_value(&result.grounding).unwrap();
+            let fields = grounding["values_not_compared"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            assert_eq!(fields, expected, "{filter}, {strict}");
+            no_warning(&result, "CQL_VALUE_CASE");
+        }
+    }
 }
 
 #[test]

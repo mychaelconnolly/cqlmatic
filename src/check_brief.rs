@@ -131,6 +131,12 @@ impl BriefStream {
         grounding.insert("missing".into(), json!(missing));
         grounding.insert("conflicting".into(), json!(&analysis.grounding.conflicting));
         grounding.insert("stale".into(), json!(&analysis.grounding.stale));
+        if !analysis.grounding.values_not_compared.is_empty() {
+            grounding.insert(
+                "values_not_compared".into(),
+                json!(&analysis.grounding.values_not_compared),
+            );
+        }
         if let Some(line) = cqlmatic::app::map_last_observed(&analysis.grounding) {
             grounding.insert("map_last_observed".into(), json!(line));
         }
@@ -543,7 +549,7 @@ impl RecordKindRegistry {
             let mut detail = format!(
                 "{heading} on {} across {} source(s) ({} visible",
                 entry.field,
-                sources.len(),
+                source_count(sources),
                 entry.visible_count
             );
             if entry.truncated {
@@ -572,7 +578,7 @@ impl RecordKindRegistry {
         };
         format!(
             "{heading} across {} source(s) ({summary}). See record_kinds[{}].",
-            sources.len(),
+            source_count(sources),
             ids.join(", ")
         )
     }
@@ -598,6 +604,20 @@ impl RecordKindRegistry {
             })
             .collect()
     }
+}
+
+/// One entry can stand for several sources, such as `example:* (12 sources)`.
+fn source_count(sources: &[String]) -> usize {
+    sources
+        .iter()
+        .map(|source| {
+            source
+                .strip_suffix(" sources)")
+                .and_then(|source| source.rsplit_once(" ("))
+                .and_then(|(_, count)| count.parse().ok())
+                .unwrap_or(1)
+        })
+        .sum()
 }
 
 struct ParsedRecordKind {
@@ -731,6 +751,7 @@ mod tests {
                 missing: vec![],
                 conflicting: vec![],
                 stale: vec![],
+                values_not_compared: vec![],
                 mapped_sources: vec![],
             },
             interpretation: Interpretation {
