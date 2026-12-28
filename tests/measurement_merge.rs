@@ -783,6 +783,72 @@ fn set_start(pack: &mut Pack, start: &str) {
     pack.content_digest = pack.digest().unwrap();
 }
 
+#[test]
+fn daily_runs_use_the_import_date_for_undated_negative_fields() {
+    for marked in [false, true] {
+        let imported_at = "2026-01-04T00:00:00Z";
+        let mut map = pack(
+            "2026-01-02T00:00:00Z",
+            "2026-01-03T00:00:00Z",
+            imported_at,
+            marked,
+            None,
+        );
+        map.data.fields[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("observation_window");
+        if marked {
+            map.data.fields[0]["refresh_status"] = json!("not-reobserved");
+        }
+        map.content_digest = map.digest().unwrap();
+        let original = field(&map).clone();
+        for (start, end, seen) in [(3, 4, false), (4, 5, false), (5, 6, true)] {
+            let mut run = pack(
+                &format!("2026-01-{end:02}T00:00:00Z"),
+                &format!("2026-01-{end:02}T01:00:00Z"),
+                &format!("2026-01-{end:02}T02:00:00Z"),
+                true,
+                None,
+            );
+            set_start(&mut run, &format!("2026-01-{start:02}T00:00:00Z"));
+            let (merged, notices) = environment::merge_with_notices(&map, &run).unwrap();
+            if seen {
+                assert_eq!(field(&merged), field(&run));
+                assert!(notices.is_empty(), "{notices:?}");
+            } else {
+                assert_eq!(field(&merged), &original);
+                assert_eq!(notices.len(), 1, "{notices:?}");
+                assert_eq!(notices[0].code, "FIELD_MEASUREMENT_NOT_APPLIED");
+                assert!(notices[0].message.contains(imported_at), "{notices:?}");
+            }
+            // Each refresh reads the saved map again.
+            map = serde_json::from_slice(&serde_json::to_vec(&merged).unwrap()).unwrap();
+            let checked = app::check(
+                CheckRequest {
+                    schema_version: 1,
+                    id: None,
+                    query: "#repo=events | key=* | count()".into(),
+                    parameters: Default::default(),
+                    context: Context {
+                        require_observed: true,
+                        ..Context::default()
+                    },
+                },
+                Some(&map),
+            );
+            assert_eq!(
+                checked.outcome,
+                if seen {
+                    Outcome::Ready
+                } else {
+                    Outcome::NeedsContext
+                }
+            );
+        }
+    }
+}
+
 fn undated_source_negative() -> Pack {
     let mut old = pack(
         "2026-01-02T00:00:00Z",
