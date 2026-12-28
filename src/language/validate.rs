@@ -22,7 +22,7 @@ pub(crate) const IMPLICIT_TAIL_CODE: &str = "CQL_IMPLICIT_TAIL";
 pub(crate) const IMPLICIT_TAIL_ROWS: usize = 200;
 
 pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
-    validate_with_evidence(pipeline, query, None, None, &ListedReads::new(), None)
+    validate_with_evidence(pipeline, query, Evidence::default())
 }
 
 /// Whether sampled values of a field have a pattern. The flag asks for the samples of every
@@ -31,49 +31,60 @@ type PatternSamples<'a> = Option<&'a dyn Fn(&str, TextPattern, bool) -> bool>;
 
 pub(crate) type ListedReads = BTreeMap<Option<(usize, usize)>, BTreeSet<String>>;
 
+pub(crate) const SENSOR_TIME_FIELDS: &[&str] = &[
+    "ContextTimeStamp",
+    "LogonTime",
+    "ProcessEndTime",
+    "ProcessStartTime",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimeShape {
+    Seconds,
+    FractionalSeconds,
+    Milliseconds,
+    Other,
+}
+
+impl TimeShape {
+    pub(crate) fn seconds(self) -> bool {
+        matches!(self, Self::Seconds | Self::FractionalSeconds)
+    }
+}
+
+type TimeSamples<'a> = Option<&'a dyn Fn(&str, bool) -> Option<TimeShape>>;
+
+/// What is known beyond the query itself: samples and fields of the map, and the search window.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Evidence<'a> {
+    pub(crate) pattern_samples: PatternSamples<'a>,
+    pub(crate) mapped_field: Option<&'a dyn Fn(&str) -> bool>,
+    pub(crate) listed_reads: Option<&'a ListedReads>,
+    pub(crate) time_samples: TimeSamples<'a>,
+    pub(crate) window_ms: Option<u128>,
+}
+
 pub(crate) fn validate_with_evidence(
     pipeline: &Pipeline,
     query: &str,
-    pattern_samples: PatternSamples<'_>,
-    mapped_field: Option<&dyn Fn(&str) -> bool>,
-    listed_reads: &ListedReads,
-    window_ms: Option<u128>,
+    evidence: Evidence<'_>,
 ) -> Report {
-    check(
-        pipeline,
-        query,
-        pattern_samples,
-        mapped_field,
-        listed_reads,
-        true,
-        window_ms,
-    )
+    check(pipeline, query, evidence, true)
 }
 
 /// Whether the query is accepted, found without advice, so that advice can try what it suggests.
 pub(super) fn accepts(pipeline: &Pipeline, query: &str) -> bool {
-    check(
-        pipeline,
-        query,
-        None,
-        None,
-        &ListedReads::new(),
-        false,
-        None,
-    )
-    .status
-        == Acceptance::Accepted
+    check(pipeline, query, Evidence::default(), false).status == Acceptance::Accepted
 }
 
-fn check(
-    pipeline: &Pipeline,
-    query: &str,
-    pattern_samples: PatternSamples<'_>,
-    mapped_field: Option<&dyn Fn(&str) -> bool>,
-    listed_reads: &ListedReads,
-    advises: bool,
-    window_ms: Option<u128>,
-) -> Report {
+fn check(pipeline: &Pipeline, query: &str, evidence: Evidence<'_>, advises: bool) -> Report {
+    let Evidence {
+        pattern_samples,
+        mapped_field,
+        listed_reads,
+        time_samples,
+        window_ms,
+    } = evidence;
     let window_ms = match pipeline.steps.first() {
         Some(Step::Call(call)) if call.name.eq_ignore_ascii_case("setTimeInterval") => {
             catalog::resolve(call)
@@ -120,6 +131,10 @@ fn check(
         stored_input: true,
         synthetic_input: false,
         timestamp_written: false,
+        times: TimeFields::default(),
+        time_samples,
+        track_times: SENSOR_TIME_FIELDS.iter().any(|name| query.contains(name))
+            || query.contains("@ingesttimestamp"),
         time_interval_seen: false,
         bucket_window_ms: window_ms,
         in_branch: false,
@@ -398,6 +413,40 @@ enum ProjectionOrigin {
     CreateEvents,
 }
 
+type SensorTime = (Option<&'static str>, TimeShape);
+
+#[derive(Clone, Default)]
+struct TimeFields {
+    changed: BTreeSet<String>,
+    seconds_durations: BTreeSet<String>,
+    sensor_aliases: BTreeMap<String, SensorTime>,
+}
+
+impl TimeFields {
+    fn write(&mut self, name: &str) {
+        if SENSOR_TIME_FIELDS.contains(&name) || name == "@ingesttimestamp" {
+            self.changed.insert(name.into());
+        }
+        self.seconds_durations.remove(name);
+        self.sensor_aliases.remove(name);
+    }
+
+    fn write_unknown(&mut self, prefix: &str) {
+        for name in SENSOR_TIME_FIELDS
+            .iter()
+            .copied()
+            .chain(["@ingesttimestamp"])
+            .filter(|name| name.starts_with(prefix))
+        {
+            self.changed.insert(name.into());
+        }
+        self.seconds_durations
+            .retain(|name| !name.starts_with(prefix));
+        self.sensor_aliases
+            .retain(|name, _| !name.starts_with(prefix));
+    }
+}
+
 #[derive(Clone, Default)]
 struct PipelineState {
     has_input: bool,
@@ -412,6 +461,7 @@ struct PipelineState {
     removed: BTreeSet<String>,
     present: BTreeSet<String>,
     timestamp_written: bool,
+    times: TimeFields,
 }
 impl PipelineState {
     fn merge(branches: &[Self]) -> Self {
@@ -436,6 +486,18 @@ impl PipelineState {
             ProjectionOrigin::Projected
         };
         for branch in branches {
+            merged
+                .times
+                .changed
+                .extend(branch.times.changed.iter().cloned());
+            merged
+                .times
+                .seconds_durations
+                .retain(|name| branch.times.seconds_durations.contains(name));
+            merged
+                .times
+                .sensor_aliases
+                .retain(|name, time| branch.times.sensor_aliases.get(name) == Some(time));
             if let (Some(left), Some(right)) = (&mut merged.projected, &branch.projected) {
                 left.extend(right.iter().cloned());
             } else {
@@ -517,12 +579,15 @@ struct Checker<'a> {
     stored_input: bool,
     synthetic_input: bool,
     timestamp_written: bool,
+    times: TimeFields,
     time_interval_seen: bool,
     bucket_window_ms: Option<u128>,
     in_branch: bool,
     pattern_samples: PatternSamples<'a>,
     mapped_field: Option<&'a dyn Fn(&str) -> bool>,
-    listed_reads: &'a ListedReads,
+    listed_reads: Option<&'a ListedReads>,
+    time_samples: TimeSamples<'a>,
+    track_times: bool,
     /// Whether messages name the CQL form to write instead.
     advises: bool,
     /// Fields that the query wrote itself so far, in any of its pipelines.
@@ -795,6 +860,7 @@ impl Checker<'_> {
             projected_origin: self.projected_origin_input,
             removed: self.removed_input.clone(),
             timestamp_written: self.timestamp_written,
+            times: self.times.clone(),
             ..PipelineState::default()
         }
     }
@@ -872,6 +938,7 @@ impl Checker<'_> {
         );
         let enclosing_after_aggregate = self.after_aggregate;
         let enclosing_timestamp_written = self.timestamp_written;
+        let enclosing_times = std::mem::replace(&mut self.times, std::mem::take(&mut state.times));
         let enclosing_reads = std::mem::take(&mut self.reads);
         let enclosing_option_reads = std::mem::take(&mut self.option_reads);
         let enclosing_regex_typos = std::mem::take(&mut self.regex_typos);
@@ -893,6 +960,7 @@ impl Checker<'_> {
             mut removed,
             mut present,
             mut timestamp_written,
+            times: _,
         } = state.clone();
         let mut filter_facts = BTreeMap::new();
         let mut mandatory_link = false;
@@ -984,12 +1052,12 @@ impl Checker<'_> {
                 removed: removed.clone(),
                 keys: BTreeSet::new(),
             });
-            match lookup_outputs {
+            match &lookup_outputs {
                 Some(outputs) => {
                     for output in outputs {
-                        present.remove(&output);
+                        present.remove(output);
                         filter_facts.remove(output.as_str());
-                        record_output(&mut projected, &mut removed, output);
+                        record_output(&mut projected, &mut removed, output.clone());
                     }
                 }
                 None => {
@@ -1137,6 +1205,7 @@ impl Checker<'_> {
                         let captures = regex_outputs(pattern);
                         timestamp_written |= captures.contains("@timestamp");
                         for cap in &captures {
+                            self.times.write(cap);
                             removed.remove(cap);
                         }
                         self.written.extend(captures.iter().cloned());
@@ -1236,6 +1305,9 @@ impl Checker<'_> {
                         }
                     }
                     timestamp_written |= field == "@timestamp";
+                    if self.track_times {
+                        self.assign_time(field, value);
+                    }
                     if catalog::aliased_call(field, value).is_none() {
                         removed.remove(field);
                         if let Some(xs) = &mut projected {
@@ -1272,6 +1344,7 @@ impl Checker<'_> {
                             removed: removed.clone(),
                             present: present.clone(),
                             timestamp_written,
+                            times: self.times.clone(),
                         },
                     );
                     aggregated = merged.aggregated;
@@ -1285,6 +1358,7 @@ impl Checker<'_> {
                     removed = merged.removed;
                     present = merged.present;
                     timestamp_written = merged.timestamp_written;
+                    self.times = merged.times;
                 }
                 Step::Match { field, arms } => {
                     // The parser has already reported an unquoted `true` in front of other arms.
@@ -1363,6 +1437,7 @@ impl Checker<'_> {
                             removed: removed.clone(),
                             present: present.clone(),
                             timestamp_written,
+                            times: self.times.clone(),
                         },
                     );
                     aggregated = merged.aggregated;
@@ -1376,6 +1451,7 @@ impl Checker<'_> {
                     removed = merged.removed;
                     present = merged.present;
                     timestamp_written = merged.timestamp_written;
+                    self.times = merged.times;
                 }
                 Step::Link { field, target } => {
                     self.field(field);
@@ -1479,6 +1555,10 @@ impl Checker<'_> {
                         self.emit("CQL_TAIL_WITHOUT_TIMESTAMP", "tail requires @timestamp; the preceding steps removed it, so tail returns no events.", Some(c), true);
                     }
                     let args = self.function(c, tables, false, false, preamble);
+                    let aggregate_outputs = catalog::aggregate_outputs(c);
+                    if self.track_times && spec.name != "eval" && aggregate_outputs.is_none() {
+                        self.record_time_writes(c, spec, &args);
+                    }
                     self.strict_default(c, spec.name, &args);
                     if matches!(spec.name, "bucket" | "timeChart") {
                         self.chart_advice(
@@ -1543,6 +1623,7 @@ impl Checker<'_> {
                                 removed: removed.clone(),
                                 present: present.clone(),
                                 timestamp_written,
+                                times: self.times.clone(),
                             },
                         );
                         if context != QueryContext::Plain {
@@ -1561,6 +1642,7 @@ impl Checker<'_> {
                         synthetic = c.name.eq_ignore_ascii_case("createEvents");
                         replaced = true;
                         timestamp_written = false;
+                        self.times = TimeFields::default();
                         aggregated = false;
                         ordered = false;
                         narrowed = false;
@@ -1871,7 +1953,31 @@ impl Checker<'_> {
                             }
                         }
                     }
-                    if let Some((outputs, retains)) = catalog::aggregate_outputs(c) {
+                    if let Some((outputs, retains)) = aggregate_outputs {
+                        if self.track_times && !outputs.is_empty() {
+                            let times = self.aggregate_times(c, &args);
+                            match spec.name {
+                                "table" | "selectLast" | "selectFromMax" | "selectFromMin" => {}
+                                "groupBy" | "bucket" | "top" => {
+                                    let keys = arg_fields(args.get("field").copied());
+                                    for output in outputs.difference(&keys) {
+                                        self.times.write(output);
+                                    }
+                                    if let Some(overwrites) = catalog::grouped_overwrites(c) {
+                                        for output in overwrites {
+                                            self.times.write(&output);
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    for output in &outputs {
+                                        self.times.write(output);
+                                    }
+                                }
+                            }
+                            self.times.sensor_aliases.extend(times.sensor_aliases);
+                            self.times.seconds_durations.extend(times.seconds_durations);
+                        }
                         timestamp_written |= outputs.contains("@timestamp")
                             && match spec.name {
                                 "collect" | "table" | "selectLast" | "selectFromMax"
@@ -1922,6 +2028,7 @@ impl Checker<'_> {
                             .find(|(argument, _)| spec.field_pattern_argument(argument));
                         if selected.is_none() {
                             removed.clear();
+                            self.times.sensor_aliases.clear();
                         }
                         projected = selected.map(|(_, value)| {
                             expand_projection(
@@ -1958,7 +2065,7 @@ impl Checker<'_> {
                 if self.reads.contains(name) {
                     if !self
                         .listed_reads
-                        .get(&self.stage_range)
+                        .and_then(|reads| reads.get(&self.stage_range))
                         .is_some_and(|fields| fields.contains(name))
                     {
                         self.diagnostics[*diagnostic].severity = Severity::Warning;
@@ -1973,6 +2080,30 @@ impl Checker<'_> {
                     .drain(..)
                     .filter(|(name, _)| !present.contains(name)),
             );
+            if self.track_times {
+                if projected.is_some() || !removed.is_empty() {
+                    let missing = |name: &str| {
+                        removed.contains(name)
+                            || projected
+                                .as_ref()
+                                .is_some_and(|fields| !projection_has(fields, name))
+                    };
+                    for &name in SENSOR_TIME_FIELDS {
+                        if !self.times.changed.contains(name) && missing(name) {
+                            self.times.write(name);
+                        }
+                    }
+                    self.times.seconds_durations.retain(|name| !missing(name));
+                    self.times.sensor_aliases.retain(|name, _| !missing(name));
+                }
+                if let Some(outputs) = lookup_outputs {
+                    for output in outputs {
+                        self.times.write(&output);
+                    }
+                } else {
+                    self.times.write_unknown("");
+                }
+            }
             if let Some((_, input, read_input)) = &mut lower {
                 if self.opaque_reads || self.reads.contains("_lower") {
                     lower = None;
@@ -2039,6 +2170,7 @@ impl Checker<'_> {
         ) = enclosing_input;
         self.after_aggregate = enclosing_after_aggregate;
         self.timestamp_written = enclosing_timestamp_written;
+        let times = std::mem::replace(&mut self.times, enclosing_times);
         self.reads = enclosing_reads;
         self.option_reads = enclosing_option_reads;
         self.regex_typos = enclosing_regex_typos;
@@ -2062,6 +2194,7 @@ impl Checker<'_> {
             removed,
             present,
             timestamp_written,
+            times,
         };
     }
     fn check_branch_order(
@@ -2226,14 +2359,252 @@ impl Checker<'_> {
             _ => {}
         }
     }
-    fn timestamp_seconds(&mut self, literal: &str) {
-        if !self.timestamp_written
+    fn unchanged_millisecond_field(&self, field: &str) -> bool {
+        match field {
+            "@timestamp" => !self.timestamp_written,
+            "@ingesttimestamp" => self.stored_input && !self.times.changed.contains(field),
+            _ => false,
+        }
+    }
+
+    fn sensor_time(&self, field: &str) -> Option<SensorTime> {
+        if let Some(&time) = self.times.sensor_aliases.get(field) {
+            return Some(time);
+        }
+        let source = *SENSOR_TIME_FIELDS.iter().find(|&&name| name == field)?;
+        if !self.stored_input || self.times.changed.contains(field) {
+            return None;
+        }
+        let shape = self
+            .time_samples
+            .and_then(|samples| samples(field, self.nesting > 1))
+            .unwrap_or(TimeShape::FractionalSeconds);
+        Some((Some(source), shape))
+    }
+
+    fn millisecond_operand(&self, value: &Value) -> bool {
+        match value {
+            Value::Word(name) => {
+                self.unchanged_millisecond_field(name)
+                    || matches!(self.sensor_time(name), Some((_, TimeShape::Milliseconds)))
+            }
+            Value::Number(literal) => epoch_milliseconds(literal),
+            Value::Call(c) => {
+                c.args.is_empty()
+                    && ["now", "start", "end"]
+                        .iter()
+                        .any(|name| c.name.eq_ignore_ascii_case(name))
+            }
+            Value::Binary {
+                left, op, right, ..
+            } if matches!(op.as_str(), "+" | "-") => {
+                (millisecond_offset(right) && self.millisecond_operand(left))
+                    || (millisecond_offset(left) && self.millisecond_operand(right))
+            }
+            _ => false,
+        }
+    }
+
+    fn sensor_seconds<'v>(&self, value: &'v Value) -> Option<&'v str> {
+        let Value::Word(name) = value else {
+            return None;
+        };
+        self.sensor_time(name)
+            .is_some_and(|(_, shape)| shape.seconds())
+            .then_some(name)
+    }
+
+    fn coalesce_time(&self, args: &BTreeMap<String, &Value>) -> Option<SensorTime> {
+        let time_of = |value: &Value| match value {
+            Value::Word(field) => self.sensor_time(field),
+            _ => None,
+        };
+        let mut members = args.get("expressions")?.items().iter();
+        let (mut source, mut shape) = time_of(members.next()?)?;
+        if shape == TimeShape::Other {
+            return None;
+        }
+        for member in members {
+            let (other_source, other_shape) = time_of(member)?;
+            if shape != other_shape {
+                if !shape.seconds() || !other_shape.seconds() {
+                    return None;
+                }
+                shape = TimeShape::FractionalSeconds;
+            }
+            if source != other_source {
+                source = None;
+            }
+        }
+        Some((source, shape))
+    }
+
+    fn assign_time(&mut self, name: &str, value: &Value) {
+        let sensor = match value {
+            Value::Word(input) => self.sensor_time(input),
+            Value::Call(call) if call.name.eq_ignore_ascii_case("coalesce") => {
+                catalog::resolve(call).and_then(|r| self.coalesce_time(&r.arguments))
+            }
+            _ => None,
+        };
+        let seconds_duration = match value {
+            Value::Word(input) => self.times.seconds_durations.contains(input),
+            Value::Binary {
+                left, op, right, ..
+            } if op == "-" => {
+                self.sensor_seconds(left).is_some() && self.sensor_seconds(right).is_some()
+            }
+            _ => false,
+        };
+        self.times.write(name);
+        if let Some(time) = sensor {
+            self.times.sensor_aliases.insert(name.into(), time);
+        }
+        if seconds_duration {
+            self.times.seconds_durations.insert(name.into());
+        }
+    }
+
+    fn aggregate_times(&self, call: &Call, args: &BTreeMap<String, &Value>) -> TimeFields {
+        let members = args.get("function").into_iter().flat_map(|v| v.items());
+        let calls = std::iter::once(call).chain(members.filter_map(|value| match value {
+            Value::Call(call) => Some(call),
+            _ => None,
+        }));
+        let duplicates = catalog::duplicate_aggregate_outputs(call);
+        let mut times = TimeFields::default();
+        for call in calls {
+            let Some(resolved) =
+                catalog::resolve(call).filter(|r| !r.arguments.values().any(|v| has_parameter(v)))
+            else {
+                continue;
+            };
+            let function = resolved.function.name;
+            let input = |argument| {
+                resolved
+                    .arguments
+                    .get(argument)
+                    .and_then(|v| catalog::static_field_name(v))
+            };
+            let source = match function {
+                "min" | "max" | "range" if input("field").is_some() => input("field"),
+                "top" if input("max").is_some() && !resolved.arguments.contains_key("sum") => {
+                    input("max")
+                }
+                "selectLast" | "selectFromMin" | "selectFromMax" => None,
+                _ => continue,
+            };
+            let rank = (function == "top").then(|| catalog::top_value_field(&resolved.arguments));
+            if let Some((names, _)) = catalog::aggregate_outputs(call) {
+                for name in names.difference(&duplicates) {
+                    if rank.is_some_and(|rank| {
+                        rank != name
+                            || rank == "percent"
+                                && resolved.arguments.get("percent").and_then(|v| v.boolean())
+                                    == Some(true)
+                    }) {
+                        continue;
+                    }
+                    if let Some(time) = self.sensor_time(source.unwrap_or(name)) {
+                        if function == "range" {
+                            if time.1.seconds() {
+                                times.seconds_durations.insert(name.clone());
+                            }
+                        } else {
+                            times.sensor_aliases.insert(name.clone(), time);
+                        }
+                    }
+                }
+            }
+        }
+        times
+    }
+
+    fn record_time_writes(
+        &mut self,
+        call: &Call,
+        spec: &catalog::Function,
+        args: &BTreeMap<String, &Value>,
+    ) {
+        if matches!(spec.name, "match" | "join") {
+            let columns = args
+                .get("file")
+                .and_then(|v| v.text())
+                .and_then(|name| self.table_columns.get(name))
+                .and_then(Option::as_ref);
+            if args.get("include").is_some_and(|value| {
+                catalog::all_columns(value) || catalog::static_field_list(value).is_none()
+            }) {
+                self.times.write_unknown("");
+            } else if let Some(fields) = catalog::imported_fields(spec.name, args, columns) {
+                for name in fields {
+                    self.times.write(&name);
+                }
+            } else {
+                self.times.write_unknown("");
+            }
+            return;
+        }
+        if spec.name == "rename" {
+            for (from, to) in catalog::rename_bindings(args) {
+                if from != to {
+                    self.assign_time(to, &Value::Word(from.into()));
+                    self.times.write(from);
+                }
+            }
+            return;
+        }
+        let coalesced = (spec.name == "coalesce")
+            .then(|| self.coalesce_time(args))
+            .flatten();
+        if let Some(writes) = catalog::output_writes(call) {
+            for name in writes.fields {
+                self.times.write(&name);
+            }
+            if let Some(time) = coalesced
+                && let Some(output) = spec.default_output(args)
+            {
+                self.times.sensor_aliases.insert(output, time);
+            }
+            if let Some(prefix) = writes.dynamic_prefix {
+                self.times.write_unknown(&prefix);
+            }
+            if spec.arguments.iter().any(|(name, _)| {
+                spec.argument_role(name) == catalog::ArgumentRole::Output
+                    && args.get(*name).map_or_else(
+                        || spec.required.contains(name),
+                        |value| has_parameter(value),
+                    )
+            }) {
+                self.times.write_unknown("");
+            }
+        }
+    }
+
+    fn sensor_milliseconds(&mut self, name: &str, context: &str, call: Option<&Call>) {
+        let shown = field(name);
+        let description = match self.times.sensor_aliases.get(name) {
+            Some(&(Some(source), _)) if source != name => {
+                format!("{shown} holds {source}, which is in epoch seconds")
+            }
+            _ => format!("{shown} uses epoch seconds"),
+        };
+        self.emit(
+            "CQL_SENSOR_TIME_UNITS",
+            format!("{description}. Assign {shown} * 1000 to a field and use it {context}."),
+            call,
+            true,
+        );
+    }
+
+    fn timestamp_seconds(&mut self, field: &str, literal: &str) {
+        if self.unchanged_millisecond_field(field)
             && let Some(milliseconds) = epoch_seconds(literal)
         {
             self.emit(
                 "CQL_TIMESTAMP_SECONDS",
                 format!(
-                    "@timestamp uses milliseconds. If {literal} is epoch seconds, write {milliseconds}."
+                    "{field} uses milliseconds. If {literal} is epoch seconds, write {milliseconds}."
                 ),
                 None,
                 true,
@@ -2274,10 +2645,17 @@ impl Checker<'_> {
                     let values = std::slice::from_ref(text);
                     self.check_text_patterns(field, values, (op == "!=") != negated, false, None);
                 }
-                if field == "@timestamp"
-                    && let Pattern::Text(literal) = value
-                {
-                    self.timestamp_seconds(literal);
+                if let Pattern::Text(literal) = value {
+                    if matches!(field.as_str(), "@timestamp" | "@ingesttimestamp") {
+                        self.timestamp_seconds(field, literal);
+                    } else if self.track_times
+                        && epoch_milliseconds(literal)
+                        && self
+                            .sensor_time(field)
+                            .is_some_and(|(_, shape)| shape.seconds())
+                    {
+                        self.sensor_milliseconds(field, "in the comparison", None);
+                    }
                 }
                 if matches!(op.as_str(), ">" | ">=" | "<" | "<=")
                     && !matches!(value, Pattern::Parameter(_))
@@ -2638,23 +3016,45 @@ impl Checker<'_> {
                 right,
                 range,
             } => {
-                if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
+                let comparison = matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=");
+                if self.track_times && (comparison || op == "-") {
+                    for (candidate, other) in [
+                        (left.as_ref(), right.as_ref()),
+                        (right.as_ref(), left.as_ref()),
+                    ] {
+                        if let Some(name) = self.sensor_seconds(candidate)
+                            && self.millisecond_operand(other)
+                        {
+                            self.sensor_milliseconds(
+                                name,
+                                if comparison {
+                                    "in the comparison"
+                                } else {
+                                    "in the subtraction"
+                                },
+                                None,
+                            );
+                            break;
+                        }
+                    }
+                }
+                if comparison {
                     match (left.as_ref(), right.as_ref()) {
                         (Value::Word(field), Value::Number(literal))
                         | (Value::Number(literal), Value::Word(field))
-                            if field == "@timestamp" =>
+                            if matches!(field.as_str(), "@timestamp" | "@ingesttimestamp") =>
                         {
-                            self.timestamp_seconds(literal);
+                            self.timestamp_seconds(field, literal);
                         }
                         (Value::Word(field), value) | (value, Value::Word(field))
-                            if field == "@timestamp" && !self.timestamp_written =>
+                            if self.unchanged_millisecond_field(field) =>
                         {
                             if let Some((date, milliseconds)) =
                                 date_text(self.query, value).and_then(date_milliseconds)
                             {
                                 self.emit(
                                     "CQL_TIMESTAMP_SECONDS",
-                                    format!("@timestamp holds epoch milliseconds, not a date. For {date}, write {milliseconds}."),
+                                    format!("{field} holds epoch milliseconds, not a date. For {date}, write {milliseconds}."),
                                     None,
                                     true,
                                 );
@@ -3768,7 +4168,50 @@ impl Checker<'_> {
                 self.info("CQL_GROUPBY_LIMIT", GROUPBY_DEFAULT_LIMIT, Some(c));
             }
         }
+        let sensor_format = if spec.name == "formatTime"
+            && self.track_times
+            && let Some(Value::Word(name) | Value::String(name)) = args.get("field")
+            && let Some((_, shape)) = self.sensor_time(name)
+        {
+            match known_args.get("unit").map(|v| v.text()) {
+                None | Some(Some("auto" | "seconds" | "milliseconds"))
+                    if shape == TimeShape::FractionalSeconds =>
+                {
+                    self.sensor_milliseconds(
+                        name,
+                        "with formatTime(), which requires an integer timestamp",
+                        Some(c),
+                    );
+                    true
+                }
+                Some(Some("milliseconds")) if shape.seconds() => {
+                    self.sensor_milliseconds(name, "with formatTime()", Some(c));
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if spec.name == "formatDuration"
+            && args
+                .get("field")
+                .and_then(|v| v.text())
+                .is_some_and(|name| self.times.seconds_durations.contains(name))
+            && matches!(
+                args.get("from").map(|v| v.text()),
+                None | Some(Some("ms" | "us" | "ns" | "m" | "h" | "d"))
+            )
+        {
+            self.emit(
+                "CQL_SENSOR_TIME_UNITS",
+                "This timestamp difference is in seconds. Use from=s for whole seconds, or convert the difference to whole milliseconds before formatting.",
+                Some(c),
+                true,
+            );
+        }
         if spec.name == "formatTime"
+            && !sensor_format
             && known_args
                 .get("unit")
                 .and_then(|v| v.text())
@@ -3818,6 +4261,8 @@ impl Checker<'_> {
         }
         if spec.name == "eval" {
             let timestamp_written = self.timestamp_written;
+            let time_input =
+                (scalar || !self.aggregate_parents.is_empty()).then(|| self.times.clone());
             let mut written = BTreeSet::new();
             for (name, value) in &ordered {
                 self.output_field(name, Some(c));
@@ -3827,6 +4272,9 @@ impl Checker<'_> {
                     .as_mut()
                     .map(|input| std::mem::take(&mut input.keys));
                 self.scalar_value(value, tables);
+                if self.track_times {
+                    self.assign_time(name, value);
+                }
                 let expression_reads = std::mem::replace(&mut self.reads, prior);
                 self.reads.extend(
                     expression_reads
@@ -3843,6 +4291,9 @@ impl Checker<'_> {
                 self.timestamp_written |= name == "@timestamp";
             }
             self.timestamp_written = timestamp_written;
+            if let Some(time_input) = time_input {
+                self.times = time_input;
+            }
         }
         let rename_singleton = spec.name == "rename"
             && args.contains_key("as")
@@ -5405,6 +5856,7 @@ impl Checker<'_> {
                     projected_origin: self.projected_origin_input,
                     removed: self.removed_input.clone(),
                     timestamp_written: self.timestamp_written,
+                    times: self.times.clone(),
                     ..PipelineState::default()
                 };
                 self.pipeline_state(
@@ -7474,6 +7926,37 @@ pub(super) fn numeric_date_advice(text: &str) -> Option<String> {
     Some(format!(
         "For {date}, write {milliseconds} if the field holds epoch milliseconds."
     ))
+}
+
+fn millisecond_offset(value: &Value) -> bool {
+    fn numeric_product(value: &Value) -> Option<f64> {
+        if let Value::Binary {
+            left, op, right, ..
+        } = value
+            && op == "*"
+        {
+            let product = numeric_product(left)? * numeric_product(right)?;
+            return product.is_finite().then_some(product);
+        }
+        numeric_literal(value)
+    }
+
+    match value {
+        Value::Call(call) if call.name.eq_ignore_ascii_case("duration") => {
+            catalog::resolve(call).is_some_and(|resolved| {
+                resolved.diagnostics.is_empty()
+                    && matches!(resolved.arguments.get("duration"),
+                        Some(Value::Word(text) | Value::String(text)) if valid_duration_literal(text))
+            })
+        }
+        _ => numeric_product(value).is_some(),
+    }
+}
+
+fn epoch_milliseconds(literal: &str) -> bool {
+    literal.len() == 13
+        && literal.as_bytes()[0] != b'0'
+        && literal.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The milliseconds behind a ten-digit number, which reads as epoch seconds of 2001 or later.

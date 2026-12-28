@@ -679,6 +679,7 @@ pub const BLOCKING_DEFECT_CODES: &[&str] = &[
     "CQL_CONSTANT_TEST",
     "CQL_SPLIT_SEPARATOR",
     "CQL_TIMESTAMP_SECONDS",
+    "CQL_SENSOR_TIME_UNITS",
     "CQL_UNUSED_LOWER",
     "CQL_UNEXPORTED_FIELD",
     "CQL_SORT_HEAD",
@@ -923,13 +924,30 @@ fn finish(
                 .contains(&environment::measured_field_identity(name))
         })
     };
+    let scoped_times = OnceCell::new();
+    let all_times = OnceCell::new();
+    let time_shape = |field: &str, any_source: bool| {
+        let pack = bound_pack?;
+        let samples = if any_source {
+            &all_times
+        } else {
+            &scoped_times
+        };
+        samples
+            .get_or_init(|| sampled_sensor_times(pack, (!any_source).then_some(pipeline)))
+            .get(field)
+            .copied()
+    };
     let report = language::validate::validate_with_evidence(
         pipeline,
         query,
-        (result.interpretation.path == "check").then_some(&observed),
-        Some(&mapped),
-        &listed_reads,
-        options.window_ms,
+        language::validate::Evidence {
+            pattern_samples: (result.interpretation.path == "check").then_some(&observed),
+            mapped_field: Some(&mapped),
+            listed_reads: Some(&listed_reads),
+            time_samples: Some(&time_shape),
+            window_ms: options.window_ms,
+        },
     );
     result.validation.status = report.status.clone();
     result.diagnostics = report.diagnostics;
@@ -4772,6 +4790,74 @@ fn sampled_text_patterns(
         }
     }
     patterns
+}
+
+fn sampled_sensor_times(
+    pack: &Pack,
+    pipeline: Option<&Pipeline>,
+) -> HashMap<String, language::validate::TimeShape> {
+    use language::validate::{SENSOR_TIME_FIELDS, TimeShape};
+    let excluded: HashSet<_> = if let Some(pipeline) = pipeline {
+        let mut flow = Flow::default();
+        constrain(&mut flow, &pipeline.steps, false);
+        pack.data
+            .sources
+            .iter()
+            .filter_map(|source| {
+                <environment::LegacySource as serde::Deserialize>::deserialize(source).ok()
+            })
+            .filter(|source| {
+                source_has_repo_or_type(source) && !source_overlaps_scope(source, &flow.scope)
+            })
+            .map(|source| source.id)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let mut times = HashMap::<String, TimeShape>::new();
+    for field in &pack.data.fields {
+        let Some(name) = field["path"]
+            .as_str()
+            .filter(|name| SENSOR_TIME_FIELDS.contains(name))
+        else {
+            continue;
+        };
+        if field["is_tag"].as_bool() == Some(true)
+            || field["evidence_kind"] != "observed"
+            || field["coverage"]["observed"].as_bool() == Some(false)
+            || field["source_id"]
+                .as_str()
+                .is_some_and(|id| excluded.contains(id))
+        {
+            continue;
+        }
+        let Some(shapes) = field["value_shapes"].as_array() else {
+            continue;
+        };
+        let shape = match shapes.as_slice() {
+            [] => continue,
+            [item] if item == "epoch_s" => TimeShape::Seconds,
+            [item] if item == "epoch_ms" => TimeShape::Milliseconds,
+            [item] if item == "decimal" => TimeShape::FractionalSeconds,
+            [decimal, seconds] if decimal == "decimal" && seconds == "epoch_s" => {
+                TimeShape::FractionalSeconds
+            }
+            _ => TimeShape::Other,
+        };
+        times
+            .entry(name.into())
+            .and_modify(|seen| {
+                if *seen != shape {
+                    *seen = if seen.seconds() && shape.seconds() {
+                        TimeShape::FractionalSeconds
+                    } else {
+                        TimeShape::Other
+                    };
+                }
+            })
+            .or_insert(shape);
+    }
+    times
 }
 
 fn ground(

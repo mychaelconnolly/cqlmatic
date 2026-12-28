@@ -1724,8 +1724,7 @@ pub fn fields(value: &Value) -> BTreeSet<String> {
     }
 }
 
-fn top_value_fields(args: &BTreeMap<String, &Value>) -> BTreeSet<String> {
-    let mut outputs = BTreeSet::new();
+pub(crate) fn top_value_field<'a>(args: &BTreeMap<String, &'a Value>) -> &'a str {
     let default = if args.contains_key("sum") {
         "_sum"
     } else if args.contains_key("max") {
@@ -1733,12 +1732,11 @@ fn top_value_fields(args: &BTreeMap<String, &Value>) -> BTreeSet<String> {
     } else {
         "_count"
     };
-    outputs.insert(
-        args.get("as")
-            .and_then(|v| v.text())
-            .unwrap_or(default)
-            .into(),
-    );
+    args.get("as").and_then(|v| v.text()).unwrap_or(default)
+}
+
+fn top_value_fields(args: &BTreeMap<String, &Value>) -> BTreeSet<String> {
+    let mut outputs = BTreeSet::from([top_value_field(args).into()]);
     if args.get("percent").and_then(|v| v.boolean()) == Some(true) {
         outputs.insert("percent".into());
     }
