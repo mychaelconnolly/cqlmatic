@@ -1,0 +1,1326 @@
+use super::*;
+
+const OPERATOR: &str = "CQL_OPERATOR_TEXT";
+const ARITHMETIC: &str = "CQL_FILTER_GLUED_TEXT";
+
+/// Operators of other languages, the longer spelling first.
+const OPERATORS: [&str; 29] = [
+    "has",
+    "has_cs",
+    "hasprefix",
+    "hassuffix",
+    "contains",
+    "icontains",
+    "contains_cs",
+    "startswith",
+    "startswith_cs",
+    "starts with",
+    "beginswith",
+    "begins with",
+    "endswith",
+    "endswith_cs",
+    "ends with",
+    "matches regex",
+    "matches",
+    "rlike",
+    "regexp",
+    "ilike",
+    "equals",
+    "eq",
+    "ne",
+    "gt",
+    "ge",
+    "lt",
+    "le",
+    "is not",
+    "is",
+];
+/// The same behind `does not`.
+const VERBS: [&str; 5] = ["contain", "start with", "begin with", "end with", "equal"];
+
+fn bare_token(source: &str) -> &str {
+    source.split(bare_pattern_delimiter).next().unwrap_or("")
+}
+
+fn regex_token(source: &str) -> Option<&str> {
+    let body = source.strip_prefix('/')?;
+    let close = regex_delimiter(body).ok()? + 2;
+    let flags = source[close..].trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    let (literal, _) = source.split_at(source.len() - flags.len());
+    (valid_literal_regex_flags(&literal[close..])
+        && flags.chars().next().is_none_or(bare_pattern_delimiter))
+    .then_some(literal)
+}
+
+fn regex_text(text: &str) -> Option<String> {
+    let mut escaped = false;
+    let mut pattern = String::new();
+    for c in text.chars() {
+        if c == '/' && !escaped {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+        escaped = c == '\\' && !escaped;
+    }
+    super::super::validate::regex_syntax(&pattern)
+        .ok()
+        .map(|()| pattern)
+}
+
+pub(super) fn bound_regex_hint(name: &str, text: &str) -> String {
+    let tested = field(name);
+    let regex = regex_text(text).map_or_else(
+        || format!("{tested}=/pattern/"),
+        |pattern| format!("{tested}=/{pattern}/"),
+    );
+    format!(
+        "=~ only binds a regex or function at the start of a stage. For the whole value, write {tested}={}. For a regex, write {regex}.",
+        quote(text)
+    )
+}
+
+fn operand(source: &str) -> Option<(&str, &str)> {
+    let word = source
+        .split(|c: char| c.is_whitespace() || "|(){},;=<>!+*/-%".contains(c))
+        .next()?;
+    if expression_name(word) || is_number(word) {
+        Some((word, &source[word.len()..]))
+    } else {
+        None
+    }
+}
+
+fn expression_name(word: &str) -> bool {
+    simple_identifier(word.strip_prefix('@').unwrap_or(word))
+        && !reserved_field_prefix(word)
+        && !["true", "false"]
+            .iter()
+            .any(|s| word.eq_ignore_ascii_case(s))
+}
+
+fn is_number(word: &str) -> bool {
+    word.parse::<serde_json::Number>().is_ok()
+}
+
+fn relational(source: &str) -> Option<(&str, &str)> {
+    [">=", "<=", "!=", "=", ">", "<"]
+        .into_iter()
+        .find_map(|op| source.strip_prefix(op).map(|tail| (op, tail)))
+}
+
+// Require spaces around arithmetic signs. Glued values can be hostnames, offsets or paths.
+fn arithmetic_tail(mut source: &str) -> (&str, Option<char>) {
+    let mut first = None;
+    while let Some(sign) = source
+        .strip_prefix(query_space)
+        .map(str::trim_start)
+        .and_then(|tail| {
+            tail.chars()
+                .next()
+                .filter(|c| "+-*/%".contains(*c))
+                .map(|sign| (tail, sign))
+        })
+    {
+        let (tail, sign) = sign;
+        let Some((_, end)) = tail[1..]
+            .strip_prefix(query_space)
+            .and_then(|s| operand(s.trim_start()))
+        else {
+            break;
+        };
+        first.get_or_insert(sign);
+        source = end;
+    }
+    (source, first)
+}
+
+fn simple_call_argument(source: &str) -> Option<(&str, &str)> {
+    let (arg, tail) = first_word(source.trim_start());
+    (arg.is_empty() || expression_name(arg) || is_number(arg))
+        .then(|| tail.strip_prefix(')').map(|after| (arg, after)))?
+}
+
+fn continues_operand(tail: &str) -> bool {
+    tail.starts_with('(') || relational(tail.trim_start()).is_some()
+}
+
+fn compare_op(op: &str) -> &str {
+    if op == "=" { "==" } else { op }
+}
+
+fn arithmetic_hint(source: &str) -> Option<(usize, String)> {
+    let (left, after_left) = operand(source)?;
+    let (after_arithmetic, left_sign) = arithmetic_tail(after_left);
+    let (op, right) = relational(after_arithmetic.trim_start())?;
+    let right = right.trim_start();
+    let (right_word, after_right) = operand(right)?;
+    let (tail, right_sign) = arithmetic_tail(after_right);
+    if continues_operand(tail) {
+        return None;
+    }
+    let end = source.len() - tail.len();
+    let expr = &source[..end];
+    let left_expr = source[..source.len() - after_arithmetic.len()].trim_end();
+    let right_expr = &right[..right.len() - tail.len()];
+    if let Some(sign) = left_sign {
+        if !matches!(op, "=" | "!=")
+            || matches!(sign, '+' | '%')
+            || is_number(left_expr.split_whitespace().last()?)
+        {
+            // In an equality with a bare RHS, the value is text.
+            if matches!(op, "=" | "!=") && right_sign.is_none() && !is_number(right_word) {
+                return None;
+            }
+            return Some((
+                end,
+                format!("test({left_expr} {} {right_expr})", compare_op(op)),
+            ));
+        }
+    } else if right_sign.is_some() && expression_name(left) {
+        if op == "=" {
+            return Some((end, format!("{left} := {right_expr}")));
+        }
+        if !matches!(op, "!=") && is_number(right_word) {
+            return Some((end, format!("test({expr})")));
+        }
+    } else if op == "="
+        && expression_name(left)
+        && field_like_identifier(right_word)
+        && let Some((other, tail)) = after_right.strip_prefix('+').and_then(operand)
+        && field_like_identifier(other)
+        && tail.chars().next().is_none_or(bare_pattern_delimiter)
+        && !continues_operand(tail)
+    {
+        return Some((
+            source.len() - tail.len(),
+            format!("{left} := {right_word} + {other}"),
+        ));
+    }
+    None
+}
+
+fn negated_term<'a>(mut source: &'a str, mut term: &'a Filter) -> (&'a str, &'a Filter, bool) {
+    let mut negated = false;
+    while let Filter::Not(inner) = term {
+        let Some(tail) = source.strip_prefix('!').or_else(|| {
+            let (keyword, rest) = source.split_at_checked(3)?;
+            (keyword.eq_ignore_ascii_case("not") && rest.starts_with(query_space)).then_some(rest)
+        }) else {
+            break;
+        };
+        term = inner;
+        negated = !negated;
+        source = tail.trim_start();
+    }
+    (source, term, negated)
+}
+
+fn between_hint(tested: &str, low: &str, high: &str, quoted: bool) -> Option<String> {
+    if is_number(low) && is_number(high) {
+        return Some(format!("({tested}>={low} {tested}<={high})"));
+    }
+    if !quoted {
+        return None;
+    }
+    if tested == "@timestamp" {
+        return Some("the time range of the search to select those timestamps".into());
+    }
+    Some(format!(
+        "parseTimestamp() to convert date strings to numbers first, then compare {tested} with the two bounds using >= and <="
+    ))
+}
+
+fn borrowed_word_hint(
+    tested: &str,
+    op: &str,
+    text: &str,
+    quoted: bool,
+    negated: bool,
+) -> Option<String> {
+    let compares = matches!(
+        op,
+        "eq" | "ne" | "equals" | "equal" | "gt" | "ge" | "lt" | "le"
+    );
+    // Messages say that something "has stopped" or "has 5 errors".
+    let meant =
+        quoted || op != "has" && field_like_identifier(tested) || compares && is_number(text);
+    if text.is_empty() || !meant {
+        return None;
+    }
+    let tested = field(tested);
+    let eq = if negated { "!=" } else { "=" };
+    let sign = match op {
+        "gt" => ">",
+        "ge" => ">=",
+        "lt" => "<",
+        "le" => "<=",
+        _ => "",
+    };
+    if !sign.is_empty() {
+        return if negated {
+            None
+        } else if is_number(text) {
+            Some(format!("{tested}{sign}{text}"))
+        } else if quoted {
+            Some(format!(
+                "a numeric filter of the form {tested}{sign}NUMBER for a numeric comparison. Convert the values to numbers first if needed"
+            ))
+        } else {
+            None
+        };
+    }
+    // The older table of the parser has these without a negation.
+    if matches!(op, "contains" | "startswith" | "endswith" | "equals") && !negated {
+        return None;
+    }
+    let unequal = matches!(op, "ne" | "is not") != negated;
+    let equality = match op {
+        "eq" | "ne" | "equals" | "equal" => quoted || is_number(text),
+        "is" | "is not" => {
+            quoted
+                && !["null", "empty"]
+                    .iter()
+                    .any(|v| text.eq_ignore_ascii_case(v))
+        }
+        _ => false,
+    };
+    let escaped = || super::super::plan::regex_literal(text);
+    if equality {
+        let sign = if unequal { "!=" } else { "=" };
+        return Some(if text.contains('*') {
+            format!("{tested}{sign}/{}/", escaped())
+        } else {
+            format!("{tested}{sign}{}", quote(text))
+        });
+    }
+    // A word starts or ends only beside a letter or digit, so `-enc` has no boundary before it.
+    let boundary = |c: Option<char>| match c {
+        Some(c) if c.is_alphanumeric() || c == '_' => r"\b",
+        _ => "",
+    };
+    let (first, last) = (boundary(text.chars().next()), boundary(text.chars().last()));
+    let (prefix, suffix, flags) = match op {
+        "has" => (first, last, "i"),
+        "has_cs" => (first, last, ""),
+        "hasprefix" => (first, "", "i"),
+        "hassuffix" => ("", last, "i"),
+        "contains" | "contain" | "icontains" => ("", "", "i"),
+        "contains_cs" => ("", "", ""),
+        "startswith" => (r"\A", "", "i"),
+        "startswith_cs" | "starts with" | "start with" | "beginswith" | "begins with"
+        | "begin with" => (r"\A", "", ""),
+        "endswith" => ("", r"\z", "i"),
+        "endswith_cs" | "ends with" | "end with" => ("", r"\z", ""),
+        "matches" | "matches regex" | "rlike" | "regexp" if quoted => {
+            let pattern = regex_text(text).unwrap_or_else(|| "pattern".into());
+            return Some(format!("{tested}{eq}/{pattern}/"));
+        }
+        "ilike" if quoted => {
+            let pattern = sql_like_regex(text).unwrap_or_else(|| "pattern".into());
+            return Some(format!("{tested}{eq}/{pattern}/i"));
+        }
+        _ => return None,
+    };
+    if op.ends_with("_cs") && !matches!(op, "has_cs") && !text.contains('*') {
+        let start = if prefix.is_empty() { "*" } else { "" };
+        let end = if suffix.is_empty() { "*" } else { "" };
+        return Some(format!(
+            "{tested}{eq}{}",
+            quote(&format!("{start}{text}{end}"))
+        ));
+    }
+    let escaped = escaped();
+    let literal = &escaped[2..escaped.len() - 2];
+    Some(format!("{tested}{eq}/{prefix}{literal}{suffix}/{flags}"))
+}
+
+fn sql_like_regex(text: &str) -> Option<String> {
+    let mut pattern = String::from(r"\A");
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '%' => pattern.push_str(r"[\s\S]*"),
+            '_' => pattern.push_str(r"[\s\S]"),
+            other => {
+                let literal = if other == '\\' { chars.next()? } else { other };
+                let mut buf = [0; 4];
+                let escaped = super::super::plan::regex_literal(literal.encode_utf8(&mut buf));
+                pattern.push_str(&escaped[2..escaped.len() - 2]);
+            }
+        }
+    }
+    pattern.push_str(r"\z");
+    Some(pattern)
+}
+
+impl Parser<'_> {
+    fn borrowed_text(&mut self, at: usize) -> Option<(String, usize, bool)> {
+        let source = &self.input[at..];
+        if source.starts_with('"') {
+            return self.probe(at, |p| p.string().ok().map(|text| (text, p.pos, true)));
+        }
+        let text = bare_token(source);
+        if text.is_empty()
+            || ["and", "or", "not"]
+                .iter()
+                .any(|w| text.eq_ignore_ascii_case(w))
+        {
+            None
+        } else {
+            Some((text.into(), at + text.len(), false))
+        }
+    }
+
+    pub(super) fn advise_borrowed_comparison(
+        &mut self,
+        start: usize,
+        name: &str,
+        op: &str,
+        value_start: usize,
+        value: &Pattern,
+    ) -> Result<bool> {
+        let end = self.pos;
+        let Pattern::Text(text) = value else {
+            return Ok(false);
+        };
+        if !self.input[value_start..end].starts_with(text.as_str()) {
+            return Ok(false);
+        }
+        let tail = self.input[self.pos..].trim_start();
+        let at = self.input.len() - tail.len();
+        let tested = field(name);
+        if op == "=" && self.input[..value_start].ends_with('=') {
+            if let Some(literal) = text
+                .strip_prefix('~')
+                .filter(|s| !s.is_empty())
+                .and_then(regex_token)
+            {
+                self.advise(OPERATOR, format!(
+                    "=~ only binds a regex at the start of a stage. This compares {tested} with the text {}. Write {tested}={literal}.", quote(text)
+                ), false, Some(start..end));
+                return Ok(true);
+            }
+            if text == "~" {
+                if let Some(literal) = regex_token(tail) {
+                    self.advise(OPERATOR, format!(
+                        "=~ only binds a regex at the start of a stage. This compares {tested} with \"~\" and searches for the regex in the whole event. Write {tested}={literal}."
+                    ), false, Some(start..at + literal.len()));
+                    return Ok(true);
+                }
+                if tail.starts_with('"')
+                    && let Some((value, end, _)) = self.borrowed_text(at)
+                {
+                    self.advise(
+                        OPERATOR,
+                        bound_regex_hint(name, &value),
+                        false,
+                        Some(start..end),
+                    );
+                    return Ok(true);
+                }
+                let function = bare_token(tail);
+                if tail[function.len()..].starts_with('(')
+                    && crate::catalog::function(function).is_some()
+                {
+                    return self.fail(&format!(
+                        "=~ only binds a function at the start of a stage. Use a pipe before {tested} =~ {function}(...)."
+                    ), false);
+                }
+            }
+        }
+        if op == "=" {
+            if text.eq_ignore_ascii_case("not")
+                && at > end
+                && let Some((next, value_end, quoted)) = self.borrowed_text(at)
+                && (quoted || simple_identifier(&next))
+                && !continues_operand(&self.input[value_end..])
+            {
+                self.advise(OPERATOR, format!(
+                    "This compares {tested} with {} and searches event text for {}. For inequality, write {tested}!={}. For the whole value, write {tested}={}.",
+                    quote(text), quote(&next), quote(&next), quote(&format!("{text} {next}"))
+                ), false, Some(start..value_end));
+                return Ok(true);
+            }
+            if let Some((low, high)) = text.split_once("..")
+                && let Some(hint) = between_hint(&tested, low, high, false)
+            {
+                self.advise(
+                    OPERATOR,
+                    format!(
+                        "This compares with the text {}. For an inclusive range, write {hint}.",
+                        quote(text)
+                    ),
+                    false,
+                    Some(start..end),
+                );
+                return Ok(true);
+            }
+            if matches!(name, "earliest" | "latest") && time_modifier(text) {
+                let with_interval = text.strip_prefix('-').filter(|s| duration(s));
+                let interval = if name == "earliest" {
+                    with_interval
+                        .map(|d| format!(" Or begin the query with setTimeInterval(start={d})."))
+                } else {
+                    None
+                }
+                .unwrap_or_default();
+                self.advise(OPERATOR, format!(
+                    "This compares the {name} field. To select events by time, set the time range of the search.{interval}"
+                ), false, Some(start..end));
+                return Ok(true);
+            }
+        }
+        if self.rest().starts_with('(')
+            && let Some(function) = crate::catalog::function(text)
+            && let Some((arg, closing)) = simple_call_argument(&self.rest()[1..])
+        {
+            let (tail, _) = arithmetic_tail(closing);
+            let expression_end = self.input.len() - tail.len();
+            let expression = &self.input[value_start..expression_end];
+            let scalar_field = if expression_name(name) {
+                name.into()
+            } else {
+                format!("getField({})", quote(name))
+            };
+            let use_test = format!("test({scalar_field} {} {expression})", compare_op(op));
+            // A function without `as`, such as cidr(), filters events and gives no value.
+            let gives_value = function.scalar_computation()
+                && function.argument_kind("as").is_some()
+                && function.positional.first().is_some_and(|first| {
+                    let needed = function.required;
+                    needed.is_empty() || needed == [*first] && !arg.is_empty()
+                });
+            let hint = if !gives_value {
+                format!("Call {}() in its own stage.", function.name)
+            } else if op == "=" {
+                format!(
+                    "To calculate the value, write {tested} := {expression}. To compare, use {use_test} in its own stage."
+                )
+            } else {
+                format!("Write {use_test} to compare.")
+            };
+            self.advise(
+                ARITHMETIC,
+                format!(
+                    "This compares {tested} with the text {}. {hint}",
+                    quote(text)
+                ),
+                false,
+                Some(start..expression_end),
+            );
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(super) fn advise_borrowed_terms(&mut self, terms: &[&Filter], starts: &[usize]) {
+        let mut covered = 0;
+        for (&term, &offset) in terms.iter().zip(starts) {
+            if offset < covered {
+                continue;
+            }
+            let (source, term, negated) = negated_term(&self.input[offset..self.pos], term);
+            let start = self.pos - source.len();
+            match term {
+                Filter::Text(Pattern::Text(word)) if source.starts_with(word) => {
+                    if word.contains(':') || word.eq_ignore_ascii_case("exists") {
+                        self.advise_colon_or_exists(offset, start, word, negated);
+                    }
+                }
+                Filter::Compare { .. } => {}
+                _ => continue,
+            }
+            let hint = arithmetic_hint(source).or_else(|| self.text_arithmetic(source, start));
+            if let Some((len, hint)) = hint {
+                covered = start + len;
+                let (from, hint) = if hint.starts_with("test(") {
+                    let not = if negated { "not " } else { "" };
+                    let place = self.step_place(offset..covered, &hint);
+                    (offset, format!("{not}{hint}{place}"))
+                } else {
+                    (start, hint)
+                };
+                self.advise(
+                    ARITHMETIC,
+                    format!(
+                        "This runs a field comparison and searches the rest as event text. Write {hint}."
+                    ),
+                    false,
+                    Some(from..covered),
+                );
+            }
+        }
+    }
+
+    fn is_entire_filter(&mut self, range: Range<usize>) -> bool {
+        range.start == self.stage_start && self.trivia_ends_stage(range.end)
+    }
+
+    /// Where to put `call`, which cannot stand between filters.
+    fn step_place(&mut self, range: Range<usize>, call: &str) -> String {
+        if self.is_entire_filter(range) {
+            return String::new();
+        }
+        let own = " as a step of its own, behind a pipe";
+        let stage = &self.input[self.stage_start..];
+        let stage = stage.split(['|', ';', '}']).next().unwrap_or(stage);
+        if stage
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')'))
+            .any(|word| word.eq_ignore_ascii_case("or"))
+        {
+            format!("{own}. Beside or, write each condition as a branch: case {{ a=1; {call} }}")
+        } else {
+            own.into()
+        }
+    }
+
+    fn text_arithmetic(&mut self, source: &str, start: usize) -> Option<(usize, String)> {
+        let (name, after_name) = operand(source)?;
+        let literal = after_name.trim_start().strip_prefix('=')?.trim_start();
+        if !literal.starts_with('"') || !expression_name(name) {
+            return None;
+        }
+        let at = start + source.len() - literal.len();
+        let (text, end, _) = self.borrowed_text(at)?;
+        if field_like_identifier(&text) || is_number(&text) {
+            return None;
+        }
+        let (right, tail) = operand(
+            self.input[end..self.pos]
+                .strip_prefix(query_space)?
+                .trim_start()
+                .strip_prefix('+')?
+                .strip_prefix(query_space)?
+                .trim_start(),
+        )?;
+        if !expression_name(right)
+            || tail
+                .trim_start()
+                .starts_with(['=', '<', '>', '!', '+', '-', '*', '/', '%', '('])
+        {
+            return None;
+        }
+        let format = quote(&format!("{}%s", text.replace('%', "%%")));
+        Some((
+            self.pos - tail.len() - start,
+            format!("{name} := format({format}, field={right})"),
+        ))
+    }
+
+    pub(super) fn advise_borrowed_words(
+        &mut self,
+        offset: usize,
+        name: &str,
+        next: usize,
+        negated_name: bool,
+    ) -> bool {
+        let rest = &self.input[next..self.pos];
+        if rest.is_empty() {
+            return false;
+        }
+        if let Some(value) = rest.strip_prefix(':') {
+            return self.advise_colon(offset, name, self.pos - value.len(), negated_name);
+        }
+        let (first, after_first) = first_word(rest);
+        let lower = first.to_ascii_lowercase();
+        if lower == "not"
+            && field_like_identifier(name)
+            && let (null, _) = first_word(after_first)
+            && null.eq_ignore_ascii_case("null")
+            && !self.input[next + rest.len() - after_first.len() + null.len()..]
+                .trim_start()
+                .starts_with(['=', '!', '<', '>'])
+        {
+            let end = next + rest.len() - after_first.len() + null.len();
+            let prefix = if negated_name { "not " } else { "" };
+            self.advise(
+                "CQL_NULL_TEXT",
+                format!(
+                    "This searches event text. For a field-presence check, write {prefix}{}=*.",
+                    field(name)
+                ),
+                false,
+                Some(offset..end),
+            );
+            return true;
+        }
+        let (negate, source) = negation(rest);
+        let (word, bounds) = first_word(source);
+        if word.eq_ignore_ascii_case("between") {
+            let at = self.pos - bounds.len();
+            return self.advise_borrowed_between(offset, name, at, negated_name != negate);
+        }
+        let Some((op, remainder)) = borrowed_operator(source, rest) else {
+            return false;
+        };
+        let at = self.pos - remainder.len();
+        if self.input[next..at].contains(['\n', '\r']) {
+            return false;
+        }
+        let Some((text, end, quoted)) = self.borrowed_text(at) else {
+            return false;
+        };
+        if !quoted && (text.starts_with('/') || !is_number(&text) && !simple_identifier(&text)) {
+            return false;
+        }
+        if end > self.pos || continues_operand(&self.input[end..]) {
+            return false;
+        }
+        let Some(hint) = borrowed_word_hint(name, op, &text, quoted, negate) else {
+            return false;
+        };
+        let hint = if negated_name {
+            format!("not ({hint})")
+        } else {
+            hint
+        };
+        self.advise(OPERATOR, format!(
+            "This operator is searched as event text. Write {hint}. To search for the phrase, put it in double quotes."
+        ), false, Some(offset..end));
+        true
+    }
+
+    fn advise_borrowed_between(
+        &mut self,
+        offset: usize,
+        name: &str,
+        value: usize,
+        negated: bool,
+    ) -> bool {
+        let tested = field(name);
+        let Some(source) = self.input.get(value..self.pos) else {
+            return false;
+        };
+        let (hint, end) = if let Some(inner) = source.strip_prefix('(') {
+            let Some((bounds, tail)) = inner.split_once(')') else {
+                return false;
+            };
+            let Some((low, high)) = bounds.split_once("..") else {
+                return false;
+            };
+            (
+                between_hint(&tested, low.trim(), high.trim(), false),
+                self.pos - tail.len(),
+            )
+        } else {
+            let Some((low, low_end, low_quoted)) = self.borrowed_text(value) else {
+                return false;
+            };
+            let (and, remainder) = first_word(self.input[low_end..self.pos].trim_start());
+            if !and.eq_ignore_ascii_case("and") {
+                return false;
+            }
+            let at = self.pos - remainder.len();
+            let Some((high, end, high_quoted)) = self.borrowed_text(at) else {
+                return false;
+            };
+            let quoted = low_quoted && high_quoted;
+            (between_hint(&tested, &low, &high, quoted), end)
+        };
+        if let Some(mut hint) = hint {
+            let intro = if hint.starts_with('(') {
+                if negated {
+                    hint.insert_str(0, "not ");
+                }
+                "Write"
+            } else if tested == "@timestamp" {
+                if negated {
+                    hint = "not with two @timestamp comparisons that use the interval bounds in epoch milliseconds".into();
+                    "Use"
+                } else {
+                    "Set"
+                }
+            } else {
+                if negated {
+                    hint.push_str(", then negate the range");
+                }
+                "Use"
+            };
+            self.advise(
+                OPERATOR,
+                format!("This range is searched as event text. {intro} {hint}."),
+                false,
+                Some(offset..end),
+            );
+            return true;
+        }
+        false
+    }
+
+    fn advise_colon_or_exists(
+        &mut self,
+        start: usize,
+        word_start: usize,
+        word: &str,
+        negated: bool,
+    ) {
+        let token_end = word_start + word.len();
+        let source = &self.input[token_end..self.pos];
+        let prefix = if negated { "not " } else { "" };
+        if word.eq_ignore_ascii_case("exists")
+            && source.starts_with(query_space)
+            && let Some((name, end, false)) =
+                self.borrowed_text(self.pos - source.trim_start().len())
+            && field_like_identifier(&name)
+            && !continues_operand(&self.input[end..])
+        {
+            self.advise(
+                "CQL_NULL_TEXT",
+                format!(
+                    "This searches event text. For a field-presence check, write {prefix}{}=*.",
+                    field(&name)
+                ),
+                false,
+                Some(start..end),
+            );
+            return;
+        }
+        let Some((name, _)) = word.split_once(':') else {
+            return;
+        };
+        if crate::catalog::function(word).is_some()
+            || !simple_identifier(name.strip_prefix('#').unwrap_or(name))
+        {
+            return;
+        }
+        self.advise_colon(start, name, word_start + name.len() + 1, negated);
+    }
+
+    /// `name:value`, `name: value` or `name : value`, where `value` starts behind the colon.
+    fn advise_colon(&mut self, start: usize, name: &str, value: usize, negated: bool) -> bool {
+        let tested = field(name);
+        let named = field_like_identifier(name);
+        let tail = self.input[value..self.pos].trim_start();
+        let at = self.pos - tail.len();
+        let label = self.input[..value - 1].ends_with(name);
+        let attached = label && at == value;
+        let (values, end) = if tail.starts_with('(') {
+            match self.colon_values(at + 1) {
+                Some(list) if named => list,
+                _ => return false,
+            }
+        } else {
+            let Some((text, end, quoted)) = self.borrowed_text(at) else {
+                return false;
+            };
+            let exists = attached && name.eq_ignore_ascii_case("_exists_");
+            if exists && simple_identifier(&text) {
+                self.advise_colon_hint(start..end, negated, &format!("{}=*", field(&text)));
+                return true;
+            }
+            let read = match quoted {
+                true => attached || named && !log_label(name),
+                false => colon_value(name, &text, !attached) || named && network(&text),
+            };
+            // "sshd.service: Deactivated successfully" is a message.
+            let message = label && !attached && !quoted && word_follows(&self.input[end..]);
+            if !read || message || continues_operand(&self.input[end..]) {
+                return false;
+            }
+            if text == "*" && !quoted {
+                self.advise_colon_hint(start..end, negated, &format!("{tested}=*"));
+                return true;
+            }
+            (vec![text], end)
+        };
+        let quoted: Vec<_> = values.iter().map(|value| quote(value)).collect();
+        let list = match quoted.as_slice() {
+            [only] => only.clone(),
+            _ => format!("[{}]", quoted.join(", ")),
+        };
+        let hint = if values.iter().all(|value| network(value)) {
+            let call = format!("cidr({tested}, subnet={list})");
+            let place = self.step_place(start..end, &call);
+            call + &place
+        } else if quoted.len() == 1 {
+            format!("{tested}={list}")
+        } else if self.is_entire_filter(start..end) {
+            format!("in({tested}, values={list})")
+        } else {
+            let each: Vec<_> = quoted
+                .iter()
+                .map(|value| format!("{tested}={value}"))
+                .collect();
+            format!("({})", each.join(" or "))
+        };
+        self.advise_colon_hint(start..end, negated, &hint);
+        true
+    }
+
+    fn advise_colon_hint(&mut self, range: Range<usize>, negated: bool, hint: &str) {
+        let not = if negated { "not " } else { "" };
+        self.advise(OPERATOR, format!(
+            "A colon here searches event text. Write {not}{hint}. To search for the phrase, put it in double quotes."
+        ), false, Some(range));
+    }
+
+    fn colon_values(&mut self, mut at: usize) -> Option<(Vec<String>, usize)> {
+        let mut values = Vec::new();
+        loop {
+            at = self.input.len() - self.input[at..].trim_start().len();
+            let (value, end, quoted) = self.borrowed_text(at)?;
+            if !quoted && !plain_colon_value(&value) && !network(&value) {
+                return None;
+            }
+            values.push(value);
+            let tail = self.input[end..].trim_start();
+            if tail.starts_with(')') {
+                return (values.len() > 1).then_some((values, self.input.len() - tail.len() + 1));
+            }
+            let (word, rest) = first_word(tail);
+            if !word.eq_ignore_ascii_case("or") || !tail[word.len()..].starts_with(query_space) {
+                return None;
+            }
+            at = self.input.len() - rest.len();
+        }
+    }
+}
+
+/// Whether `source` starts with `!`, `not` or `does not`, and what follows.
+fn negation(source: &str) -> (bool, &str) {
+    let (first, after) = first_word(source);
+    if first.starts_with('!') {
+        return (true, &source[1..]);
+    }
+    if first.eq_ignore_ascii_case("not") {
+        return (true, after);
+    }
+    let (second, rest) = first_word(after);
+    if first.eq_ignore_ascii_case("does") && second.eq_ignore_ascii_case("not") {
+        return (true, rest);
+    }
+    (false, source)
+}
+
+/// The operator at the start of `source`, and what follows. `whole` starts with its negation.
+fn borrowed_operator<'a>(source: &'a str, whole: &str) -> Option<(&'static str, &'a str)> {
+    let does = source.len() < whole.len() && first_word(whole).0.eq_ignore_ascii_case("does");
+    let verbs = VERBS.iter().filter(|_| does);
+    verbs.chain(&OPERATORS).find_map(|spelling| {
+        let mut rest = source;
+        for expected in spelling.split(' ') {
+            let (word, after) = first_word(rest);
+            if !word.eq_ignore_ascii_case(expected) {
+                return None;
+            }
+            rest = after;
+        }
+        Some((*spelling, rest))
+    })
+}
+
+fn first_word(source: &str) -> (&str, &str) {
+    let skip_bang = usize::from(source.starts_with('!'));
+    let len = bare_token(&source[skip_bang..]).len() + skip_bang;
+    (&source[..len], source[len..].trim_start())
+}
+
+/// Whether a word follows that is no part of a filter.
+fn word_follows(source: &str) -> bool {
+    let (word, rest) = first_word(source.trim_start());
+    let filter = word.split_once(':');
+    word.starts_with(char::is_alphanumeric)
+        && !["and", "or"].iter().any(|w| word.eq_ignore_ascii_case(w))
+        && !filter.is_some_and(|(name, _)| field_like_identifier(name))
+        && !continues_operand(rest)
+}
+
+fn plain_colon_value(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-*".contains(&b))
+}
+
+fn colon_value(name: &str, value: &str, separated: bool) -> bool {
+    field_like_identifier(name)
+        && plain_colon_value(value)
+        && (!value.bytes().all(|b| b.is_ascii_digit()) || numbered(name))
+        && !(separated && log_label(name))
+}
+
+/// Whether the last word of a name such as `event.code`, `event_id` or `EventID` goes with a
+/// number. Without it, `web01:8080` is a host and its port.
+fn numbered(name: &str) -> bool {
+    [
+        "port", "pid", "code", "bytes", "size", "count", "id", "type",
+    ]
+    .iter()
+    .filter_map(|word| {
+        name.split_at_checked(name.len().checked_sub(word.len())?)
+            .zip(Some(word))
+    })
+    .any(|((head, last), word)| {
+        last.eq_ignore_ascii_case(word)
+            && (head.is_empty()
+                || head.ends_with(['.', '_'])
+                || last.starts_with(|c: char| c.is_ascii_uppercase()))
+    })
+}
+
+fn network(text: &str) -> bool {
+    text.contains('/') && super::super::validate::valid_cidr_subnet(text)
+}
+
+fn log_label(name: &str) -> bool {
+    name.ends_with("Error") || name.ends_with("Exception")
+}
+
+fn duration(value: &str) -> bool {
+    let units = value.trim_start_matches(|c: char| c.is_ascii_digit());
+    units.len() < value.len() && matches!(units, "s" | "m" | "h" | "d" | "w")
+}
+
+fn time_modifier(value: &str) -> bool {
+    value == "now"
+        || value.strip_prefix('-').is_some_and(|time| {
+            time.split_once('@').map_or_else(
+                || duration(time),
+                |(duration_text, unit)| {
+                    duration(duration_text) && matches!(unit, "s" | "m" | "h" | "d" | "w")
+                },
+            )
+        })
+}
+
+pub(super) fn ordinary_phrase(head: &str, filter: &Filter, source: &str) -> bool {
+    if !matches!(
+        head.to_ascii_lowercase().as_str(),
+        "session"
+            | "window"
+            | "duration"
+            | "test"
+            | "start"
+            | "end"
+            | "hash"
+            | "now"
+            | "partition"
+            | "range"
+            | "sample"
+            | "series"
+            | "neighbor"
+            | "default"
+            | "percentage"
+    ) {
+        return false;
+    }
+    let Filter::And(terms) = filter else {
+        return false;
+    };
+    let mut words = source.split_whitespace();
+    terms.len() > 1
+        && terms.iter().all(|term| {
+            matches!(term, Filter::Text(Pattern::Text(word))
+            if word.chars().all(char::is_alphabetic) && !word.eq_ignore_ascii_case("by")
+                && words.next() == Some(word))
+        })
+        && words.next().is_none()
+}
+
+pub(super) fn extended_command(word: &str) -> bool {
+    [
+        "eventstats",
+        "streamstats",
+        "mvexpand",
+        "mv-expand",
+        "makeresults",
+        "inputlookup",
+        "appendcols",
+        "group_by",
+    ]
+    .iter()
+    .any(|command| word.eq_ignore_ascii_case(command))
+}
+
+impl Parser<'_> {
+    pub(super) fn advise_borrowed_command(
+        &mut self,
+        start: usize,
+        command: &str,
+        filter: &Filter,
+    ) -> bool {
+        let Filter::And(terms) = filter else {
+            return false;
+        };
+        let hint = match (command.to_ascii_lowercase().as_str(), terms.as_slice()) {
+            (
+                "group",
+                [
+                    _,
+                    Filter::Text(Pattern::Text(by)),
+                    Filter::Text(Pattern::Text(name)),
+                ],
+            ) if by.eq_ignore_ascii_case("by")
+                && expression_name(name)
+                && self.bare_prefix_end(start, &[command, by, name]).is_some() =>
+            {
+                format!("Use groupBy({name}) to aggregate rows by field.")
+            }
+            (
+                "chart",
+                [
+                    _,
+                    ..,
+                    Filter::Text(Pattern::Text(by)),
+                    Filter::Text(Pattern::Text(name)),
+                ],
+            ) if by.eq_ignore_ascii_case("by") && expression_name(name) => {
+                format!(
+                    "Use groupBy({name}) with an aggregate function, or timeChart() for a series over time."
+                )
+            }
+            ("render", [_, Filter::Text(Pattern::Text(kind))]) => {
+                match kind.to_ascii_lowercase().as_str() {
+                    "timechart" | "linechart" | "areachart" => {
+                        "Use timeChart() to draw a series over time.".into()
+                    }
+                    kind if ["chart", "table", "card"].iter().any(|e| kind.ends_with(e)) => {
+                        "Leave this step out: a query does not choose its chart.".into()
+                    }
+                    _ => return false,
+                }
+            }
+            (
+                "having" | "filter" | "let" | "set",
+                [
+                    _,
+                    Filter::Compare {
+                        field: name,
+                        op,
+                        value,
+                    },
+                ],
+            ) if self.input[start + command.len()..self.pos].starts_with(query_space)
+                && self.input[start + command.len()..self.pos]
+                    .trim_start()
+                    .starts_with(name.as_str()) =>
+            {
+                if command.eq_ignore_ascii_case("let") || command.eq_ignore_ascii_case("set") {
+                    let Pattern::Text(text) = value else {
+                        return false;
+                    };
+                    if op != "=" {
+                        return false;
+                    }
+                    let source = self.input[start + command.len()..self.pos].trim_start();
+                    let Some(raw) = source
+                        .strip_prefix(name.as_str())
+                        .and_then(|tail| tail.trim_start().strip_prefix('='))
+                        .map(str::trim)
+                    else {
+                        return false;
+                    };
+                    let value = if raw.starts_with('"') {
+                        quote(text)
+                    } else if is_number(text)
+                        || matches!(text.as_str(), "true" | "false")
+                        || expression_name(text)
+                    {
+                        text.clone()
+                    } else {
+                        quote(text)
+                    };
+                    format!("Write {} := {value} to assign a field.", field(name))
+                } else {
+                    let rhs = match value {
+                        Pattern::Text(text)
+                            if is_number(text) && !matches!(op.as_str(), "=" | "!=") =>
+                        {
+                            text.clone()
+                        }
+                        other => other.render(),
+                    };
+                    let target = if command.eq_ignore_ascii_case("having") && name == "count" {
+                        "_count"
+                    } else {
+                        name
+                    };
+                    format!("Write {}{op}{rhs} directly as a filter.", field(target))
+                }
+            }
+            (
+                "bin" | "transaction",
+                [
+                    _,
+                    Filter::Text(Pattern::Text(name)),
+                    Filter::Compare {
+                        field: option,
+                        op,
+                        value: Pattern::Text(value),
+                    },
+                ],
+            ) if expression_name(name)
+                && op == "="
+                && duration(value)
+                && self
+                    .bare_prefix_end(start, &[command, name, option])
+                    .is_some() =>
+            {
+                if command.eq_ignore_ascii_case("bin") && option.eq_ignore_ascii_case("span") {
+                    format!(
+                        "Write bucket(span={value}) for time buckets, or math:floor() to bin a numeric field."
+                    )
+                } else if command.eq_ignore_ascii_case("transaction")
+                    && option.eq_ignore_ascii_case("maxspan")
+                {
+                    format!("Use correlate() to relate events by {name} within the time window.")
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        };
+        let end = start + self.input[start..self.pos].trim_end().len();
+        self.advise("CQL_BARE_COMMAND_WORD", format!(
+            "{command} is searched as event text. {hint} To search for the words, put them in double quotes."
+        ), false, Some(start..end));
+        true
+    }
+
+    pub(super) fn advise_single_ampersand(&mut self, terms: &[&Filter], starts: &[usize]) {
+        for (index, terms) in terms.windows(3).enumerate() {
+            if !matches!(terms, [Filter::Compare { .. }, Filter::Text(Pattern::Text(word)), Filter::Compare { .. }] if word == "&")
+            {
+                continue;
+            }
+            let (start, sign, right) = (starts[index], starts[index + 1], starts[index + 2]);
+            let left_text = self.input[start..sign].trim_end();
+            if left_text.starts_with('(')
+                || left_text
+                    .split_whitespace()
+                    .last()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("and") || t.eq_ignore_ascii_case("or"))
+                || !self.input[sign..right]
+                    .strip_prefix('&')
+                    .is_some_and(only_whitespace)
+            {
+                continue;
+            }
+            let Filter::Compare { op, .. } = terms[2] else {
+                continue;
+            };
+            let Some(end) = self.probe(right, |p| {
+                p.identifier().ok()?;
+                if !p.eat(op) {
+                    return None;
+                }
+                p.pattern(true).ok()?;
+                Some(p.pos)
+            }) else {
+                continue;
+            };
+            self.advise(
+                OPERATOR,
+                "& is searched as event text; use and or a space between the comparisons.",
+                false,
+                Some(start..end),
+            );
+        }
+    }
+
+    pub(super) fn advise_pipe_alternative(
+        &mut self,
+        previous: &Step,
+        before: &Range<usize>,
+        step: &Step,
+        after: Range<usize>,
+    ) {
+        let (Step::Filter(left), Step::Filter(Filter::Text(Pattern::Text(word)))) =
+            (previous, step)
+        else {
+            return;
+        };
+        let mut left = left;
+        while let Filter::And(terms) = left {
+            let Some(last) = terms.last() else { return };
+            left = last;
+        }
+        let Filter::Compare {
+            field: name,
+            op,
+            value: Pattern::Text(value),
+        } = left
+        else {
+            return;
+        };
+        let first = &self.input[before.clone()];
+        let second = &self.input[after.clone()];
+        if op != "="
+            || self.input[before.end..after.start] != *"|"
+            || second != word
+            || !plain_colon_value(value)
+            || !plain_colon_value(word)
+            || value.contains('*')
+            || word.contains('*')
+            || !first
+                .strip_suffix(value.as_str())
+                .is_some_and(|left| left.trim_end().ends_with('='))
+        {
+            return;
+        }
+        let name_spelling = field(name);
+        let left_text = first[..first.len() - value.len()].trim_end();
+        let Some(prefix) = left_text
+            .strip_suffix('=')
+            .map(str::trim_end)
+            .and_then(|lhs| lhs.strip_suffix(&name_spelling))
+            .filter(|prefix| prefix.is_empty() || prefix.ends_with(query_space))
+        else {
+            return;
+        };
+        let start = before.start + prefix.len();
+        self.advise("CQL_OR_FREE_TEXT", format!(
+            "This pipe starts a new stage that searches the whole event for {}. For either value of {}, write in(field={}, values=[{}, {}]) as a separate stage.",
+            quote(word), field(name), quote(name), quote(value), quote(word)
+        ), false, Some(start..after.end));
+    }
+}
+
+pub(super) fn suppress_time_filters(
+    source: &str,
+    steps: &mut [Step],
+    advisories: &mut Vec<(usize, Advisory)>,
+) {
+    for name in ["earliest", "latest"] {
+        if source.contains(name) && steps.iter().any(|step| writes_field(step, name)) {
+            clear_time_filters(steps, advisories, name);
+        }
+    }
+}
+
+fn clear_time_filters(steps: &mut [Step], advisories: &mut Vec<(usize, Advisory)>, name: &str) {
+    let prefix = format!("This compares the {name} field.");
+    advisories
+        .retain(|(_, advice)| advice.code != OPERATOR || !advice.message.starts_with(&prefix));
+    for step in steps {
+        match step {
+            Step::Case(arms) => {
+                for arm in arms {
+                    clear_time_filters(&mut arm.steps, &mut arm.advisories, name);
+                }
+            }
+            Step::Match { arms, .. } => {
+                for (_, arm) in arms {
+                    clear_time_filters(&mut arm.steps, &mut arm.advisories, name);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn writes_field(step: &Step, name: &str) -> bool {
+    match step {
+        Step::Assign { field, .. } => field == name,
+        Step::Call(call) => {
+            crate::catalog::output_writes(call).is_some_and(|writes| writes.fields.contains(name))
+        }
+        Step::Case(arms) => arms
+            .iter()
+            .any(|arm| arm.steps.iter().any(|step| writes_field(step, name))),
+        Step::Match { arms, .. } => arms
+            .iter()
+            .any(|(_, arm)| arm.steps.iter().any(|step| writes_field(step, name))),
+        _ => false,
+    }
+}
