@@ -191,6 +191,8 @@ See [setup](SETUP.md) and its [synthetic requests](../examples/setup/README.md).
 
 **A native run finished without a new pack.** Read `active_pack_updated` and `completion_outcome` from `env discover --execute --state FILE --cleanup-status`. The legacy `activated` checkpoint status also describes a completed scout or an all-skipped census. Submit a scout checkpoint with `import-native-scout`. Review skipped source restrictions before repeating a census. If the run reports that every selected source had zero events, pass its checkpoint to `import-quiet-run`.
 
+**On Windows the agent has a map that your terminal does not find.** The client may be installed as a package, for example from the Microsoft Store, and keep its files in a private folder. Give both the same `--state` path outside `AppData`. See [local state and recovery](SETUP.md#local-state-and-recovery).
+
 **The map is old, or a source is missing from it.** Keep the inventory. You can measure the same sources again, or add one source and measure only that one. Neither needs the host evidence for `prepare-refresh`. See [renew a map or add a source](INVENTORY.md#renew-a-map-or-add-a-source).
 
 **One quiet source keeps the map from being complete.** Record a zero for it, then use `confirm-quiet-source` with the user's reason. Status then reports the map as complete except that source. See [known quiet sources](INVENTORY.md#record-a-known-quiet-source).

@@ -1006,12 +1006,12 @@ fn launcher(command: &str) -> process::Command {
         .map(|root| PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe"))
         .unwrap_or_else(|| PathBuf::from("powershell.exe"));
     let mut powershell = process::Command::new(program);
+    // The clients pass the text itself. A method call around it fails in Constrained Language Mode,
+    // where the guard works.
     powershell
         .creation_flags(CREATE_NO_WINDOW)
         .env_remove("PSModulePath")
-        .args(["-NoProfile", "-NonInteractive", "-Command"])
-        .arg("& ([ScriptBlock]::Create($env:CQLMATIC_GUARD_COMMAND))")
-        .env("CQLMATIC_GUARD_COMMAND", command);
+        .args(["-NoProfile", "-NonInteractive", "-Command", command]);
     powershell
 }
 
@@ -4520,6 +4520,32 @@ mod tests {
             gone
         });
         assert!(gone, "process {} outlived the timeout", pid.trim());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_check_starts_a_guard_where_powershell_refuses_method_calls() {
+        let guard = launcher("'guard ran'");
+        let arguments: Vec<_> = guard
+            .get_args()
+            .map(|argument| argument.to_str().unwrap())
+            .collect();
+        let (text, options) = arguments.split_last().unwrap();
+        let mut constrained = process::Command::new(guard.get_program());
+        for (name, value) in guard.get_envs() {
+            match value {
+                Some(value) => constrained.env(name, value),
+                None => constrained.env_remove(name),
+            };
+        }
+        let output = constrained
+            .args(options)
+            .arg(format!(
+                "$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'; {text}"
+            ))
+            .output()
+            .unwrap();
+        assert_eq!(output.stdout.trim_ascii(), b"guard ran", "{output:?}");
     }
 
     #[test]
