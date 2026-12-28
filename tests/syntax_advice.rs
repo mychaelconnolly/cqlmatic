@@ -763,7 +763,7 @@ fn one_message_covers_all_the_unnamed_arguments_of_a_call() {
     let message = first_error("lower(a, 1, 2, 3)").message;
     assert_eq!(
         message,
-        "In lower(), only field can stand without a name. Its other arguments are as, locale, type."
+        "In lower(), only field can stand without a name. Its other arguments are as, locale."
     );
 }
 
