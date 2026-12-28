@@ -251,6 +251,8 @@ pub struct ResidualFieldEvidence {
     pub field: String,
     pub retained_sha256: String,
     pub blocker: Option<String>,
+    #[serde(skip)]
+    pub field_boundary_blocked: bool,
 }
 
 pub struct ResidualEvidence<'a> {
@@ -390,6 +392,7 @@ impl<'a> ResidualEvidence<'a> {
                     &serde_json::to_vec(&payload).expect("JSON evidence is serializable"),
                 ),
                 blocker: blocker.map(str::to_owned),
+                field_boundary_blocked: field_blockers.contains("field-boundary"),
             });
         }
         Ok(result)

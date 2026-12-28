@@ -224,28 +224,29 @@ pub(super) fn prepare(
             .filter(|record| record.retained_sha256 != field.retained_sha256)
             .count();
         if let Some(reason) = field.blocker {
-            blockers.insert(field.field, reason);
-        } else if !retry
-            && let Some(prior) = prior
-                .into_iter()
-                .find(|record| record.retained_sha256 == field.retained_sha256)
+            blockers.insert(field.field, (reason, field.field_boundary_blocked));
+        } else if let Some(prior) = prior
+            .into_iter()
+            .find(|record| record.retained_sha256 == field.retained_sha256)
         {
-            blockers.insert(field.field, prior.reason.clone());
+            blockers.insert(field.field, (prior.reason.clone(), false));
         }
     }
-    if history_status == "invalid" && !retry {
+    if history_status == "invalid" {
         for name in &names {
             blockers
                 .entry(name.clone())
-                .or_insert_with(|| "retry-history-invalid".into());
+                .or_insert_with(|| ("retry-history-invalid".into(), false));
         }
     }
     let mut eligible = status.clone();
     for source in &mut eligible.sources {
         if source.source_id == source_id {
-            source
-                .fields
-                .retain(|field| !blockers.contains_key(&field.field));
+            source.fields.retain(|field| {
+                blockers
+                    .get(&field.field)
+                    .is_none_or(|(_, boundary)| retry && !boundary)
+            });
         }
     }
     let request = state.next_residual_discovery_request(
@@ -258,7 +259,7 @@ pub(super) fn prepare(
         max_seconds,
     )?;
     let mut reasons = BTreeMap::<&str, usize>::new();
-    for reason in blockers.values() {
+    for (reason, _) in blockers.values() {
         *reasons.entry(reason).or_default() += 1;
     }
     let uncertainty = history_status != "valid"
@@ -276,7 +277,7 @@ pub(super) fn prepare(
         .then(|| inventory::pending_values_step(&values));
     let detail = json!({
         "pending":pending,"blocked_total":blockers.len(),
-        "blocked_fields":blockers.iter().take(100).map(|(field, reason)| json!({"field":field,"reason":reason})).collect::<Vec<_>>(),
+        "blocked_fields":blockers.iter().take(100).map(|(field, (reason, _))| json!({"field":field,"reason":reason})).collect::<Vec<_>>(),
         "blocked_omitted":blockers.len().saturating_sub(100),"reason_counts":reasons,
         "retry_history":history_status,"retry_history_uncertain":uncertainty,"stale_retry_records":stale_records,
         "retry_history_file":destination,
@@ -290,7 +291,7 @@ pub(super) fn prepare(
         } else if let Some(step) = &values_step {
             step.as_str()
         } else {
-            "No automatic request was prepared. Remaining gaps stay pending. Choose a window that can advance the retained evidence. Use retry:true to bypass local retry history after reviewing the reasons. Preparing never runs searches."
+            "No automatic request was prepared. Remaining gaps stay pending. Choose a window that can advance the retained evidence. After reviewing the reasons, use retry:true to include other blocked fields. Preparing never runs searches."
         },
     });
     Ok((request, detail))
