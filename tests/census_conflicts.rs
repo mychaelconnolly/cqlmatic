@@ -738,6 +738,77 @@ fn plan_merge_rejects_corrupt_packs_identity_mismatch_and_broken_refs() {
 }
 
 #[test]
+fn partial_census_preserves_account_fingerprints_on_the_saved_map() {
+    const FIRST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbb1234";
+    const SECOND: &str = "cccccccccccccccccccccccccccc5678";
+    let mut req = census_request(true);
+    req.environment.tenant = format!("api-client:{}", "0".repeat(64));
+    let old = Pack::new(
+        req.environment.clone(),
+        OLD_CREATED.into(),
+        PackData {
+            sources: vec![make_source(
+                "env:repo:restricted",
+                json!({"repo":"alpha","type":"auth_log","event_family":"login"}),
+                "observed-only",
+                "prov:old:restricted",
+                &format!("{START}/{END}"),
+            )],
+            provenance: vec![provenance(
+                "prov:old:restricted",
+                Some(&format!("{START}/{END}")),
+            )],
+            ..PackData::default()
+        },
+    )
+    .unwrap();
+    let dir = TempDir::new("owner-evidence");
+    let path = dir.path("pack.json");
+    write_pack(&path, &old);
+    for (i, owner) in [FIRST, SECOND].into_iter().enumerate() {
+        let state = dir.path(&format!("state-{i}.json"));
+        let receipt = dir.path(&format!("receipt-{i}.json"));
+        mcp::init_resumable(req.clone(), &state, &path, &receipt, Transport::Native).unwrap();
+        let mut backend = MockCensusBackend::new(
+            vec![
+                json!({"#repo":"alpha","#type":"auth_log","events":5,"#repo.cid":owner}),
+                json!({"#repo":"zeta","#type":"net_log","events":7,"#repo.cid":owner}),
+            ],
+            vec![("alpha", 5), ("zeta", 7)],
+        );
+        let out = mcp::run_native(&state, &mut backend).unwrap();
+        assert_eq!(out.status, "complete", "{:?}", out.diagnostics);
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.code == SOURCE_CONFLICT_SKIPPED)
+        );
+        assert_eq!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.code == discovery::ACCOUNT_NOTICE),
+            i == 1,
+            "{:?}",
+            out.diagnostics
+        );
+        let pack = storage::read_pack(&path).unwrap();
+        let fingerprint = format!("{}:{}", sha256_hex(owner.as_bytes()), &owner[28..]);
+        let proof = pack
+            .data
+            .provenance
+            .iter()
+            .find(|p| p["event_owners"] == json!([fingerprint]));
+        let proof =
+            proof.unwrap_or_else(|| panic!("fingerprint missing from {:?}", pack.data.provenance));
+        assert_ne!(proof["id"], "prov:old:restricted");
+        assert!(!fs::read_to_string(&path).unwrap().contains(owner));
+        if i == 1 {
+            assert!(proof["notes"].as_str().unwrap().contains("5678"));
+        }
+    }
+}
+
+#[test]
 fn native_resumable_mixed_and_all_skipped_and_strict_default() {
     let old = make_pack(
         OLD_CREATED,

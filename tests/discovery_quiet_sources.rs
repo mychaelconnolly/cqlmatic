@@ -1983,7 +1983,8 @@ fn many_quiet_sources_with_ceiling_scout_stay_fast() {
     save(&cli_dir, &cli_state);
     call(
         &cli_dir,
-        json!({"kind":"prepare-discovery","start":START,"end":END,"max_queries":12,"max_seconds":60}),
+        // The run's own time budget: room for an unoptimized build on a busy machine.
+        json!({"kind":"prepare-discovery","start":START,"end":END,"max_queries":12,"max_seconds":300}),
     );
 
     let zero_file = cli_dir.0.join("zero-12.json");

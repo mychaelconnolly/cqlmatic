@@ -110,6 +110,8 @@ pub struct Session {
     pub(super) attempts: Vec<Attempt>,
     pub(crate) captures: BTreeMap<String, discovery::Capture>,
     capture_sha256: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_account_question: Option<String>,
 }
 
 fn error(code: &str, message: &str) -> Diagnostic {
@@ -795,6 +797,12 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
             .as_ref()
             .is_some_and(|owner| session.transport != Transport::Mcp || !owner.is_absolute())
         || session.capture_sha256.len() != session.captures.len()
+        || session.pending_account_question.is_some()
+            && (session.inventory_owner.is_none()
+                || session
+                    .attempts
+                    .last()
+                    .is_none_or(|last| last.outcome != "complete"))
     {
         return Err(tampered());
     }
@@ -1430,6 +1438,7 @@ fn init_resumable_with_owner(
         attempts: vec![],
         captures: BTreeMap::new(),
         capture_sha256: BTreeMap::new(),
+        pending_account_question: None,
     };
     session.binding_sha256 = binding(&state, &session)?;
     state.session = Some(session);
@@ -1889,6 +1898,16 @@ pub fn dispatch_inventory(
 ) -> Result<StepOutput, Diagnostic> {
     let mut state = read_state(&writer.identity()?)?;
     require_inventory(&state, owner)?;
+    if state
+        .session
+        .as_ref()
+        .is_some_and(|s| s.pending_account_question.is_some())
+    {
+        return Err(error(
+            discovery::ACCOUNT_NOTICE,
+            "An account question is waiting. Submit next-probe without an answer to read it before dispatching another search.",
+        ));
+    }
     reserve(writer, &mut state, probe_id, None)?;
     current_output(&state)
 }
@@ -1977,12 +1996,62 @@ impl State {
         owner: &storage::Writer,
         answers: &[(String, PathBuf)],
     ) -> Result<StepOutput, Diagnostic> {
+        Self::step_inventory_with_delivery(writer, owner, answers, false)
+    }
+
+    /// Accept an automatically captured answer whose step output is not shown to the relay caller.
+    pub fn step_captured_inventory(
+        writer: &storage::Writer,
+        owner: &storage::Writer,
+        answers: &[(String, PathBuf)],
+    ) -> Result<StepOutput, Diagnostic> {
+        Self::step_inventory_with_delivery(writer, owner, answers, true)
+    }
+
+    fn step_inventory_with_delivery(
+        writer: &storage::Writer,
+        owner: &storage::Writer,
+        answers: &[(String, PathBuf)],
+        defer_account_question: bool,
+    ) -> Result<StepOutput, Diagnostic> {
         let mut state = read_state(&writer.identity()?)?;
         if state.session.is_none() {
             return step_legacy_locked(writer, &mut state, answers);
         }
         require_inventory(&state, owner)?;
-        step_resumable_locked(writer, &mut state, answers)
+        let mut output =
+            step_resumable_locked(writer, &mut state, answers, defer_account_question)?;
+        if answers.is_empty()
+            && let Some(question) = state.take_account_question(writer, owner)?
+        {
+            output.next_action = Some(question.message.clone());
+            output.diagnostics.insert(0, question);
+        }
+        Ok(output)
+    }
+
+    /// Consume a captured account question under the checkpoint and inventory locks.
+    pub fn take_account_question(
+        &mut self,
+        writer: &storage::Writer,
+        owner: &storage::Writer,
+    ) -> Result<Option<Diagnostic>, Diagnostic> {
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|s| s.pending_account_question.is_none())
+        {
+            return Ok(None);
+        }
+        require_inventory(self, owner)?;
+        let message = self
+            .session
+            .as_mut()
+            .expect("inventory session")
+            .pending_account_question
+            .take();
+        store(writer, self)?;
+        Ok(message.map(|text| Diagnostic::warning(discovery::ACCOUNT_NOTICE, text)))
     }
 
     /// Settle a cancelled hosted attempt for an inventory-owned checkpoint while holding the
@@ -2212,7 +2281,7 @@ pub fn step_resumable(
         drop(writer);
         return super::step(path, answers);
     }
-    step_resumable_locked(&writer, &mut state, answers)
+    step_resumable_locked(&writer, &mut state, answers, false)
 }
 
 fn step_legacy_locked(
@@ -2355,6 +2424,7 @@ fn step_resumable_locked(
     writer: &storage::Writer,
     state: &mut State,
     answers: &[(String, PathBuf)],
+    defer_account_question: bool,
 ) -> Result<StepOutput, Diagnostic> {
     if answers.iter().any(|(id, _)| state.answers.contains_key(id)) {
         return Err(error(
@@ -2549,10 +2619,20 @@ fn step_resumable_locked(
                     .pause_clock(&now)?;
             }
         }
-        store(writer, state)?;
-        if let Some(owners) = owners {
-            notice = new_owner_notice(state, &owners)?;
+        let account_question = owners
+            .as_ref()
+            .map(|owners| new_owner_notice(state, owners))
+            .transpose()
+            .map(Option::flatten);
+        if defer_account_question && let Ok(Some(question)) = &account_question {
+            state
+                .session
+                .as_mut()
+                .expect("session checked")
+                .pending_account_question = Some(question.message.clone());
         }
+        store(writer, state)?;
+        notice = account_question?;
     }
     if matches!(
         state.status.as_str(),
@@ -4276,6 +4356,7 @@ mod tests {
             attempts: vec![],
             captures: BTreeMap::new(),
             capture_sha256: BTreeMap::new(),
+            pending_account_question: None,
         };
         assert_eq!(
             session.remaining(&state, "2026-02-01T00:00:00Z").unwrap(),

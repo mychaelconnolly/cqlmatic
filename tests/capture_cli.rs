@@ -2607,7 +2607,7 @@ fn pass_through_answers_the_outstanding_probe_of_a_run() {
             "name": first["probe"]["tool"], "arguments": first["probe"]["arguments"]
         }}),
         json!({"jsonrpc": "2.0", "id": 1, "result": {
-            "content": [{"type": "text", "text": body(json!([{"events": 10}]))}],
+            "content": [{"type": "text", "text": body(json!([{"events": 10, "#repo.cid":"dddddddddddddddddddddddddddd4321"}]))}],
             "isError": false
         }}),
     ]
@@ -2631,7 +2631,14 @@ fn pass_through_answers_the_outstanding_probe_of_a_run() {
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 
+    let warning = home.next_probe();
+    assert_eq!(
+        warning["diagnostics"][0]["code"], "DISCOVERY_ACCOUNT",
+        "{warning}"
+    );
+    assert_eq!(warning["dispatched"], false);
     let second = home.next_probe();
+    assert!(!second.to_string().contains("DISCOVERY_ACCOUNT"));
     assert_eq!(second["dispatched"], true, "{second}");
     assert_ne!(second["probe"]["probe_id"], first["probe"]["probe_id"]);
     assert_eq!(home.tally(), json!({"probe-answered": 1}));
@@ -6326,4 +6333,113 @@ fn hooks_can_be_changed_after_a_first_installation_was_stopped() {
             assert_eq!(entries(file.parent().unwrap()), with_lock(&file));
         }
     }
+}
+
+#[test]
+fn automatically_delivered_account_question_precedes_the_next_search() {
+    const OTHER_OWNER: &str = "dddddddddddddddddddddddddddd4321";
+    let home = Temp::new();
+    let first = home.probing();
+    home.capture(probe_search(
+        &first["probe"],
+        json!(body(json!([{"events":10,"#repo.cid":OTHER_OWNER}]))),
+    ));
+    assert_eq!(home.tally(), json!({"probe-answered": 1}));
+
+    let question = home.next_probe();
+    assert_eq!(
+        question["diagnostics"][0]["code"], "DISCOVERY_ACCOUNT",
+        "{question}"
+    );
+    assert!(question["next_action"].as_str().unwrap().contains("4321"));
+    assert!(!question.to_string().contains(OTHER_OWNER));
+    assert_eq!(question["dispatched"], false);
+    assert!(question.get("probe").is_none());
+    assert_eq!(question["cost"]["searches"]["used"], 1);
+
+    let second = home.next_probe();
+    assert_eq!(second["dispatched"], true, "{second}");
+    assert_ne!(second["probe"]["probe_id"], first["probe"]["probe_id"]);
+    assert!(!second.to_string().contains("DISCOVERY_ACCOUNT"));
+
+    home.capture(probe_search(
+        &second["probe"],
+        json!(body_with_trace(
+            json!([{"events":11,"#repo.cid":"eeeeeeeeeeeeeeeeeeeeeeeeeeee8765"}]),
+            "00000000-0000-0000-0000-000000000001",
+        )),
+    ));
+    assert_eq!(home.tally(), json!({"probe-answered": 2}));
+    let done = home.next_probe();
+    assert_eq!(done["state"], "complete", "{done}");
+    assert_eq!(
+        done["diagnostics"][0]["code"], "DISCOVERY_ACCOUNT",
+        "{done}"
+    );
+    assert!(done["next_action"].as_str().unwrap().contains("8765"));
+    assert!(!home.next_probe().to_string().contains("DISCOVERY_ACCOUNT"));
+}
+
+#[test]
+fn account_question_cannot_be_bypassed_through_manual_dispatch() {
+    let home = Temp::new();
+    let request = home.0.join("request.json");
+    let inventory = |action: Value| {
+        fs::write(
+            &request,
+            json!({"schema_version":1,"action":action}).to_string(),
+        )
+        .unwrap();
+        cli_support::command_in(&home.0)
+            .args(["env", "inventory", "--json", "--state"])
+            .arg(home.state())
+            .arg("--request")
+            .arg(&request)
+            .output()
+            .unwrap()
+    };
+    for action in [
+        json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":"sources-only"}),
+        json!({"kind":"confirm-target","environment":environment(),"scope":"selected-sources","context":"Synthetic capture target","expected_sources":[{"type":"synthetic-a"},{"type":"synthetic-b"}]}),
+    ] {
+        home.act_on(&home.state(), action);
+    }
+    let prepared = inventory(
+        json!({"kind":"prepare-discovery","start":"2026-01-01T00:00:00Z","end":"2026-01-02T00:00:00Z","max_queries":4,"max_seconds":120}),
+    );
+    assert!(prepared.status.success(), "{prepared:?}");
+    let prepared: Value = serde_json::from_slice(&prepared.stdout).unwrap();
+    let first = home.next_probe();
+    let next = prepared["action"]["relay"]["probes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["probe_id"] != first["probe"]["probe_id"])
+        .unwrap();
+    let poll = || inventory(json!({"kind":"discovery-step","answers":[]}));
+    let dispatch = || inventory(json!({"kind":"dispatch-discovery","probe_id":next["probe_id"]}));
+    home.capture(probe_search(
+        &first["probe"],
+        json!(body(
+            json!([{"events":10,"#repo.cid":"dddddddddddddddddddddddddddd4321"}])
+        )),
+    ));
+    let refused = dispatch();
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("An account question is waiting"));
+    let question = poll();
+    assert!(question.status.success(), "{question:?}");
+    let question: Value = serde_json::from_slice(&question.stdout).unwrap();
+    assert_eq!(
+        question["action"]["relay"]["diagnostics"][0]["code"], "DISCOVERY_ACCOUNT",
+        "{question}"
+    );
+    assert_eq!(question["action"]["relay"]["cost"]["searches"]["used"], 1);
+    assert!(dispatch().status.success());
+    let outstanding = home.next_probe();
+    assert_eq!(
+        outstanding["probe"]["probe_id"], next["probe_id"],
+        "{outstanding}"
+    );
+    assert!(!outstanding.to_string().contains("DISCOVERY_ACCOUNT"));
 }

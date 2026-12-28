@@ -2509,14 +2509,21 @@ fn merge_discovery(
     report
         .diagnostics
         .retain(|d| d.code != discovery::ACCOUNT_NOTICE);
-    if let Some(notice) = warning {
-        let mut candidate = candidate.clone();
-        owners.record(&mut candidate.data, Some(&notice));
-        candidate.content_digest = candidate.digest()?;
-        report.diagnostics.push(notice);
-        return census_conflicts::plan_merge(old, &candidate, skip_conflicts);
-    }
-    census_conflicts::plan_merge(old, candidate, skip_conflicts)
+    let mut annotated;
+    let candidate = if let Some(notice) = &warning {
+        annotated = candidate.clone();
+        owners.record(&mut annotated.data, Some(notice));
+        annotated.content_digest = annotated.digest()?;
+        &annotated
+    } else {
+        candidate
+    };
+    let plan =
+        census_conflicts::plan_merge_with_owner_evidence(old, candidate, skip_conflicts, |data| {
+            owners.record(data, warning.as_ref())
+        });
+    report.diagnostics.extend(warning);
+    plan
 }
 
 fn activate(
