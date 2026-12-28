@@ -3,14 +3,14 @@ mod native;
 use crate::{
     contracts::{Diagnostic, EnvironmentId, Scope},
     discovery::{self, DiscoverRequest},
-    environment::{self, Pack, ParserContract, RecordKind},
+    environment::{self, Pack, ParserContract, RecordKind, Selectors},
     mcp, sha256_hex,
 };
 pub use native::{
     NativeAdoption, NativeCoverage, NativeFieldAdoption, NativeMeasurementStatus, NativeRun,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json, value::RawValue};
+use serde_json::{Map, Value, json, value::RawValue};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod native_scout;
@@ -3144,6 +3144,71 @@ fn scout_contains_source(scout: &ScoutEvidence, source_id: &str) -> bool {
     })
 }
 
+/// The census groups by the raw tags, so an event without one leaves its key out of the row.
+fn census_tag(row: &Map<String, Value>, key: &str) -> Result<Option<String>, Diagnostic> {
+    match row.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.is_empty() => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        _ => Err(fail(
+            "Census selectors and source-type metadata must be strings.",
+        )),
+    }
+}
+
+fn census_events(row: &Map<String, Value>) -> Option<u64> {
+    row.get("events")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+}
+
+/// Every verified scout and imported refresh capture.
+fn census_captures(
+    state: &InventoryState,
+) -> impl Iterator<Item = (&SearchArguments, &RawSnapshot)> {
+    state
+        .scouting
+        .iter()
+        .map(|scout| (&scout.plan.arguments, &scout.snapshot))
+        .chain(state.refresh_attempts.iter().filter_map(|attempt| {
+            (attempt.phase == RefreshPhase::Imported)
+                .then_some(())
+                .and(attempt.result.as_ref())
+                .map(|result| (&attempt.arguments, result))
+        }))
+}
+
+/// The exact `#repo` and `#type` pairs that imported censuses counted with events.
+#[derive(Default)]
+pub struct CensusSources(BTreeSet<(Option<String>, Option<String>)>);
+
+impl CensusSources {
+    /// The selector issues left when a counted `#repo` and `#type` are known to be literal.
+    pub fn open_issues(&self, selectors: &Selectors) -> Vec<environment::SelectorIssue> {
+        let mut issues = environment::selector_value_issues(selectors);
+        if self
+            .0
+            .contains(&(selectors.repo.clone(), selectors.type_.clone()))
+        {
+            issues.retain(|issue| issue.invalid || !matches!(issue.property, "repo" | "type"));
+        }
+        issues
+    }
+
+    /// The counted sources with both tags that agree with the only tag of these selectors.
+    pub fn with_other_tag(
+        &self,
+        selectors: &Selectors,
+    ) -> impl Iterator<Item = &(Option<String>, Option<String>)> {
+        self.0
+            .iter()
+            .filter(|(repo, type_)| match (&selectors.repo, &selectors.type_) {
+                (Some(_), None) => *repo == selectors.repo && type_.is_some(),
+                (None, Some(_)) => *type_ == selectors.type_ && repo.is_some(),
+                _ => false,
+            })
+    }
+}
+
 fn inventory_work_run(
     runs: &[DiscoveryRun],
     work: &PendingInventoryWork,
@@ -4917,6 +4982,28 @@ impl InventoryState {
             reconciled_at: None,
         })
     }
+    /// The sources that imported censuses counted with events. Without a confirmed target, none.
+    pub fn census_sources(&self) -> CensusSources {
+        let mut sources = CensusSources::default();
+        if self.target.is_none() {
+            return sources;
+        }
+        for (_, snapshot) in census_captures(self) {
+            let Ok(result) = snapshot.normalized_result() else {
+                continue;
+            };
+            for row in &result.rows {
+                // A tag that is not text does not say which source the row counted.
+                if let (Ok(repo), Ok(type_)) = (census_tag(row, "#repo"), census_tag(row, "#type"))
+                    && census_events(row).is_some_and(|events| events > 0)
+                {
+                    sources.0.insert((repo, type_));
+                }
+            }
+        }
+        sources
+    }
+
     pub fn scout_awaiting_capture(&self) -> bool {
         self.scout_plan
             .as_ref()
@@ -6751,26 +6838,14 @@ fn refresh_rows(raw: &[u8], extended: bool) -> Result<RefreshRows, Diagnostic> {
     }
     let mut sources = BTreeMap::<String, (Scope, BTreeSet<String>, u64)>::new();
     for row in result.rows {
-        let selector = |key| -> Result<Option<String>, Diagnostic> {
-            match row.get(key) {
-                None | Some(Value::Null) => Ok(None),
-                Some(Value::String(s)) if s.is_empty() => Ok(None),
-                Some(Value::String(s)) => Ok(Some(s.clone())),
-                _ => Err(fail(
-                    "Census selectors and source-type metadata must be strings.",
-                )),
-            }
-        };
         let source = Scope {
-            repo: selector("#repo")?,
-            type_: selector("#type")?,
+            repo: census_tag(&row, "#repo")?,
+            type_: census_tag(&row, "#type")?,
             event: None,
         };
         scope_ok(&source)?;
-        let source_type = selector("@sourcetype")?;
-        let events = row
-            .get("events")
-            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        let source_type = census_tag(&row, "@sourcetype")?;
+        let events = census_events(&row)
             .ok_or_else(|| fail("Census rows require nonnegative events counts."))?;
         let entry =
             sources
@@ -8357,17 +8432,7 @@ impl QuietCensusIndex {
         if needed_repos.is_empty() {
             return index;
         }
-        let captures = state
-            .scouting
-            .iter()
-            .map(|scout| (&scout.plan.arguments, &scout.snapshot))
-            .chain(state.refresh_attempts.iter().filter_map(|attempt| {
-                (attempt.phase == RefreshPhase::Imported)
-                    .then_some(())
-                    .and(attempt.result.as_ref())
-                    .map(|result| (&attempt.arguments, result))
-            }));
-        for (arguments, snapshot) in captures {
+        for (arguments, snapshot) in census_captures(state) {
             let Ok(result) = snapshot.normalized_result() else {
                 continue;
             };
@@ -8394,10 +8459,7 @@ impl QuietCensusIndex {
                 else {
                     continue;
                 };
-                let events = row
-                    .get("events")
-                    .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-                    .unwrap_or(0);
+                let events = census_events(row).unwrap_or(0);
                 let count = counts.entry(type_).or_default();
                 *count = count.saturating_add(events);
             }

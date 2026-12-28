@@ -55,7 +55,7 @@ Never pass secrets as CLI arguments. Keep credential files and query receipts ou
 
 ## Plan, then execute explicitly
 
-Make a local copy of [the synthetic example request](../examples/discover.request.json), set the confirmed account/view, and choose an authorized absolute UTC window. `environment.view` selects the searchable target; source `repo`, `type`, or both select data within that target. Never replace a confirmed target with `search-all` merely because an example uses it. Select sources explicitly, or set `census=true` to discover repositories/types observed within that window.
+Make a local copy of [the synthetic example request](../examples/discover.request.json), set the confirmed account/view, and choose an authorized absolute UTC window. `environment.view` selects the searchable target; source `repo`, `type`, or both select data within that target. Never replace a confirmed target with `search-all` merely because an example uses it. Select sources explicitly, or set `census=true` to discover repositories/types observed within that window. If a selected `repo` or `type` looks like a placeholder, such as `none`, pass `--inventory-state FILE` of the inventory whose imported census counted that source; see [review literal selectors](INVENTORY.md#review-literal-selectors).
 
 ```sh
 ./target/release/cqlmatic env discover --request .local/discover.json

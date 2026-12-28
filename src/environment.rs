@@ -284,8 +284,12 @@ impl GuardPack {
         self.pack.bind_selector_review(keys);
     }
 
-    pub fn identity(&self) -> (&str, &EnvironmentId) {
-        (&self.pack.content_digest, &self.pack.environment)
+    pub fn identity(&self) -> (&str, &EnvironmentId, &[Value]) {
+        (
+            &self.pack.content_digest,
+            &self.pack.environment,
+            &self.pack.data.sources,
+        )
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, Diagnostic> {
