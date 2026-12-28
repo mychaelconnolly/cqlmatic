@@ -1,0 +1,3 @@
+- The query guide and agent instructions now explain how to adapt a search for a rule, schedule or workflow. A search can pass `check` and still need changes for its destination.
+- The guides now show how to check the dates behind a zero result and avoid counting the same event twice when splitting a search. A positive count alone left gaps in coverage unexplained.
+- The query guide now shows how to check which repositories contribute to a count, trace sensor events to a process and compare current keys with an older window.

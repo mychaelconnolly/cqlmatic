@@ -35,6 +35,21 @@ If the map lists only the tag or only the plain field, the warning names that fo
 
 Generation and checking reuse matching active inventory in Full or Quick mode; `--inventory-state FILE` selects another protected state, and an explicit `--pack FILE` stays primary with matching active/ledger safeguards. An inventory can fill otherwise unspecified target context but cannot replace explicit identities. Ordinary mixed or incompletely sampled kinds produce informational `CQL_RECORD_KIND_NOTICE`, including nested queries. Strict observed mode instead requires kind context or explicit mixed-kind acceptance, retaining `CQL_RECORD_KIND_AMBIGUOUS` as an error or accepted warning. An informational notice alone does not trigger `--fail-on-warning`.
 
+## Queries for rules, schedules and workflows
+
+`check` judges the query as a search. Before reusing it, check the destination in the console.
+
+- **Real-time correlation rule.** Use no aggregates. If you need `groupBy`, choose another rule mode. Narrow the filters to the few events that warrant action. A rule that triggers too often can be disabled.
+- **Grouped rule.** Keep a field each for host, user and IP address so the detection can show those details. Use them as `groupBy` keys only if they belong in the grouping. Otherwise use `collect()` to keep them without splitting the count.
+- **Scheduled search or rule.** Set the window in the schedule. For a scheduled rule, check the maximum window in the rule form. Reserve [`setTimeInterval()`](https://library.humio.com/crowdstrike-query-language/functions-settimeinterval.html) for interactive searches and dashboards. Use `start()` or `end()` for the scheduled window because `now()` follows the actual run time and [triggers a warning from 1.271.0](https://library.humio.com/release-notes/rn-1-271-0.html).
+- **Filter alert.** Use only filters and transformations. Exclude aggregates such as [`table()`](https://library.humio.com/crowdstrike-query-language/functions-table.html). Do not rename or [drop](https://library.humio.com/release-notes/rn-1-248-0.html) `@id` or `@ingesttimestamp`. Never [assign values](https://library.humio.com/release-notes/rn-1-259-0.html) to either field. If you use `select()`, include both fields.
+- **LogScale alerts and live queries.** Filter alerts and aggregate alerts exclude [`join()`](https://library.humio.com/crowdstrike-query-language/functions-join.html) and [`defineTable()`](https://library.humio.com/crowdstrike-query-language/functions-definetable.html). [`selfJoinFilter()`](https://library.humio.com/crowdstrike-query-language/functions-selfjoinfilter.html) needs two passes. Leave it out of both alert types. A live query needs `beta:repeating()` to use it.
+- **Workflow action.** Give `@` and `#` fields plain names, convert lists to text and choose a row limit that fits the action. Check the output names in the workflow. Here `tail` still has the timestamp it needs before the final `select`.
+
+```cql
+#repo=orchid | whenSeen := @timestamp | origin := #repo | tail(25) | select([whenSeen, origin])
+```
+
 ## Typed plans
 
 A plan requires `source: SCOPE`; `filters` and `steps` default to empty arrays. Scope has optional `repo`, `type`, and `event` strings. They lower, in that order, to literal equality filters on `#repo`, `#type`, and `#event_simpleName`. No scope value is interpolated as CQL. An empty plan lowers to `true`; it is match-all, not restrictive scope. A nested plan uses the same shape; its context depends on the receiving function argument.
@@ -396,7 +411,32 @@ Element pipelines cannot aggregate, replace or define an event stream. These res
 
 `array:append`, `dedup`, `drop`, `rename` and `sort` operate on indexed scalar arrays; traversal gaps and destination reuse can change what survives. `array:reduceAll` reduces elements across events, `array:reduceRow` reduces each event's array, and `array:reduceColumn` groups corresponding indices across events. An `array:reduceAll` reducer that keeps whole rows, such as `groupBy(x, function=tail(1))`, also keeps the original event fields. Union/intersection have aggregate set semantics and no promised output ordering. Their feature prerequisites do not apply to every function in the array namespace.
 
+### Falcon sensor data
+
+Filter by `#event_simpleName` first. For one platform, look for the indexed tag `#os.type` and check its values in your source. If the source has only `event_platform`, use the spelling you find there.
+
+To trace a network, DNS or file event to its process, check for `ContextProcessId`. Match it to `TargetProcessId` on a `ProcessRollup2` event with the same `aid`. To find the parent, match the child's `ParentProcessId` to the parent's `TargetProcessId` on that same device. Confirm the fields on both event types. A process may have started before your search window. Search for the pattern with `cqlmatic catalog ContextProcessId --full`.
+
+Check the time unit before formatting. For Unix seconds with a fraction, multiply by 1000 to get milliseconds. For example, `startMs := launchSeconds * 1000` preserves the milliseconds for `formatTime()`. Skip the conversion for a field already in milliseconds.
+
 ### Mixed sources, joins and tables
+
+Before counting a vendor's events across repositories, check which repositories contribute. For example, run `#Vendor=orchid | groupBy([#repo])` in the authorized view. Repositories whose names start with `xdr` may contain events associated with detections. Check for overlapping activity before adding counts. If you want to exclude all repositories with that prefix, use `#Vendor=orchid #repo!="xdr*" | count()`. Keep them when the question concerns the detections themselves.
+
+Put the smaller set of rows in the subquery or table when either direction gives the same answer. This reduces the risk of hitting the row limit. Reversing a left join changes which unmatched rows survive. Check how many matches you need per key before swapping sides.
+
+In a [`join()` subquery](https://library.humio.com/crowdstrike-query-language/functions-join.html), explicit lookbacks for both `start` and `end` count back from the end of the main search. If it ends at 12:00 UTC, `start=4h, end=2h` searches from 08:00 to 10:00 UTC.
+
+**First seen in a window.** Build a table of keys from an older window that ends before the current one starts. Use a negated `match` to keep current keys absent from that table. For example, set the main search to June 2, 2026 UTC. The table below covers June 1 UTC, from midnight through 23:59:59.999. Both windows need authorization.
+
+```cql
+defineTable(query={#repo=orchid badge=* | groupBy([badge], limit=max)}, name=prior, include=[badge], start=1780272000000, end=1780358399999)
+| #repo=orchid badge=*
+| !match(file=prior, field=badge)
+| groupBy([badge], limit=max)
+```
+
+A missing day or a truncated table can make an old badge look new. Check coverage and group limits before reporting a badge as first seen. Name the comparison window in the report. Search for the pattern with `cqlmatic catalog first-seen --full`.
 
 Join/match keys must be nonempty and have equal arity; repeated slots still count. Join mode is inner/left. Join limit is 1..200,000; `max` must be positive. Joining with omitted include imports no extra fields in the profile. Check cardinality and subquery caps; post-join row order is not established. External windows/views remain independent from source selectors and require deployment review.
 
@@ -414,7 +454,11 @@ For an aggregation with rollup support, provide both `span` and `timezone`. For 
 
 `CQL_ABSOLUTE_TIME_FILTER` is an informational note on the query's leading filter, which is its filter stages before the first function call or other stage. The note is given when that filter compares `@timestamp` with a number using `<`, `<=`, `>` or `>=`, such as `@timestamp >= 1700000000000`, on its own or joined to the rest of the filter by AND. A fixed time ties the query to one window; give the window as the search request's `start` and `end` instead. It is reported once per query. A query that contains a subquery gets no note. Neither does a query that calls `setTimeInterval`, `bucket`, `timeChart`, `start()` or `end()`, which set, divide or read the search window. A comparison inside an OR or a negation, in `test()`, in a `case` or `match` branch, or after a function call or another stage gets no note. Generation still emits a plan's `@timestamp` comparisons as written. The note never changes `ready`, and `--fail-on-warning` ignores it. A comparison with an expression such as `now() - 3600000`, with another field, or by equality gets no note.
 
-`matchAsArray` writes to `_row[]` by default. Match mode is string/glob/cidr; deprecated `glob` cannot be combined with mode. Glob and CIDR matching take one field and column, each written as a scalar or a one-element list. CIDR matching cannot use `ignoreCase=true`. `nrows` is 1..500 or its supported max sentinel. Omitted include imports all non-key columns (tracked only when table columns are known); explicit include gives a bounded contract. `strict=false` retains unmatched rows. `CQL_MATCH_NROWS` checks a non-negated `match` against an in-query `defineTable` (not statically proven to fit within the effective `nrows` bound via a whole-table row cap or, for exact case-sensitive string matching, a one-row-per-key `groupBy`) that imports a non-key column which a later filter or `test()` compares with `<`, `<=`, `>`, or `>=`, following the same `:=`/`eval` propagation rules as `CQL_JOIN_MAX`; it warns when `nrows` is omitted (default `1`), and emits an informational note for explicit numeric `nrows` (`1..=500`), `nrows=max` (capped at `500` rows per event), and parameterized `nrows`. Enrichment capability/data are unverified: asn produces `.asn/.org`, ipLocation `.country/.city/.lon/.lat/.state`, and ioc:lookup produces `.detected` plus nullable indexed members. IOC type is domain/ip_address/url; confidence is unverified/low/medium/high; include is limited to indicator, labels, last_updated, malicious_confidence, published_date, type. Do not interpret stale/incoming retained values as a fresh enrichment hit.
+`matchAsArray` writes to `_row[]` by default. Match mode is string/glob/cidr; deprecated `glob` cannot be combined with mode. Glob and CIDR matching take one field and column, each written as a scalar or a one-element list. CIDR matching cannot use `ignoreCase=true`. `nrows` is 1..500 or its supported max sentinel. Omitted include imports all non-key columns (tracked only when table columns are known); explicit include gives a bounded contract. `strict=false` retains unmatched rows. `CQL_MATCH_NROWS` checks a non-negated `match` against an in-query `defineTable` (not statically proven to fit within the effective `nrows` bound via a whole-table row cap or, for exact case-sensitive string matching, a one-row-per-key `groupBy`) that imports a non-key column which a later filter or `test()` compares with `<`, `<=`, `>`, or `>=`, following the same `:=`/`eval` propagation rules as `CQL_JOIN_MAX`; it warns when `nrows` is omitted (default `1`), and emits an informational note for explicit numeric `nrows` (`1..=500`), `nrows=max` (capped at `500` rows per event), and parameterized `nrows`.
+
+Enrichment depends on the available data. `asn` can add `.asn` and `.org`. `ipLocation` can add `.country`, `.state`, `.city`, `.lon` and `.lat`. A lookup may return only a country or no location at all. Filtering or grouping on `ip.state` or `ip.city` can silently drop many events. To keep an explicit group for missing cities, use `default(field=ip.city, value="Unknown")` before grouping.
+
+`ioc:lookup` produces `.detected` plus nullable indexed members. IOC type is domain/ip_address/url; confidence is unverified/low/medium/high; include is limited to indicator, labels, last_updated, malicious_confidence, published_date, type. Do not interpret stale/incoming retained values as a fresh enrichment hit.
 
 ### Temporal and correlation
 
@@ -423,6 +467,8 @@ A duration can have spaces between its number and unit, as in `"1 hr"`. Keep the
 `appendAggregation()` adds summary rows after existing result rows. Use it after an aggregate such as `head()` or `groupBy()`, or on input from `createEvents()` or `readFile()`. Supply one aggregate call or one aggregate subquery.
 
 Use a positive duration with a unit for `bucket` and `timeChart` spans. `window(buckets=...)` takes 1 through 1,500 buckets, `selfJoin(limit=...)` takes 1 through 1,000,000 rows, and `regex(limit=...)` takes 0 through 500 matches. Each `parseFixedWidth` column width is at least 1. The columns of `parseCsv` and `parseFixedWidth` need distinct names. `formatDuration(precision=...)` takes 0 through 7 units. When both `concatArray` indices are given, `from` must be at or below `to`. For `format()`, use at most 19 in the precision part of conversions such as `%.19f`. The `%s` conversion can use higher precision.
+
+If the requested `span` would produce more than 1,500 time buckets, `timeChart` uses a longer span without a warning in the rows. For example, `span=1m` over three days would need 4,320 buckets. Check the interval between consecutive `_bucket` values before reporting counts per minute.
 
 In `xml:prettyPrint()`, use `step` from 0 through 20 and `width` of at least 1. In `json:prettyPrint()`, use `step` of at least 2.
 

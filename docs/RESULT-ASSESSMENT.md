@@ -69,6 +69,20 @@ When multiple findings apply, severity of the **outcome** is `error` > `inconclu
 
 `query_sha256` does not prove the caller executed that query. The saved-response normalizer hashes the bytes it receives. In the assess core, a request's JSON `result` is reserialized before normalization: that internal raw digest describes the reserialization, **not original MCP wire whitespace/order**. `AssessResult` exposes the query digest, not a wire-response digest. Preserve the original protected capture separately when exact response bytes matter.
 
+## How to report zero results
+
+A positive control shows that some events were visible. Even a high count can come from a single day. Within the authorized limits, keep the same identity, source and window. Remove the selective filter or field and check the count and time range together. Use `min(@timestamp)` across the control events. The oldest row in a limited result can be much newer.
+
+```cql
+#repo=orchid | stats([count(as=events), min(@timestamp, as=oldest), max(@timestamp, as=newest)])
+```
+
+If the count is zero, the result remains inconclusive. Otherwise, check the original field and value. Compare the oldest event with the requested start. Retention can remove older events, some events arrive late and your access scope can hide events throughout the window. Even the oldest and newest timestamps cannot rule out gaps between them.
+
+Report the requested window and the range you observed. For example, “No matches in visible data. We searched June 1 through 7 UTC. The control returned events only from June 5 through 7. Coverage before June 5 is unknown.”
+
+Both endpoints of a Falcon event search are inclusive. An event at a shared boundary appears in both searches. Start the next window one millisecond after the previous one ends. For overlapping windows, count distinct `@id` values across the combined events. With many distinct values, [`count()` can return an estimate](https://library.humio.com/crowdstrike-query-language/functions-count.html).
+
 ## Checks and their limits
 
 | Finding | Interpretation and next action |
