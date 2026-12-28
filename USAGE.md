@@ -230,7 +230,7 @@ Raw checking accepts distinct `i/m/d/F` flags in regex functions. The literal `g
 cqlmatic env identity --cloud us1 --view search-all --credentials-file PATH_TO_PROTECTED_CREDENTIALS
 ```
 
-`--cloud us1|us2|eu1` and `--view NAME` are required. `--credentials-file FILE` is optional; without it, the explicit Falcon environment variables are used. The command reads credentials but makes no network request. It prints an `EnvironmentId` with an API-client fingerprint, not a provider-verified CID. Keep the output protected. [Identity and credential rules](docs/ENVIRONMENT.md#bind-an-account) explain binding and rotation.
+`--cloud` (one of `us1`, `us2`, `us3`, `eu1`, `sa1`, `usgov1`, or `usgov2`) and `--view NAME` are required. The cloud name is case-insensitive and accepts hyphens, such as `US-GOV-2`. `--credentials-file FILE` is optional; without it, the explicit Falcon environment variables are used. The command reads credentials but makes no network request. It prints an `EnvironmentId` with an API-client fingerprint, not a provider-verified CID. Keep the output protected. [Identity and credential rules](docs/ENVIRONMENT.md#bind-an-account) explain binding and rotation.
 
 ### Inspect
 

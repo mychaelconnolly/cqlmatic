@@ -33,7 +33,7 @@ The checks use saved evidence. MCP needs a host report with the search tool avai
 
 The MCP server handles searches. Connecting runs no search. It needs no parser API key.
 
-CQLmatic supports discovery through CrowdStrike's hosted MCP server or the native Falcon API client in US-1, US-2 and EU-1 only, and you can write and check queries without a map in any cloud.
+CQLmatic can discover through the native Falcon API in US-1, US-2, US-3, EU-1, SA-1, US-GOV-1, and US-GOV-2. CrowdStrike's hosted MCP server is available in US-1, US-2, and EU-1. In the other clouds, use the [native API](ENVIRONMENT.md#plan-then-execute-explicitly) or [relay discovery through an MCP server you run](ENVIRONMENT.md#mcp-discovery). You can write and check queries without a map in any cloud. Support for US-3, SA-1, US-GOV-1, and US-GOV-2 is new, so please report anything that fails there.
 
 With a [supported, patched Node.js release](../README.md#try-cqlmatic) on macOS Apple silicon or Linux x86_64, use `npx cqlmatic@0.1.20 setup` from outside a CQLmatic source checkout. Use your source-built executable inside that checkout: npm can select the local package, which has no bundled executable. The npm package runs the native executable on demand without installing a global command. The guides use `cqlmatic` as shorthand for that pinned command or your standalone executable. Linux requires glibc 2.34 or newer and `libgcc_s.so.1`. Windows x64 uses the [release ZIP](#install-on-windows); other architectures use a [source build](DEVELOPMENT.md).
 
@@ -81,6 +81,8 @@ $Cqlmatic = Join-Path $env:LOCALAPPDATA 'Programs/CQLmatic/v0.1.20/cqlmatic-v0.1
 An agent installing the release should verify the OS/architecture, exact official release URL, checksum and executable version before continuing. Installation does not need administrator access or a global PATH change. Keep authentication and client configuration in the reviewed setup flow below. The Windows executable is unsigned; use the official release and verify its checksum rather than treating a download warning as proof of authenticity.
 
 ## Choose a connection
+
+The [hosted MCP endpoints](https://github.com/CrowdStrike/falcon-mcp#moving-to-crowdstrike-mcp) below are for US-1, US-2, and EU-1. For US-3, SA-1, US-GOV-1, or US-GOV-2, use an API client with [native discovery](ENVIRONMENT.md#plan-then-execute-explicitly), or connect to your own MCP server in your client and follow [MCP discovery](ENVIRONMENT.md#mcp-discovery).
 
 **Already signed in?** Use [host-managed registration](#use-a-server-the-client-already-has) with the actual client and existing server. For a new connection, choose CIMD when your client supports it and check the [required roles](#permissions-and-verification). If the wizard cannot use your installed client, install or update it before gathering registration details.
 
@@ -444,7 +446,7 @@ Use the same `--state FILE` as your inventory when you use a custom location. Ru
 - **Use once** — Enter the key for one approved parser read in this terminal, after confirming the target and limits. Only the parser results and run details are saved.
 - **Later** — Leave parser setup pending.
 
-Enter the client ID, client secret and API base URL only at the hidden terminal prompts. You can type `us1`, `us2` or `eu1` for the URL. If your client requires a member CID, skip these prompts. Choose **Parser setup → Use an existing key file** with the matching `member_cid` instead. Press Ctrl+C at the menu or any question to cancel. Never put the ID or secret in chat, a command or a request.
+Enter the client ID, client secret and API base URL only at the hidden terminal prompts. For the URL, you can also type `us1`, `us2`, `us3`, `eu1`, `sa1`, `usgov1`, or `usgov2` in any case, with or without the usual hyphens (for example, `US-GOV-2`). If your client requires a member CID, skip these prompts. Choose **Parser setup → Use an existing key file** with the matching `member_cid` instead. Press Ctrl+C at the menu or any question to cancel. Never put the ID or secret in chat, a command or a request.
 
 Use the same inventory path each time. The key is tied to the selected account when saved, or on its first approved read if you saved it before choosing an account. Check that the client belongs to that account. A matching cloud alone cannot verify ownership. Saving creates no credential file and changes no persistent environment variables. Existing key files stay in place. If the OS vault is unavailable or locked, setup reports the problem with no silent fallback. Choose **Use once**, unlock the vault or return later.
 
@@ -473,7 +475,21 @@ For a definition to import, save the JSON response from `cqlmatic env parsers --
 }
 ```
 
-API base URLs: `https://api.crowdstrike.com` (US-1), `https://api.us-2.crowdstrike.com` (US-2), or `https://api.eu-1.crowdstrike.com` (EU-1). Use mode `0600` on Unix and a private user ACL on Windows. Existing files remain supported with `fetch-parsers`: put only the protected `credentials_file` path and explicit `max_pages`, `max_parsers` and `max_seconds` limits in the request. Omit `member_cid` unless needed for your multi-tenant client. Lower-level API commands also support environment variables; see [environment details](ENVIRONMENT.md). Keep secrets out of chat, logs, saved requests, and committed config.
+Set `base_url` to the HTTPS address for your explicit cloud.
+
+| Cloud | API base URL |
+| --- | --- |
+| US-1 | `https://api.crowdstrike.com` |
+| US-2 | `https://api.us-2.crowdstrike.com` |
+| US-3 | `https://api.us-3.crowdstrike.com` |
+| EU-1 | `https://api.eu-1.crowdstrike.com` |
+| SA-1 | `https://api.sa-1.crowdstrike.com` |
+| US-GOV-1 | `https://api.laggar.gcw.crowdstrike.com` |
+| US-GOV-2 | `https://api.us-gov-2.crowdstrike.mil` |
+
+The [FalconPy configuration guide](https://developer.crowdstrike.com/sdks/python/configuration/#base-url) lists the US, EU, and US-GOV API addresses.
+
+Use mode `0600` on Unix and a private user ACL on Windows. Existing files remain supported with `fetch-parsers`: put only the protected `credentials_file` path and explicit `max_pages`, `max_parsers` and `max_seconds` limits in the request. Omit `member_cid` unless needed for your multi-tenant client. Lower-level API commands also support environment variables; see [environment details](ENVIRONMENT.md). Keep secrets out of chat, logs, saved requests, and committed config.
 
 MCP user identity and parser API identity must describe the same tenant/cloud/view. `cqlmatic env identity --cloud us1 --view search-all --credentials-file PATH_TO_PROTECTED_CREDENTIALS.json` derives a local API-client fingerprint without authenticating. Do not substitute that fingerprint for a real CID in an existing MCP target. Multi-tenant use requires an explicitly matching member CID; confirm it with your administrator.
 

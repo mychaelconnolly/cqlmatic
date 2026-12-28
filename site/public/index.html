@@ -56,7 +56,7 @@
           <ul>
             <li>
               <h3>Connect to CrowdStrike's MCP server</h3>
-              <p>Search data for Quick or Full discovery.</p>
+              <p>Search data for Quick or Full discovery in US-1, US-2, and EU-1. <a href="https://docs.cqlmatic.dev/setup/#choose-a-connection">Other cloud connections</a></p>
               <div class="quick-start-panel">
                 <pre tabindex="0"><code id="quick-start-command">npx cqlmatic@latest setup</code></pre>
                 <button class="copy-command" type="button" hidden aria-label="Copy MCP setup command" title="Copy MCP setup command">
@@ -345,7 +345,7 @@
         <li>
           <h3>Connect to CrowdStrike's MCP server</h3>
           <code class="command">npx cqlmatic@latest setup</code>
-          <p>Search data for Quick or Full discovery.</p>
+          <p>Search data for Quick or Full discovery in US-1, US-2, and EU-1. <a href="https://docs.cqlmatic.dev/setup/#choose-a-connection">Other cloud connections</a></p>
         </li>
         <li>
           <h3>Set up the CrowdStrike API</h3>
@@ -370,7 +370,7 @@
       </div>
       <ul class="requirements-list">
         <li><strong>A local execution path.</strong> An assistant must be able to run the binary. A web chat with only a remote MCP connection cannot do that.</li>
-        <li><strong>Authorized discovery access.</strong> Your MCP connection handles searches. A complete Full map also needs the parser catalog and review.</li>
+        <li><strong>Authorized discovery access.</strong> Use the Falcon API or an MCP connection for searches. A complete Full map also needs the parser catalog and review.</li>
         <li><strong>Time for deeper mapping.</strong> Basic query writing needs no discovery. Full inventory can run many searches and consume substantial time and model tokens. Review scope and limits first.</li>
         <li><strong>Live confirmation when it matters.</strong> A local <code>ready</code> result means construction and checking passed. It does not prove vendor compilation, execution, complete results or unrestricted-English accuracy.</li>
       </ul>

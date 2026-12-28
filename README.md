@@ -44,7 +44,7 @@ On **Windows x86_64**, verify and extract the [Windows ZIP](#try-cqlmatic) and u
 
 Search data for Quick or Full discovery. Choose [CIMD](docs/SETUP.md#choose-a-connection) for a new connection with Claude Code, Codex or VS Code Local.
 
-CQLmatic supports discovery through CrowdStrike's hosted MCP server or the native Falcon API client in US-1, US-2 and EU-1 only, and you can write and check queries without a map in any cloud.
+CQLmatic can discover through the native Falcon API in US-1, US-2, US-3, EU-1, SA-1, US-GOV-1, and US-GOV-2. CrowdStrike's hosted MCP server is available in US-1, US-2, and EU-1. In the other clouds, use the [native API](docs/ENVIRONMENT.md#plan-then-execute-explicitly) or [relay discovery through an MCP server you run](docs/ENVIRONMENT.md#mcp-discovery). You can write and check queries without a map in any cloud. Support for US-3, SA-1, US-GOV-1, and US-GOV-2 is new, so please report anything that fails there.
 
 ```sh
 npx cqlmatic@latest setup
