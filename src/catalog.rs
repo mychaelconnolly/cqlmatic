@@ -146,7 +146,7 @@ pub fn resolve(call: &Call) -> Option<ResolvedCall<'_>> {
         let name = match (function.name, name) {
             ("replace", "replacement") => "with",
             ("kvParse", "prefix") => "as",
-            ("match" | "matchAsArray" | "readFile", "table") => "file",
+            ("cidr" | "match" | "matchAsArray" | "readFile", "table") => "file",
             ("join", "repo") => "view",
             _ => name,
         };
@@ -454,6 +454,16 @@ impl Function {
                     note: "The span/timezone rollup form requires version 1.263 or newer and a rollup-enabled persisted aggregation.",
                 },
             ],
+            "persistedAggregationTable" => &[
+                Requirement {
+                    when_arguments_present: &[],
+                    note: "The named view must hold a persisted aggregation with this tag.",
+                },
+                Requirement {
+                    when_arguments_present: &["span", "timezone"],
+                    note: "The span/timezone rollup form requires a rollup-enabled persisted aggregation.",
+                },
+            ],
             "remoteTable" => &[Requirement {
                 when_arguments_present: &[],
                 note: "The target must be Falcon NG-SIEM with an existing federated connection for the named remote source.",
@@ -505,6 +515,10 @@ impl Function {
                 | ("match", "column" | "include")
                 | ("matchAsArray", "column" | "include")
                 | ("readFile", "include")
+                | (
+                    "readPersistedAggregation" | "persistedAggregationTable",
+                    "include"
+                )
                 | ("cidr", "column")
         ) {
             return ArgumentRole::ForeignField;
@@ -582,7 +596,7 @@ impl Function {
             || self.tracked_scalar_computation()
     }
     pub(crate) fn tracked_scalar_computation(&self) -> bool {
-        self.name.starts_with("math:")
+        self.name.starts_with("math:") && self.effect != Effect::Filter
             || matches!(
                 self.name,
                 "in" | "wildcard" | "regex" | "cidr" | "array:contains" | "objectArray:exists"
@@ -663,6 +677,29 @@ impl Function {
                 (false, false) => &["ip.lat", "ip.lon"],
                 (false, true) => &["ip.lat"],
                 (true, false) => &["ip.lon"],
+                (true, true) => &[],
+            };
+        }
+        // The columns that `percentile`, `avg` and `stdDev` write under their default names.
+        if self.name == "math:iqrOutliers" {
+            return match (
+                args.contains_key("lowerQuartile"),
+                args.contains_key("upperQuartile"),
+            ) {
+                (false, false) => &["_25", "_75"],
+                (false, true) => &["_25"],
+                (true, false) => &["_75"],
+                (true, true) => &[],
+            };
+        }
+        if self.name == "math:stdDevOutliers" {
+            return match (
+                args.contains_key("average"),
+                args.contains_key("standardDeviation"),
+            ) {
+                (false, false) => &["_avg", "_stddev"],
+                (false, true) => &["_avg"],
+                (true, false) => &["_stddev"],
                 (true, true) => &[],
             };
         }
@@ -901,7 +938,9 @@ impl Function {
         ))
     }
     pub fn default_output(&self, args: &BTreeMap<String, &Value>) -> Option<String> {
-        if let Some(name) = self.name.strip_prefix("math:") {
+        if self.effect != Effect::Filter
+            && let Some(name) = self.name.strip_prefix("math:")
+        {
             return Some(
                 args.get("as")
                     .and_then(|v| v.text())
@@ -971,6 +1010,7 @@ impl Function {
             "percentage" => "_percentage",
             "range" => "_range",
             "start" => "_start",
+            "statistics:holtWinters" => "_prediction",
             "stdDev" => "_stddev",
             "stripAnsiCodes" => args
                 .get("field")
@@ -1058,6 +1098,8 @@ pub fn output_writes(call: &Call) -> Option<OutputWrites> {
     if let Some(output) = spec.default_output(args) {
         if spec.name == "splitString" && !args.contains_key("index") {
             writes.fields.insert(format!("{output}[]"));
+        } else if spec.name == "statistics:holtWinters" {
+            writes.fields.insert(output);
         } else {
             writes.required.insert(output);
         }
@@ -1290,6 +1332,20 @@ pub(crate) fn expression_lookup_outputs(step: &Step) -> Option<BTreeSet<String>>
         _ => {}
     }
     Some(outputs)
+}
+
+/// The columns of a table read from a persisted aggregation, or `None` without `include`.
+/// The two repository columns stay in the rows whatever `include` lists.
+pub fn persisted_table_columns(args: &BTreeMap<String, &Value>) -> Option<BTreeSet<String>> {
+    let mut columns = fields(args.get("include")?);
+    columns.extend(
+        [
+            "@persistedAggregation.repository.id",
+            "@persistedAggregation.repository.name",
+        ]
+        .map(String::from),
+    );
+    Some(columns)
 }
 
 pub fn all_columns(value: &Value) -> bool {
@@ -1572,6 +1628,91 @@ fn match_pattern(pattern: &str, text: &str, logical_indices: bool) -> bool {
     pi == p.len()
 }
 
+/// What a `drop` call does to a field name. `mode=glob` reads the listed names as patterns.
+pub(crate) struct Drops {
+    listed: BTreeSet<String>,
+    /// `None` while the mode is not a literal.
+    glob: Option<bool>,
+    open_entry: bool,
+}
+
+impl Drops {
+    pub fn new(args: &BTreeMap<String, &Value>) -> Self {
+        let entries = args.get("fields");
+        Self {
+            listed: entries.map(|value| fields(value)).unwrap_or_default(),
+            glob: args
+                .get("mode")
+                .map_or(Some(false), |mode| match mode.text() {
+                    Some("exact") => Some(false),
+                    Some("glob") => Some(true),
+                    _ => None,
+                }),
+            open_entry: entries.is_some_and(|value| static_field_list(value).is_none()),
+        }
+    }
+
+    /// Whether the call removes `field`; `None` where its text leaves that open.
+    pub fn takes(&self, field: &str) -> Option<bool> {
+        let exact = self.listed.contains(field);
+        if self.glob == Some(false) {
+            return Some(exact);
+        }
+        let mut open = self.open_entry;
+        let mut glob = false;
+        for pattern in &self.listed {
+            match drop_pattern_matches(pattern, field) {
+                Some(matched) => glob |= matched,
+                None => open = true,
+            }
+        }
+        if !glob && open || self.glob.is_none() && glob != exact {
+            None
+        } else {
+            Some(glob)
+        }
+    }
+
+    /// The names to call removed: a pattern can only be compared with names that are `known`.
+    pub fn removed<'a, I>(&'a self, known: impl FnOnce() -> I) -> BTreeSet<String>
+    where
+        I: IntoIterator<Item = &'a String>,
+    {
+        if self.glob == Some(false) {
+            return self.listed.clone();
+        }
+        self.listed
+            .iter()
+            .filter(|name| !name.contains(['*', '?']))
+            .chain(known())
+            .filter(|name| self.takes(name) == Some(true))
+            .cloned()
+            .collect()
+    }
+}
+
+/// `*` ends at the first character that equals the one after it and does not backtrack.
+/// The reference describes no other wildcard, so those give `None`.
+fn drop_pattern_matches(pattern: &str, field: &str) -> Option<bool> {
+    let mut rest = field;
+    let mut pattern = pattern.chars().peekable();
+    while let Some(ch) = pattern.next() {
+        rest = match (ch, pattern.peek()) {
+            ('?', _) | ('*', Some('*' | '?')) => return None,
+            ('*', None) => return Some(true),
+            ('*', Some(&end)) => match rest.find(end) {
+                Some(at) => &rest[at..],
+                None => return Some(false),
+            },
+            _ => match rest.strip_prefix(ch) {
+                Some(rest) => rest,
+                None => return Some(false),
+            },
+        };
+    }
+    Some(rest.is_empty())
+}
+
 pub fn fields(value: &Value) -> BTreeSet<String> {
     match value {
         Value::String(s) | Value::Word(s) => BTreeSet::from([s.clone()]),
@@ -1682,6 +1823,10 @@ pub fn aggregate_outputs(call: &Call) -> Option<(BTreeSet<String>, bool)> {
             if let Some((fields, _)) = resolved.function.named_outputs(args) {
                 outputs.extend(fields);
             }
+            retains = true;
+        }
+        "statistics:holtWinters" => {
+            outputs.insert(resolved.function.default_output(args)?);
             retains = true;
         }
         "accumulate" | "slidingWindow" | "slidingTimeWindow" | "partition" | "window"
@@ -1976,14 +2121,11 @@ pub fn aggregate_value_outputs(value: &Value) -> Option<(BTreeSet<String>, bool)
                             retains = false;
                             complete = true;
                         } else if resolved.function.name == "drop" {
-                            if retains {
+                            let drops = Drops::new(&resolved.arguments);
+                            if retains || outputs.iter().any(|f| drops.takes(f).is_none()) {
                                 complete = false;
                             }
-                            if let Some(value) = resolved.arguments.get("fields") {
-                                for field in fields(value) {
-                                    outputs.remove(&field);
-                                }
-                            }
+                            outputs.retain(|field| drops.takes(field) != Some(true));
                         } else if resolved.function.name == "rename" {
                             if retains {
                                 complete = false;
@@ -2183,7 +2325,8 @@ pub static FUNCTIONS: &[Function] = &[
     function!("percentage", Aggregate, ["condition"], ["condition"], ["as":"s","condition":"u"]),
     function!("percentile", Aggregate, ["field"], ["field"], ["accuracy":"n","as":"s","field":"f","percentiles":"N"]),
     function!("range", Aggregate, ["field"], ["field"], ["as":"s","field":"f"]),
-    function!("readPersistedAggregation", Source, ["tag"], ["tag"], ["end":"s","span":"s","start":"s","tag":"s","timezone":"s","view":"s"]),
+    function!("readPersistedAggregation", Source, ["tag"], ["tag","view"], ["end":"s","include":"F","span":"s","start":"s","tag":"s","timezone":"s","view":"s"]),
+    function!("persistedAggregationTable", Definition, ["tag"], ["name","tag","view"], ["end":"s","include":"F","name":"s","span":"s","start":"s","tag":"s","timezone":"s","view":"s"]),
     function!("remoteTable", Definition, [], ["connection","name","query"], ["connection":"s","end":"s","include":"F","name":"s","start":"s","query":"R"]),
     function!("reverseDns", Transform, ["field"], ["field"], ["as":"s","field":"f","limit":"i","server":"s"]),
     function!("sample", Filter, ["percentage"], [], ["field":"f","percentage":"n"]),
@@ -2195,6 +2338,7 @@ pub static FUNCTIONS: &[Function] = &[
     function!("slidingWindow", Aggregate, ["function"], ["events","function"], ["current":"s","events":"i","function":"g"]),
     function!("start", Transform, ["as"], [], ["as":"s"]),
     function!("stdDev", Aggregate, ["field"], ["field"], ["as":"s","field":"f"]),
+    function!("statistics:holtWinters", Aggregate, ["field"], ["cycleLength","field"], ["as":"s","baselineConstant":"n","cycleLength":"i","field":"f","forecastLength":"i","seasonalityConstant":"n","seasonalityMode":"s","slopeConstant":"n"]),
     function!("stripAnsiCodes", Transform, ["field"], [], ["as":"s","field":"f"]),
     function!("subnet", Transform, ["field"], ["bits","field"], ["as":"s","bits":"i","field":"f"]),
     function!("tokenHash", Transform, ["field"], ["field"], ["as":"s","field":"f"]),
@@ -2229,6 +2373,9 @@ pub static FUNCTIONS: &[Function] = &[
     function!("math:sqrt", Transform, ["field"], ["field"], ["field":"f","as":"s"]),
     function!("math:tan", Transform, ["field"], ["field"], ["field":"f","as":"s"]),
     function!("math:tanh", Transform, ["field"], ["field"], ["field":"f","as":"s"]),
+    function!("math:iqrOutliers", Filter, ["value"], ["value"], ["factor":"e","lowerQuartile":"e","upperQuartile":"e","value":"e"]),
+    function!("math:rangeOutliers", Filter, ["value"], ["high","low","value"], ["high":"e","low":"e","value":"e"]),
+    function!("math:stdDevOutliers", Filter, ["value"], ["value"], ["average":"e","factor":"e","standardDeviation":"e","value":"e"]),
     function!("text:contains", Filter, ["string"], ["string","substring"], ["string":"e","substring":"e"]),
     function!("text:endsWith", Filter, ["string"], ["string","substring"], ["string":"e","substring":"e"]),
     function!("text:startsWith", Filter, ["string"], ["string","substring"], ["string":"e","substring":"e"]),
@@ -2271,7 +2418,7 @@ pub static FUNCTIONS: &[Function] = &[
     function!("top", Aggregate, ["field"], ["field"], ["field":"F","as":"s","error":"n","limit":"i","max":"f","percent":"b","rest":"s","sum":"f"]),
     function!("formatTime", Transform, ["format"], ["format","as"], ["format":"s","as":"s","field":"e","locale":"s","timezone":"s","unit":"s"]),
     function!("select", Transform, ["fields"], ["fields"], ["fields":"F"]),
-    function!("drop", Transform, ["fields"], ["fields"], ["fields":"F"]),
+    function!("drop", Transform, ["fields"], ["fields"], ["fields":"F","mode":"s"]),
     function!("rename", Transform, ["field"], ["field"], ["field":"P","as":"s"]),
     function!("head", Aggregate, ["limit"], [], ["limit":"l"]),
     function!("tail", Aggregate, ["limit"], [], ["limit":"l"]),

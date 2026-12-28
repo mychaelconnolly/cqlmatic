@@ -740,6 +740,10 @@ fn core_v3_previous_revision_loads_and_refresh_preserves_parent_binding() {
             "0.1.14",
             "b71fce37fea7286d253252ca224899b70ad35ba0ed84e8a2b2d986a0ad46284a",
         ),
+        (
+            "0.1.20",
+            "7b539e4d1a9e535c1dfa4cd1a6d9996696761647a97607f978d0011c1586ee14",
+        ),
     ] {
         let mut old = historical();
         old.profile_id = PROFILE.into();

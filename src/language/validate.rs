@@ -352,6 +352,7 @@ enum ProjectionOrigin {
     Projected,
     Correlate,
     ReadFile,
+    ReadPersistedAggregation,
     CreateEvents,
 }
 
@@ -668,7 +669,9 @@ impl Checker<'_> {
                 continue;
             }
             self.dropped.insert(field.clone());
-            if let Some(read) = default {
+            if let Some(read) = default
+                && (origin != ProjectionOrigin::ReadPersistedAggregation || removed.contains(field))
+            {
                 self.emit(
                     "CQL_DROPPED_FIELD",
                     missing_default_field(read, available),
@@ -700,6 +703,9 @@ impl Checker<'_> {
                     ),
                     ProjectionOrigin::ReadFile => format!(
                         "{shown} is not among the known readFile outputs. Include it in readFile(..., include=[...]) or the defining table, or recompute it before reading it."
+                    ),
+                    ProjectionOrigin::ReadPersistedAggregation => format!(
+                        "'{field}' is absent from the stored fields selected here. Add '{field}' to the include list of readPersistedAggregation."
                     ),
                     ProjectionOrigin::Projected => format!(
                         "{shown} is not among the known projected/aggregate outputs. Keep it in the earlier select([...]), groupBy([...]), or bucket(field=[...]) stage, or recompute it before reading it."
@@ -1336,7 +1342,7 @@ impl Checker<'_> {
                         && spec.name != "setTimeInterval"
                         && (self.nesting != 1 || has_input)
                     {
-                        self.emit("CQL_TABLE_PLACEMENT", "defineTable declarations must form a top-level preamble before other operations.", Some(c), false);
+                        self.emit("CQL_TABLE_PLACEMENT", format!("{} declarations must form a top-level preamble before other operations.", spec.name), Some(c), false);
                     }
                     let previous = std::mem::take(&mut self.fields);
                     let preamble = self.nesting == 1 && !has_input && self.definitions == 0;
@@ -1479,15 +1485,13 @@ impl Checker<'_> {
                             projected_origin = ProjectionOrigin::Projected;
                         }
                         "drop" => {
-                            let dropped = arg_fields(args.get("fields").copied());
-                            for f in &dropped {
-                                present.remove(f);
-                                removed.insert(f.clone());
-                            }
+                            let drops = catalog::Drops::new(&args);
+                            removed.extend(
+                                drops.removed(|| self.projection_names.get().into_iter().flatten()),
+                            );
+                            present.retain(|f| drops.takes(f) == Some(false));
                             if let Some(xs) = &mut projected {
-                                for f in dropped {
-                                    xs.remove(&f);
-                                }
+                                xs.retain(|f| drops.takes(f) != Some(true));
                             }
                         }
                         "rename" => {
@@ -1547,7 +1551,7 @@ impl Checker<'_> {
                                     });
                             }
                         }
-                        "definetable" | "remotetable" => {
+                        "definetable" | "remotetable" | "persistedaggregationtable" => {
                             if let Some(name) = args.get("name") {
                                 if has_parameter(name) {
                                     self.dynamic_table_name = true;
@@ -1559,7 +1563,10 @@ impl Checker<'_> {
                                             Some(c),
                                             false,
                                         );
-                                    } else if spec.name == "defineTable" {
+                                    } else if matches!(
+                                        spec.name,
+                                        "defineTable" | "persistedAggregationTable"
+                                    ) {
                                         self.unused_tables.insert(name.into());
                                     }
                                 }
@@ -1676,6 +1683,12 @@ impl Checker<'_> {
                             }
                             projected_origin = ProjectionOrigin::ReadFile;
                             removed.clear();
+                        }
+                        "readpersistedaggregation" => {
+                            projected = args.get("include").map(|v| catalog::fields(v));
+                            projected_origin = ProjectionOrigin::ReadPersistedAggregation;
+                            removed.clear();
+                            present.clear();
                         }
                         "regex" => {
                             if let Some(pattern) = args.get("regex").and_then(|v| v.text()) {
@@ -1795,6 +1808,7 @@ impl Checker<'_> {
                                 | "partition"
                                 | "slidingwindow"
                                 | "slidingtimewindow"
+                                | "statistics:holtwinters"
                         ) {
                             ordered =
                                 matches!(name.as_str(), "head" | "tail" | "sort" | "table" | "top");
@@ -1843,7 +1857,10 @@ impl Checker<'_> {
             }
         }
         if let Some((call, input, read_input)) = lower
-            && projected_origin == ProjectionOrigin::Projected
+            && matches!(
+                projected_origin,
+                ProjectionOrigin::Projected | ProjectionOrigin::ReadPersistedAggregation
+            )
             && projected.as_ref().is_some_and(|fields| {
                 (read_input || !removed.contains(input) && projection_has(fields, input))
                     && (removed.contains("_lower") || !projection_has(fields, "_lower"))
@@ -2670,6 +2687,42 @@ impl Checker<'_> {
         }
         if matches!(
             spec.name,
+            "readPersistedAggregation" | "persistedAggregationTable"
+        ) {
+            if args.contains_key("span") != args.contains_key("timezone") {
+                self.emit(
+                    "CQL_ARGUMENT_REQUIRED",
+                    "Persisted aggregation rollups require both span and timezone. Omit both when reading stored results without rollup support.",
+                    Some(c),
+                    false,
+                );
+            }
+            if let Some(value) = known_args.get("span")
+                && argument_type(value, "s")
+                && !value.text().is_some_and(fixed_time_span)
+            {
+                self.emit(
+                    "CQL_ARGUMENT_VALUE",
+                    "A persisted aggregation rollup span must be a positive fixed duration, such as 1h.",
+                    Some(c),
+                    false,
+                );
+            }
+            if known_args
+                .get("timezone")
+                .and_then(|value| value.text())
+                .is_some_and(rollup_timezone_is_nonzero)
+            {
+                self.emit(
+                    "CQL_ARGUMENT_VALUE",
+                    "A persisted aggregation rollup timezone must be UTC or a zone with a fixed zero offset.",
+                    Some(c),
+                    false,
+                );
+            }
+        }
+        if matches!(
+            spec.name,
             "eventSize" | "eventFieldCount" | "eventInternals"
         ) && (self.aggregate_input || !self.stored_input)
         {
@@ -2714,7 +2767,12 @@ impl Checker<'_> {
         }
         if matches!(
             spec.name,
-            "setTimeInterval" | "join" | "defineTable" | "remoteTable" | "readPersistedAggregation"
+            "setTimeInterval"
+                | "join"
+                | "defineTable"
+                | "remoteTable"
+                | "persistedAggregationTable"
+                | "readPersistedAggregation"
         ) {
             for name in ["start", "end"] {
                 if let Some(message) = known_args
@@ -2778,7 +2836,12 @@ impl Checker<'_> {
         }
         if matches!(
             spec.name,
-            "setTimeInterval" | "join" | "defineTable" | "remoteTable" | "readPersistedAggregation"
+            "setTimeInterval"
+                | "join"
+                | "defineTable"
+                | "remoteTable"
+                | "persistedAggregationTable"
+                | "readPersistedAggregation"
         ) && let Some(start) = known_args
             .get("start")
             .and_then(|value| interval_value(value))
@@ -2888,6 +2951,18 @@ impl Checker<'_> {
                     "The preceding aggregate has no statically established row order; verify ordering before sequence analysis."
                 };
                 self.emit("CQL_SEQUENCE_ORDER", message, Some(c), true);
+            }
+        }
+        if spec.name == "statistics:holtWinters" {
+            if !self.aggregate_input {
+                self.emit(
+                    "CQL_SEQUENCE_PLACEMENT",
+                    "statistics:holtWinters requires a preceding aggregate. Use sort, bucket or groupBy before calling it.",
+                    Some(c),
+                    false,
+                );
+            } else if !self.ordered_input {
+                self.emit("CQL_SEQUENCE_ORDER", "statistics:holtWinters reads the events as a series in the order in which they arrive, and no earlier step sorts them. Sort them first, for example with sort(@timestamp, order=asc, limit=max).", Some(c), true);
             }
         }
         if matches!(
@@ -3111,8 +3186,47 @@ impl Checker<'_> {
             self.raw_scan_note(Some(c));
         }
         let mut query_projection = None;
-        if matches!(spec.name, "defineTable" | "remoteTable") {
-            if matches!(args.get("include"), Some(Value::Array(xs)) if xs.iter().any(catalog::all_columns))
+        if matches!(
+            spec.name,
+            "readPersistedAggregation" | "persistedAggregationTable"
+        ) && let Some(include) = args.get("include")
+        {
+            let names = match include {
+                Value::Array(names) => names.as_slice(),
+                name => std::slice::from_ref(*name),
+            };
+            let texts: Vec<_> = names.iter().filter_map(|name| name.text()).collect();
+            if names.is_empty()
+                || texts.iter().any(|name| name.contains('*'))
+                || texts.iter().collect::<BTreeSet<_>>().len() < texts.len()
+            {
+                self.emit(
+                    "CQL_ARGUMENT_VALUE",
+                    "'include' must list at least one field name, without * and without repeating a name. Leave include out to read all fields.",
+                    Some(c),
+                    false,
+                );
+            }
+        }
+        if spec.name == "persistedAggregationTable"
+            && known_args
+                .get("name")
+                .and_then(|name| name.text())
+                .is_some_and(|name| name.contains('*') || name.chars().count() > 100)
+        {
+            self.emit(
+                "CQL_ARGUMENT_VALUE",
+                "'name' must have at most 100 characters and no *.",
+                Some(c),
+                false,
+            );
+        }
+        if matches!(
+            spec.name,
+            "defineTable" | "remoteTable" | "persistedAggregationTable"
+        ) {
+            if spec.name != "persistedAggregationTable"
+                && matches!(args.get("include"), Some(Value::Array(xs)) if xs.iter().any(catalog::all_columns))
             {
                 self.unsupported("CQL_UNSUPPORTED_ALL_COLUMNS", "Use the scalar * selector for all table columns; wildcard entries inside a list are unsupported.", Some(c), false);
             }
@@ -3534,7 +3648,16 @@ impl Checker<'_> {
             // A lookup needs a name for a single key.
             let unnamed_key = matches!(spec.name, "match" | "matchAsArray")
                 && matches!(value.items(), [key] if key.text() == Some(""));
-            if !(argument_type(value, kind)
+            let expected_type = argument_type(value, kind);
+            // Compare signed numbers with their documented bounds below.
+            let bounded_number = !expected_type
+                && kind == "n"
+                && numeric_literal(value).is_some()
+                && catalog::parameter_rules(spec.name)
+                    .iter()
+                    .any(|rule| rule.name == *name && rule.minimum.is_some());
+            if !(expected_type
+                || bounded_number
                 || boolean_string
                 || sample_number
                 || kind == "P" && rename_singleton
@@ -3793,10 +3916,14 @@ impl Checker<'_> {
                 self.value(value, tables);
             }
         }
-        if matches!(spec.name, "defineTable" | "remoteTable")
-            && let Some(name) = known_args.get("name").and_then(|v| v.text())
+        if matches!(
+            spec.name,
+            "defineTable" | "remoteTable" | "persistedAggregationTable"
+        ) && let Some(name) = known_args.get("name").and_then(|v| v.text())
         {
-            let columns = if args.get("include").is_some_and(|v| catalog::all_columns(v)) {
+            let columns = if spec.name == "persistedAggregationTable" {
+                catalog::persisted_table_columns(&args)
+            } else if args.get("include").is_some_and(|v| catalog::all_columns(v)) {
                 query_projection
             } else {
                 args.get("include").map(|v| catalog::fields(v))
@@ -4199,7 +4326,12 @@ impl Checker<'_> {
             for name in names.iter().filter_map(catalog::static_field_name) {
                 if tables.contains(name) {
                     self.unused_tables.remove(name);
-                } else if self.dynamic_table_name {
+                } else if self.dynamic_table_name
+                    || name.rsplit_once('.').is_some_and(|(_, extension)| {
+                        extension.eq_ignore_ascii_case("csv")
+                            || function != "readFile" && extension.eq_ignore_ascii_case("json")
+                    })
+                {
                     continue;
                 } else if explicit_table {
                     self.emit(
@@ -4208,10 +4340,7 @@ impl Checker<'_> {
                         Some(call),
                         false,
                     );
-                } else if !name.rsplit_once('.').is_some_and(|(_, extension)| {
-                    extension.eq_ignore_ascii_case("csv")
-                        || function != "readFile" && extension.eq_ignore_ascii_case("json")
-                }) {
+                } else {
                     let suffix = if function == "readFile" {
                         ".csv"
                     } else {
@@ -4234,7 +4363,11 @@ impl Checker<'_> {
         function: &str,
         args: &BTreeMap<String, &Value>,
     ) {
-        if let Some(zone) = args.get("timezone").and_then(|value| value.text()) {
+        if !matches!(
+            function,
+            "persistedAggregationTable" | "readPersistedAggregation"
+        ) && let Some(zone) = args.get("timezone").and_then(|value| value.text())
+        {
             if !timezone_name(zone) {
                 self.emit(
                     "CQL_ARGUMENT_VALUE",
@@ -5423,12 +5556,7 @@ fn call_writes(call: &Call, output: &str, initial: bool) -> bool {
     match resolved.function.name {
         "splitString" if !args.contains_key("index") => initial,
         "eval" => initial || args.contains_key(output),
-        "drop" => {
-            initial
-                && !args
-                    .get("fields")
-                    .is_some_and(|v| catalog::fields(v).contains(output))
-        }
+        "drop" => initial && catalog::Drops::new(args).takes(output) == Some(false),
         "select" => {
             initial
                 && args
@@ -5778,10 +5906,11 @@ impl<'a> LiteralScan<'a> {
                             }
                             "drop" => {
                                 events.clear();
-                                if let Some(fields) = args.get("fields") {
-                                    for field in catalog::fields(fields) {
-                                        live.remove(&field);
-                                    }
+                                let words = self.bare.iter().map(|(_, bare)| &bare.word);
+                                let removed = catalog::Drops::new(args)
+                                    .removed(|| live.written.iter().chain(words));
+                                for field in removed {
+                                    live.remove(&field);
                                 }
                             }
                             "select" | "table" => {
@@ -6182,7 +6311,12 @@ fn contains_sequence(value: &Value) -> bool {
             catalog::function(&call.name).is_some_and(|function| {
                 matches!(
                     function.name,
-                    "accumulate" | "neighbor" | "partition" | "slidingWindow" | "slidingTimeWindow"
+                    "accumulate"
+                        | "neighbor"
+                        | "partition"
+                        | "slidingWindow"
+                        | "slidingTimeWindow"
+                        | "statistics:holtWinters"
                 )
             }) || call.args.iter().any(|arg| contains_sequence(&arg.value))
         }
@@ -6857,6 +6991,62 @@ pub(super) fn numeric_date_advice(text: &str) -> Option<String> {
 fn epoch_seconds(literal: &str) -> Option<u64> {
     let seconds = literal.parse::<u64>().ok()?;
     (literal.len() == 10 && seconds >= 1_000_000_000).then(|| seconds * 1000)
+}
+
+fn rollup_timezone_is_nonzero(value: &str) -> bool {
+    // Named zones outside this list depend on the target's timezone database.
+    if matches!(
+        value,
+        "America/New_York"
+            | "America/Chicago"
+            | "America/Los_Angeles"
+            | "America/Phoenix"
+            | "America/Denver"
+            | "Europe/London"
+            | "Europe/Dublin"
+            | "Europe/Paris"
+            | "Europe/Berlin"
+            | "Europe/Madrid"
+            | "Asia/Kolkata"
+            | "Asia/Tokyo"
+            | "Australia/Sydney"
+            | "Pacific/Auckland"
+            | "EST"
+            | "HST"
+            | "MST"
+    ) {
+        return true;
+    }
+    for (prefix, maximum) in [("Etc/GMT+", 12), ("Etc/GMT-", 14)] {
+        if let Some(hours) = value.strip_prefix(prefix) {
+            return !hours.starts_with('0')
+                && hours.bytes().all(|byte| byte.is_ascii_digit())
+                && hours
+                    .parse::<u8>()
+                    .is_ok_and(|hour| (1..=maximum).contains(&hour));
+        }
+    }
+    let offset = value
+        .strip_prefix("UTC")
+        .or_else(|| value.strip_prefix("GMT"))
+        .or_else(|| value.strip_prefix("UT"))
+        .unwrap_or(value);
+    [
+        time::macros::format_description!("[offset_hour sign:mandatory padding:none]"),
+        time::macros::format_description!("[offset_hour sign:mandatory][offset_minute]"),
+        time::macros::format_description!("[offset_hour sign:mandatory]:[offset_minute]"),
+        time::macros::format_description!(
+            "[offset_hour sign:mandatory][offset_minute][offset_second]"
+        ),
+        time::macros::format_description!(
+            "[offset_hour sign:mandatory]:[offset_minute]:[offset_second]"
+        ),
+    ]
+    .iter()
+    .any(|format| {
+        time::UtcOffset::parse(offset, *format)
+            .is_ok_and(|offset| (1..=64_800).contains(&offset.whole_seconds().abs()))
+    })
 }
 
 enum IntervalValue {

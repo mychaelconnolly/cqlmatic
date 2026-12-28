@@ -463,6 +463,53 @@ fn no_warning(result: &Analysis, code: &str) {
 }
 
 #[test]
+fn a_drop_pattern_and_the_name_it_matches_use_the_map_alike() {
+    let mapped = pack();
+    let named = "drop(src.ip)";
+    for query in [
+        "#repo=alpha_repo | drop(src.ip) | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | user.name=* | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | parseJson(field=user.name) | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | x := 1 | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | src.ip := 1 | src.ip=1",
+        "#repo=alpha_repo | src.ip := 1 | drop(src.ip) | src.ip=1",
+        "#repo=alpha_repo | groupBy([src.ip, user.name]) | drop(src.ip) | sort(src.ip)",
+        "#repo=alpha_repo | case { user.name=a | drop(src.ip); * } | src.ip=*",
+        "#repo=alpha_repo | drop(src.ip) | user.name=*",
+        "#repo=alpha_repo | drop(src.ip) | not_mapped=*",
+    ] {
+        for require_observed in [false, true] {
+            let by_name = check(query, Some(&mapped), require_observed);
+            let pattern = query.replace(named, r#"drop(["src.*"], mode=glob)"#);
+            let by_pattern = check(&pattern, Some(&mapped), require_observed);
+            assert_eq!(by_pattern.outcome, by_name.outcome, "{pattern}");
+            let codes = |result: &Analysis| {
+                result
+                    .diagnostics
+                    .iter()
+                    .filter(|d| !d.message.contains("documented from version"))
+                    .map(|d| (d.code.clone(), d.message.clone()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(codes(&by_pattern), codes(&by_name), "{pattern}");
+            assert_eq!(by_pattern.grounding.basis, by_name.grounding.basis);
+        }
+    }
+    // The pattern itself is not looked up as a field.
+    let result = check(
+        r#"#repo=alpha_repo | drop(["src.*"], mode=glob) | user.name=*"#,
+        Some(&mapped),
+        false,
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| !d.message.contains("src.*"))
+    );
+}
+
+#[test]
 fn reading_a_field_an_earlier_step_removed_warns_with_or_without_a_map() {
     let mapped = pack();
     for query in [

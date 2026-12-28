@@ -215,7 +215,7 @@ At most one of `--functions`, `--recipes`, `--profile`, and `--standard` may be 
 
 `--standard` puts case-insensitive exact field-name matches first. When `--limit` cuts the list, stderr reports how many records matched. Stdout remains a JSON array.
 
-The current source profile is `cqlmatic-ngsiem-core-v3`: 194 Query candidate names, comprising 193 current candidates and deprecated `lowercase`. The [official-page ledger](data/function-scope.json) separately excludes parser-only `copyEvent` and unreleased `math:spherical2cartesian`. This is name membership with bounded contracts, not confirmation of every documented form or full vendor-compiler coverage. `catalog --profile` reports the actual binary's profile and knowledge revision; pack compatibility uses their explicit metadata binding.
+The current source profile is `cqlmatic-ngsiem-core-v3`: 199 Query candidate names, comprising 198 current candidates and deprecated `lowercase`. The [official-page ledger](data/function-scope.json) separately excludes parser-only `copyEvent` and unreleased `math:spherical2cartesian`. The contracts cover specific argument and composition forms for each name. `catalog --profile` reports the actual binary's profile and knowledge revision; pack compatibility uses their explicit metadata binding.
 
 Raw checking accepts the conservative regex subset with distinct `i/m/d/F` flags; `F` requests the vendor engine without proving its runtime behavior. `g` remains unsupported; qualified repeated capture uses `regex(repeat=true)`. Saved calls and unresolved parameters have no substitution interface. Lookup, typed lowering, raw parsing, static acceptance, grounding and saved-result assessment remain distinct from live execution.
 

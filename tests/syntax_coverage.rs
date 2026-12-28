@@ -403,7 +403,7 @@ fn free_text_must_precede_the_first_aggregate() {
         "count() | a=1 AND (b=2 OR NOT /foo/)",
         "count() | k match { a => foo; * => * }",
         r#"readFile("lookup.csv") | foo"#,
-        r#"readPersistedAggregation("hourly") | foo"#,
+        r#"readPersistedAggregation("hourly", view="synthetic_repo") | foo"#,
         "correlate(A: { x=1 }) | foo",
         "n := count() | foo",
         "count() | wildcard(\"a*\", field=y) | foo",

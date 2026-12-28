@@ -428,7 +428,7 @@ fn fixture_inventory_covers_every_query_candidate_and_links_to_qualified_forms()
     assert_eq!(primary, expected);
     assert_eq!(
         fixture.cases.iter().filter(|case| case.primary).count(),
-        194
+        199
     );
     assert!(
         fixture

@@ -48,6 +48,70 @@ fn native_join_table_file_and_enrichment_contracts_are_public() {
     assert!(r.query.unwrap().contains("field=[\"user\", \"host\"]"));
 }
 #[test]
+fn table_alias_uses_the_same_lookup_as_file() {
+    let definition = r#"defineTable(query={net:="203.0.113.0/24" | select(net)}, name=t, include=[net]) | ip := "203.0.113.9""#;
+    let using_file = check(
+        &format!(r#"{definition} | cidr(file="t", field=ip, column=net)"#),
+        false,
+    );
+    let using_table = check(
+        &format!(r#"{definition} | cidr(table="t", field=ip, column=net)"#),
+        false,
+    );
+    assert_eq!(
+        using_table.outcome,
+        Outcome::Ready,
+        "{:?}",
+        using_table.diagnostics
+    );
+    assert_eq!(using_table.grounding.basis, using_file.grounding.basis);
+    for result in [using_file, using_table] {
+        assert!(result.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "CQL_TARGET_REQUIREMENT"
+                && diagnostic.message.contains("lookup_file_or_table")
+        }));
+    }
+
+    for (query, code) in [
+        (
+            r#"cidr(table="missing", field=ip, column=net)"#,
+            "CQL_TABLE_NOT_DEFINED",
+        ),
+        (
+            r#"cidr(file="nets.csv", table="t", field=ip, column=net)"#,
+            "CQL_DUPLICATE_ARGUMENT",
+        ),
+    ] {
+        let result = check(query, false);
+        assert_eq!(
+            result.outcome,
+            Outcome::Invalid,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == code),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    for query in [
+        r#"cidr(table="nets.csv", field=ip, column=net)"#,
+        r#"match(table="nets.csv", field=ip)"#,
+        r#"matchAsArray(table="nets.json", field=ip, nrows=2)"#,
+        r#"readFile(table="file://example_view:nets.csv")"#,
+    ] {
+        let result = check(query, false);
+        assert_eq!(
+            result.validation.status,
+            Acceptance::Accepted,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
 fn alias_key_and_definition_errors_cannot_hide_in_nested_calls() {
     for q in [
         r#"join({user=*},field=[a,b],key=[c])"#,

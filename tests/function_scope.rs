@@ -8,7 +8,7 @@ fn scope() -> Value {
 #[test]
 fn official_function_scope_counts_pages_rather_than_implemented_contracts() {
     let scope = scope();
-    assert_eq!(scope["reviewed_at"], "2026-11-14");
+    assert_eq!(scope["reviewed_at"], "2026-12-25");
     assert_eq!(
         scope["source"]["index_url"],
         "https://library.humio.com/crowdstrike-query-language/functions.html"
@@ -48,7 +48,9 @@ fn official_function_scope_counts_pages_rather_than_implemented_contracts() {
                 name.to_ascii_lowercase().replace(':', "-")
             )
         );
-        assert_eq!(function["reviewed_at"], scope["reviewed_at"]);
+        // ISO dates sort as text; an entry keeps the date of its own last review.
+        let reviewed = function["reviewed_at"].as_str().unwrap();
+        assert!(("2026-11-14"..=scope["reviewed_at"].as_str().unwrap()).contains(&reviewed));
         assert!(!function["reason"].as_str().unwrap().is_empty());
         assert!(function["conditions"].is_array());
         assert!(function["forms"].is_array());
@@ -99,20 +101,20 @@ fn official_function_scope_counts_pages_rather_than_implemented_contracts() {
             status => panic!("unknown scope status: {status}"),
         }
     }
-    assert_eq!(functions.len(), 196);
-    assert_eq!(candidates, 194);
+    assert_eq!(functions.len(), 201);
+    assert_eq!(candidates, 199);
     assert_eq!(deprecated, 1);
     assert_eq!(excluded.len(), 2);
-    assert_eq!(scope["counts"]["linked_function_pages"], 196);
-    assert_eq!(scope["counts"]["current_query_candidates"], 193);
-    assert_eq!(scope["counts"]["query_candidates"], 194);
+    assert_eq!(scope["counts"]["linked_function_pages"], 201);
+    assert_eq!(scope["counts"]["current_query_candidates"], 198);
+    assert_eq!(scope["counts"]["query_candidates"], 199);
     assert_eq!(scope["counts"]["deprecated_query_candidates"], 1);
     assert_eq!(scope["counts"]["excluded"], 2);
     assert_eq!(
         excluded,
         BTreeSet::from(["copyEvent", "math:spherical2cartesian"])
     );
-    assert_eq!(scope["source"]["index_table_rows"], 189);
+    assert_eq!(scope["source"]["index_table_rows"], 194);
     let omitted = scope["source"]["linked_functions_outside_index_table"]
         .as_array()
         .unwrap();
@@ -190,6 +192,9 @@ fn scope_retains_exclusions_and_conditional_forms() {
         ("readPersistedAggregation", "stored_results", "1.252.0"),
         ("readPersistedAggregation", "rollup", "1.263.0"),
         ("wildcard", "expression", "1.265.0"),
+        ("drop", "field_patterns", "1.267"),
+        ("readPersistedAggregation", "selected_fields", "1.271.0"),
+        ("persistedAggregationTable", "selected_fields", "1.271.0"),
     ] {
         let entry = function(name)["forms"]
             .as_array()
@@ -255,7 +260,7 @@ fn scope_qualifies_alternative_resource_and_live_forms() {
     assert!(has_condition(
         form("cidr", "lookup_subnets"),
         "resource",
-        "lookup_file"
+        "lookup_file_or_table"
     ));
     for name in ["match", "matchAsArray", "readFile"] {
         assert!(has_condition(
@@ -285,6 +290,7 @@ fn scope_qualifies_alternative_resource_and_live_forms() {
         "partition",
         "slidingTimeWindow",
         "slidingWindow",
+        "statistics:holtWinters",
     ] {
         assert!(has_condition(
             function(name),
@@ -326,7 +332,7 @@ fn parameter_facts_cover_candidates_without_promoting_open_choices_or_dynamic_li
         serde_json::from_str(include_str!("../data/function-parameters.json")).unwrap();
     assert_eq!(facts["schema_version"], 1);
     let entries = facts["functions"].as_array().unwrap();
-    assert_eq!(entries.len(), 194);
+    assert_eq!(entries.len(), 199);
     let expected = scope["functions"]
         .as_array()
         .unwrap()
@@ -627,8 +633,8 @@ fn form_dispositions_resolve_to_exact_evidence_and_preserve_runtime_limits() {
             }
         }
     }
-    assert_eq!(counts.values().sum::<usize>(), 519);
-    assert_eq!(scope["assessment_summary"]["forms"], 519);
+    assert_eq!(counts.values().sum::<usize>(), 537);
+    assert_eq!(scope["assessment_summary"]["forms"], 537);
     for (status, count) in counts {
         assert_eq!(scope["assessment_summary"][status], count, "{status}");
     }

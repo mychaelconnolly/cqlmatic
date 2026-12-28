@@ -1596,6 +1596,19 @@ fn inspect_call(
         }
         return;
     }
+    if spec.name == "persistedAggregationTable" {
+        let mut table = Inspection::default();
+        if let Some(columns) = catalog::persisted_table_columns(args) {
+            table.project(columns);
+        } else {
+            table.optional_prefixes.insert(String::new());
+            table.dynamic.insert(spec.name.into());
+        }
+        if let Some(name) = args.get("name").and_then(|v| v.text()) {
+            tables.insert(name.into(), table);
+        }
+        return;
+    }
     if effect == catalog::Effect::Source {
         if spec.name == "readFile" {
             let names = resolved.resource_names();
@@ -1852,6 +1865,10 @@ fn inspect_call(
                 }
             }
         }
+        // Warm-up rows lack predictions, and forecast rows lack the incoming fields.
+        if spec.name == "statistics:holtWinters" {
+            state.optional.extend(std::mem::take(&mut state.outputs));
+        }
         if spec.name == "appendAggregation" {
             state.optional.extend(std::mem::take(&mut state.outputs));
             state.outputs = incoming
@@ -1965,6 +1982,17 @@ fn inspect_call(
         .filter(|(name, _)| spec.argument_role(name) == ArgumentRole::Removal)
         .flat_map(|(_, value)| catalog::fields(value))
         .collect::<BTreeSet<_>>();
+    let drops = (spec.name == "drop").then(|| catalog::Drops::new(args));
+    if let Some(drops) = &drops {
+        removed.extend(
+            state
+                .caps
+                .iter()
+                .flat_map(|cap| &cap.value_fields)
+                .filter(|field| drops.takes(field) != Some(false))
+                .cloned(),
+        );
+    }
     if spec.name == "array:rename"
         && args.get("asArray").and_then(|v| v.text()) != args.get("array").and_then(|v| v.text())
         && let Some(array) = args.get("array")
@@ -1994,29 +2022,31 @@ fn inspect_call(
     {
         state.dependency(table);
     }
+    if let Some(drops) = &drops {
+        for tracked in [&mut state.optional, &mut state.counts] {
+            tracked.retain(|field| drops.takes(field) != Some(true));
+        }
+        let changed = state
+            .outputs
+            .extract_if(.., |field| drops.takes(field) != Some(false));
+        state
+            .optional
+            .extend(changed.filter(|field| drops.takes(field).is_none()));
+        state
+            .source_origins
+            .retain(|field, _| drops.takes(field) == Some(false));
+        for name in args
+            .get("fields")
+            .map(|v| catalog::fields(v))
+            .unwrap_or_default()
+        {
+            state.source_origins.insert(name, None);
+        }
+    }
     match spec.name {
         "select" => {
             if let Some(fields) = args.get("fields") {
                 state.project(catalog::fields(fields));
-            }
-        }
-        "drop" => {
-            if let Some(fields) = args.get("fields") {
-                let patterns = catalog::fields(fields);
-                let keep = |field: &String| {
-                    !patterns
-                        .iter()
-                        .any(|pattern| catalog::projection_matches(pattern, field))
-                };
-                state.outputs.retain(keep);
-                state.optional.retain(keep);
-                state.counts.retain(keep);
-                for pattern in patterns {
-                    state
-                        .source_origins
-                        .retain(|field, _| !catalog::projection_matches(&pattern, field));
-                    state.source_origins.insert(pattern, None);
-                }
             }
         }
         "array:drop" | "array:rename" => {
@@ -2745,7 +2775,11 @@ fn keeps_rows(step: &Step, keys: Option<&BTreeSet<String>>, rows: usize) -> bool
         "head" | "sort" => selector_limit(&resolved).is_some_and(|limit| rows < limit),
         "table" => projects_keys() && selector_limit(&resolved).is_some_and(|limit| rows < limit),
         "select" => projects_keys(),
-        "drop" => writes_disjoint_fields("fields"),
+        "drop" => {
+            let drops = catalog::Drops::new(args);
+            writes_disjoint_fields("fields")
+                && keys.is_none_or(|keys| keys.iter().all(|key| drops.takes(key) == Some(false)))
+        }
         "default" => writes_disjoint_fields("field"),
         "rename" => catalog::rename_bindings(args)
             .iter()
