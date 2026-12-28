@@ -5206,7 +5206,10 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                             }
                         }
                         if exported.implicit_time {
-                            exported.remove(crate::catalog::SELECT_IMPLICIT_TIMESTAMP.into());
+                            exported.drop_field(
+                                crate::catalog::SELECT_IMPLICIT_TIMESTAMP.into(),
+                                &out.projection_names,
+                            );
                         }
                         exported.tables.clear();
                         state.tables.insert(name.into(), exported);
