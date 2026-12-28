@@ -2389,11 +2389,7 @@ impl Checker<'_> {
                         } else {
                             DEFAULT_ROW_LIMIT
                         };
-                        let rest = top
-                            && resolved
-                                .arguments
-                                .get("rest")
-                                .is_some_and(|value| value.boolean() != Some(false));
+                        let rest = top && resolved.arguments.contains_key("rest");
                         let following = following_row_cap(later, top);
                         let asks_for_more = following
                             .and_then(|(call, name)| row_cap(call, default_row_cap(name)))
@@ -5635,6 +5631,12 @@ impl Checker<'_> {
         }
         if spec.name == "top" && args.get("error").is_some_and(|v| !argument_type(v, "i")) {
             self.emit("CQL_TOP_ERROR_CONTRACT", "Fractional top.error is accepted within this profile; verify target support and precision semantics.", Some(c), true);
+        }
+        if spec.name == "top"
+            && let Some(rest) = args.get("rest")
+            && rest.boolean() == Some(false)
+        {
+            self.emit("CQL_TOP_REST_LABEL", format!("rest names an extra row for the values beyond the limit, so this adds a row called {}. Leave rest out to get no such row.", rest.string_value().unwrap_or_default()), Some(c), true);
         }
         if spec.name == "top" && args.contains_key("sum") && args.contains_key("max") {
             self.unsupported(
@@ -9494,9 +9496,11 @@ fn aggregate_list_call(call: &Call) -> (bool, bool) {
     match spec.name {
         "bucket" | "timeChart" | "session" | "series" | "transpose" | "fieldset" | "fieldstats"
         | "worldMap" | "sankey" | "window" | "appendAggregation" | "split" => (false, true),
-        "head" | "tail" | "sort" | "table" | "top" | "rdns" => {
-            (false, row_cap(call, Some(2)).is_some_and(|limit| limit > 1))
-        }
+        "head" | "tail" | "sort" | "table" | "top" | "rdns" => (
+            false,
+            row_cap(call, Some(2)).is_some_and(|limit| limit > 1)
+                || catalog::resolve(call).is_some_and(|call| call.arguments.contains_key("rest")),
+        ),
         "match" => (
             false,
             catalog::resolve(call)
@@ -9771,7 +9775,7 @@ fn pipeline_row_effect(steps: &[Step], input: Option<u64>) -> RowEffect {
                     }
                     "rdns" => capped(state, row_cap(call, default_row_cap("rdns"))),
                     "top" => {
-                        let rest = args.get("rest").is_some_and(|v| v.boolean() != Some(false));
+                        let rest = args.contains_key("rest");
                         let cap = row_cap(call, Some(u64::from(DEFAULT_TOP_LIMIT)));
                         RowEffect {
                             non_expanding: state.non_expanding && !rest,
@@ -10230,10 +10234,8 @@ fn bounded_single(pipeline: &Pipeline, mut single: bool) -> bool {
                     "stats" | "array:reduceAll" => {
                         single = args.get("function").is_none_or(|v| single_aggregate(v))
                     }
-                    "head" | "tail" | "sort" | "table" | "rdns" => single |= one_row,
-                    "top" => {
-                        single |=
-                            one_row && args.get("rest").is_none_or(|v| v.boolean() == Some(false))
+                    "head" | "tail" | "sort" | "table" | "top" | "rdns" => {
+                        single |= one_row && !args.contains_key("rest")
                     }
                     "groupBy" => {
                         single = (single || one_row)

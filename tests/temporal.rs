@@ -454,6 +454,8 @@ fn correlation_collection_requires_a_single_row_bound() {
         "count(as=user) | rdns(user)",
         "groupBy(user, limit=1, function=tail(3))",
         "groupBy(user, limit=1) | split(user)",
+        "top(user, limit=1, rest=true)",
+        "stats({head(10) | count()})",
     ] {
         let query = format!("correlate(A:{{true}},aggregation=[N:{{{aggregate}}}])");
         let result = check(&query, false);

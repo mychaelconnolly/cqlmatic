@@ -100,7 +100,7 @@ fn converted_arguments_have_consistent_consumers() {
             "collect(a, multival=false)",
             "collect(a, multival=\"FALSE\")",
         ),
-        ("top(a, rest=false)", "top(a, rest=\"FALSE\")"),
+        ("top(a, rest=false)", "top(a, rest=\"false\")"),
         ("in(a, values=[1])", "in(a, values=1)"),
         (
             "in(a, values=[1], ignoreCase=true)",

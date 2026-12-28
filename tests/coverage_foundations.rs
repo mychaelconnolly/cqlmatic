@@ -329,7 +329,7 @@ fn assigned_aggregates_establish_single_row_bounds_in_sequence_and_reduce_childr
         "head(10)|accumulate({n:=count()|n:=1})",
         "head(10)|accumulate({n:=count()|collect(n)|head(1)})",
         "head(10)|accumulate({groupBy(user,limit=1,function=[count(),max(n)])})",
-        "head(10)|accumulate({top(user,limit=1,rest=other)|count()})",
+        "head(10)|accumulate({top(user,limit=1)|count()})",
         "head(10)|slidingWindow(rdns(ip,limit=1),events=2)",
         "head(10)|accumulate({match(file=\"users.csv\",field=user)|count()})",
     ] {
@@ -352,6 +352,7 @@ fn assigned_aggregates_establish_single_row_bounds_in_sequence_and_reduce_childr
         "head(10)|accumulate({match(file=\"users.csv\",field=user,nrows=2)|count()})",
         "head(10)|accumulate({case {a=1|split(b);*}|count()})",
         "head(10)|accumulate({head(1)|head(10)})",
+        "head(10)|accumulate(top(user,limit=1,rest=other))",
     ] {
         let result = check(query, false);
         assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");

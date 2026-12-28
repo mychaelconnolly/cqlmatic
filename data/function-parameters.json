@@ -6489,7 +6489,7 @@
           "choices": [],
           "minimum": null,
           "maximum": null,
-          "default": "false",
+          "default": null,
           "omittable_name": false
         },
         {

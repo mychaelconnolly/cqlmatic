@@ -33,7 +33,7 @@ Recognized final answers from the hosted search tool end a format-3 MCP attempt 
 
 ### Read why a search was refused or failed
 
-The hosted tool reports a refused or failed search without the reason. Falcon logs the reason and keeps it for 30 days. With permission to read Next-Gen SIEM audit logs, search the repository `audit_view` over the hour of the failed search. Between the asterisks, put a distinctive part of one line of your query, spelled exactly as in the query and without quotes, backslashes or asterisks:
+The hosted tool reports a refused or failed search without the reason. Falcon logs the reason and keeps it for 30 days. With permission to read Next-Gen SIEM audit logs, search the repository `audit_view` over the hour of the failed search. The tool's description does not list this repository, but the tool accepts it. Between the asterisks, put a distinctive part of one line of your query, spelled exactly as in the query and without quotes, backslashes or asterisks:
 
 ```cql
 #repo="humio-activity" error!="none" queryInput="*PART OF THE QUERY*"

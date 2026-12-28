@@ -1174,7 +1174,7 @@ fn assessment_core_does_not_access_io_environment_or_clock() {
 #[test]
 fn default_top_with_rest_row_still_reports_its_ten_group_cap() {
     let result = assess_accepted(
-        r#"top(user, rest="true")"#,
+        r#"top(user, rest="others")"#,
         json!({"result":(0..10)
             .map(|n| json!({"user":format!("u{n}"),"_count":1}))
             .chain([json!({"user":"others","_count":5})])
@@ -1190,7 +1190,7 @@ fn default_top_with_rest_row_still_reports_its_ten_group_cap() {
     );
     finding(&result, "RESULT_CAP_REACHED", Severity::Warning);
     let explicit = assess_accepted(
-        r#"top(user, limit=1, rest="true")"#,
+        r#"top(user, limit=1, rest="others")"#,
         json!({"result":[{"user":"a","_count":1},{"user":"others","_count":1}]}),
     );
     assert_eq!(
@@ -3422,7 +3422,7 @@ fn final_row_limits_exceeded_by_returned_rows_are_inconclusive() {
         ("sort(x, limit=5)", 6),
         ("table([x], limit=5)", 6),
         ("top(x, limit=3)", 4),
-        (r#"top(x, limit=3, rest="true")"#, 5),
+        (r#"top(x, limit=3, rest=x_3)"#, 5),
         ("groupBy([x], limit=5)", 10),
         ("groupBy([x], limit=2, function=[count(), max(y)])", 3),
     ] {
@@ -3456,7 +3456,7 @@ fn final_row_limits_exceeded_by_returned_rows_are_inconclusive() {
     for (query, returned, reached) in [
         ("#repo=fw_repo | head(5)", 5, true),
         ("#repo=fw_repo | head(5)", 4, false),
-        (r#"top(x, limit=3, rest="true")"#, 4, true),
+        (r#"top(x, limit=3, rest=x_3)"#, 4, true),
         ("groupBy([x], limit=max) | head(5)", 5, true),
     ] {
         let result = assess(query, grouped_x_rows(returned));

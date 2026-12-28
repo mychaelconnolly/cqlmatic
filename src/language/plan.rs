@@ -1195,12 +1195,7 @@ fn foldable_top_limit(call: &Call) -> Option<u32> {
         return None;
     }
     let resolved = catalog::resolve(call)?;
-    if !resolved.diagnostics.is_empty()
-        || resolved
-            .arguments
-            .get("rest")
-            .is_some_and(|rest| rest.boolean() != Some(false))
-    {
+    if !resolved.diagnostics.is_empty() || resolved.arguments.contains_key("rest") {
         return None;
     }
     let limit = match resolved.arguments.get("limit") {
