@@ -830,11 +830,22 @@ fn extract_fields_from_unmapped_diagnostic(
         .iter()
         .find_map(|marker| body.split_once(marker).map(|(left, _)| left))
         .unwrap_or("");
+    // The message writes each name as a query takes it, and a quoted name can hold a comma.
+    let (mut quoted, mut escaped) = (false, false);
+    let names = head.split(|c| {
+        quoted ^= c == '"' && !escaped;
+        escaped = c == '\\' && !escaped;
+        c == ',' && !quoted
+    });
     let mut fields = Vec::new();
-    for token in head.split(',') {
-        let field = token.trim();
-        if !field.is_empty() && !field.contains('*') && plan::checked_field(field).is_ok() {
-            fields.push(field.to_owned());
+    for name in names.map(str::trim) {
+        let field = if name.starts_with('"') {
+            serde_json::from_str(name).unwrap_or_default()
+        } else {
+            name.to_owned()
+        };
+        if !field.contains('*') && plan::checked_field(&field).is_ok() {
+            fields.push(field);
         }
     }
     fields
@@ -1626,8 +1637,14 @@ fn format_scope_list(scopes: &[Scope]) -> String {
         .iter()
         .map(|scope| {
             let parts: Vec<String> = [
-                scope.repo.as_ref().map(|r| format!("#repo={r:?}")),
-                scope.type_.as_ref().map(|t| format!("#type={t:?}")),
+                scope
+                    .repo
+                    .as_ref()
+                    .map(|r| format!("#repo={}", ast::quote(r))),
+                scope
+                    .type_
+                    .as_ref()
+                    .map(|t| format!("#type={}", ast::quote(t))),
             ]
             .into_iter()
             .flatten()
@@ -1821,18 +1838,19 @@ pub(crate) fn append_check_feedback(
 
     let scope_label = format_scope_list(&outcome.scopes);
     for sample in relevant_fields {
+        let field = ast::field(&sample.field);
         let prefix = match outcome.field_source {
             FieldSource::CheckRecord => format!(
-                "Accepted field {} (scope {scope_label}, observed {})",
-                sample.field, outcome.observed_at
+                "Accepted field {field} (scope {scope_label}, observed {})",
+                outcome.observed_at
             ),
             FieldSource::QueryCandidates if outcome.evidence_changed => format!(
-                "Query candidate field {} (scope {scope_label}, observed {}; inventory evidence changed during search, warning origin not verified)",
-                sample.field, outcome.observed_at
+                "Query candidate field {field} (scope {scope_label}, observed {}; inventory evidence changed during search, warning origin not verified)",
+                outcome.observed_at
             ),
             FieldSource::QueryCandidates => format!(
-                "Query candidate field {} (scope {scope_label}, observed {}; no matching check record, warning origin not verified)",
-                sample.field, outcome.observed_at
+                "Query candidate field {field} (scope {scope_label}, observed {}; no matching check record, warning origin not verified)",
+                outcome.observed_at
             ),
         };
         let detail = match sample.status {
@@ -2177,18 +2195,18 @@ pub(crate) fn render_text(out: &mut impl Write, status: &CaptureStatus) -> io::R
             .map(|sample| match sample.status {
                 FieldSampleStatus::Populated => format!(
                     "{}=populated({}/{})",
-                    sample.field,
+                    ast::field(&sample.field),
                     sample.populated_rows.unwrap_or(0),
                     sample.sample_rows.unwrap_or(0)
                 ),
                 FieldSampleStatus::EmptyInSample => format!(
                     "{}=empty-in-sample(0/{})",
-                    sample.field,
+                    ast::field(&sample.field),
                     sample.sample_rows.unwrap_or(0)
                 ),
                 FieldSampleStatus::Indeterminate => format!(
                     "{}=indeterminate({})",
-                    sample.field,
+                    ast::field(&sample.field),
                     sample.reason.as_deref().unwrap_or("unknown")
                 ),
             })

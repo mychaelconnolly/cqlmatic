@@ -990,7 +990,7 @@ pub fn pending_values_step(names: &[&str]) -> String {
     let mut listed = names
         .iter()
         .take(10)
-        .map(|name| format!("{name:?}"))
+        .map(|name| crate::language::ast::quote(name))
         .collect::<Vec<_>>()
         .join(", ");
     if names.len() > 10 {

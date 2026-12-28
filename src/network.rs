@@ -560,12 +560,16 @@ impl FalconClient {
             )
             .ok()
             .flatten();
+            let status = response.status().as_u16();
+            let advice = match status {
+                429 | 500..=599 => {
+                    "The sign-in service is busy or not available. It did not refuse the credentials. Try again later. A discovery run with a --state file continues with --resume and keeps its answers. One without that file needs a new --receipt path. Run any other command again as it is."
+                }
+                _ => "Verify region, credentials, and scopes locally.",
+            };
             return Err(Diagnostic::error(
                 "AUTH_REJECTED",
-                format!(
-                    "OAuth returned HTTP {}. Verify region, credentials, and scopes locally.",
-                    response.status().as_u16()
-                ),
+                format!("OAuth returned HTTP {status}. {advice}"),
             ));
         }
         let value = response_json(response).map_err(|d| {
@@ -1195,6 +1199,9 @@ impl From<Diagnostic> for CleanupFailure {
 pub(crate) fn cleanup_failure_reason(code: &str, status: Option<u16>) -> String {
     let http = status.map_or_else(String::new, |status| format!(", HTTP {status}"));
     let action = match (code, status) {
+        ("AUTH_REJECTED", Some(429 | 500..=599)) => {
+            " The sign-in service is busy or not available. It did not refuse the credentials."
+        }
         ("AUTH_REJECTED", _) => " Check region, credentials, and scopes.",
         (_, Some(401)) => " Check the Falcon credentials.",
         (_, Some(403)) => " Check permission to stop jobs in this repository.",
@@ -3175,6 +3182,48 @@ mod tests {
             server.join().unwrap();
             assert_eq!(failure.diagnostic.code, "AUTH_REJECTED");
             assert_eq!(failure.retry_after, None, "{status}");
+        }
+    }
+
+    #[test]
+    fn only_a_refused_sign_in_sends_the_user_to_the_credentials() {
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        for (status, refused) in [
+            (400, true),
+            (401, true),
+            (403, true),
+            (404, true),
+            (429, false),
+            (500, false),
+            (502, false),
+            (503, false),
+            (504, false),
+        ] {
+            let reply = || MockReply::Json(status, json!({}));
+            let (base, _, server) = run_loopback_mock(vec![reply(), reply()]);
+            let mut client =
+                FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(5));
+            let sign_in = client.sign_in().unwrap_err().diagnostic;
+            let cleanup = client
+                .try_stop("synthetic_view", "example-job", deadline())
+                .unwrap_err();
+            server.join().unwrap();
+            assert_eq!(sign_in.code, "AUTH_REJECTED");
+            assert_eq!(cleanup.code, "AUTH_REJECTED");
+            for text in [sign_in.message.clone(), cleanup.reason()] {
+                assert!(text.contains(&format!("HTTP {status}")), "{text}");
+                assert_eq!(text.contains("region, credentials, and scopes"), refused);
+                assert_eq!(text.contains("did not refuse the credentials"), !refused);
+            }
+            // The same discovery command would be refused: its state or its receipt exists by now.
+            for way_on in [
+                "Try again later",
+                "discovery run with a --state file continues with --resume",
+                "new --receipt path",
+                "any other command again as it is",
+            ] {
+                assert_eq!(sign_in.message.contains(way_on), !refused, "{sign_in:?}");
+            }
         }
     }
 

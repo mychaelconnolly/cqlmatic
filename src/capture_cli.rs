@@ -241,7 +241,10 @@ fn search_on_other_server(hook: &Value, client: Client) -> bool {
 }
 
 const GUARD_EVENT: &str = "PreToolUse";
-const GUARD_FAILURE_NOTICE: &str = "CQLmatic pre-search check failed and did not verify this search. The search was not blocked; do not treat this as a clean check. Run cqlmatic check on the query and cqlmatic env capture --check to inspect the guard.";
+const GUARD_FAILURE_NOTICE: &str = "CQLmatic pre-search check failed and did not verify this search. The search was not blocked; do not treat this as a clean check. Run `cqlmatic check` on the query. To inspect the guard, run `cqlmatic env capture --client CLIENT --server SERVER --check` with the --client, --server and, if set, --state values of this hook's command in the client's hook settings.";
+/// The first sentence is the same in every release. An installed guard can be of another one.
+const GUARD_FAILURE_START: &str =
+    "CQLmatic pre-search check failed and did not verify this search.";
 
 thread_local! {
     static SUPPRESS_GUARD_PANIC_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -355,6 +358,7 @@ fn guard_failure_answer() -> String {
 
 fn listed(diagnostic: &Diagnostic) -> String {
     let message = diagnostic.message.replace(['\r', '\n'], " ");
+    let message = cqlmatic::language::ast::visible(&message);
     match &diagnostic.span {
         Some(span) => format!(
             "- {} at line {}, column {}: {message}",
@@ -454,9 +458,14 @@ fn ascii_json(value: Value) -> String {
 }
 
 pub(crate) fn ascii_text(json: &str) -> String {
+    escaped_text(json, |c| !c.is_ascii())
+}
+
+/// JSON text with a `\u` escape for each character that `escape` selects.
+pub(crate) fn escaped_text(json: &str, escape: impl Fn(char) -> bool) -> String {
     let mut text = String::new();
     for c in json.chars() {
-        if c.is_ascii() {
+        if !escape(c) {
             text.push(c);
         } else {
             for unit in c.encode_utf16(&mut [0; 2]) {
@@ -620,6 +629,38 @@ mod guard_tests {
                 },
             );
             assert_fixed_failure_envelope(reply);
+        }
+    }
+
+    #[test]
+    fn the_failure_notice_names_a_command_that_the_program_takes() {
+        let (_, command) = GUARD_FAILURE_NOTICE.split_once("`cqlmatic env ").unwrap();
+        let (command, advice) = command.split_once('`').unwrap();
+        for option in ["--client", "--server", "--state"] {
+            assert!(advice.contains(option), "{advice}");
+        }
+        // The notice serves every client, so the reader fills in the values.
+        assert!(!GUARD_FAILURE_NOTICE.to_lowercase().contains("claude"));
+        assert!(!GUARD_FAILURE_NOTICE.to_lowercase().contains("codex"));
+        for client in ["claude-code", "codex"] {
+            let words = command.split(' ').map(|word| match word {
+                "CLIENT" => client,
+                "SERVER" => "synthetic-server",
+                word => word,
+            });
+            #[derive(clap::Parser)]
+            struct Capture {
+                #[command(flatten)]
+                args: CaptureArgs,
+            }
+            let parsed = <Capture as clap::Parser>::try_parse_from(words).unwrap();
+            assert!(parsed.args.check);
+        }
+        // The observer has its own copy of the text.
+        let observer = include_str!("../integrations/guard_observer.py").replace("\"\n    \"", "");
+        let (start, rest) = GUARD_FAILURE_NOTICE.split_once(". ").unwrap();
+        for part in [start, rest] {
+            assert!(observer.contains(part), "{part}");
         }
     }
 

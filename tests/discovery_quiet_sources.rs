@@ -514,6 +514,7 @@ fn mixed_and_empty() {
         assert!(saved.get("quiet_source_ids").is_none());
         assert!(dir.saved()["active_pack"].is_null());
         assert_eq!(run.last["diagnostics"][0]["message"], EMPTY_LISTING_REASON);
+        assert_eq!(run.last["source_id"], id("bravo"));
         let brief = call_brief(&dir, json!({"kind":"discovery-step","answers":[]}));
         assert_eq!(
             brief["action"]["diagnostics"][0]["message"],
@@ -1380,7 +1381,7 @@ fn quiet_census_detail() {
     let mut state = census_state(&source);
     scout(
         &mut state,
-        &census_rows(&[("alpha_repo", "big", 100), ("alpha_repo", "small", 7)]),
+        &census_rows(&[("alpha_repo", "big", 100), ("alpha_repo", "od\u{a0}d", 7)]),
         "2025-12-01T00:00:00Z",
         "2025-12-02T00:00:00Z",
     );
@@ -1415,6 +1416,7 @@ fn quiet_census_detail() {
     assert!(text.contains("Zero events for [#repo=\"alpha_repo\" #type=\"alpha_type\"] in 2026-01-01T00:00:00Z/2026-01-02T00:00:00Z"), "{text}");
     assert!(text.contains(inventory::OTHER_CENSUS_TYPES), "{text}");
     assert!(text.contains("#type=\"big\": 100 events"), "{text}");
+    assert!(text.contains(r#"#type="od\u00A0d": 7 events"#), "{text}");
     assert!(
         text.contains(&format!("Optional query over {START}/{END}")),
         "{text}"
