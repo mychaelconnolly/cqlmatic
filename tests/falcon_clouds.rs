@@ -167,18 +167,25 @@ fn cli_aliases_bind_the_same_credential_file_and_save_the_canonical_cloud() {
 #[cfg(unix)]
 #[test]
 fn inventory_scout_displays_all_clouds_and_accepts_their_labels() {
-    let choices = "US-1 / US-2 / US-3 / EU-1 / SA-1 / US-GOV-1 / US-GOV-2";
-    for (name, label, _) in CLOUDS {
+    let choices = "1 US-1 / 2 US-2 / 3 US-3 / 4 EU-1 / 5 SA-1 / 6 US-GOV-1 / 7 US-GOV-2";
+    for (number, (name, label, _)) in (1..).zip(CLOUDS) {
         let profile = cli_support::IsolatedProfile::new(name);
         let state = profile.path().join("map.json");
         let mut command = profile.command();
         command.args(["env", "inventory", "--state"]).arg(&state);
-        let input = format!("{}\n", label.to_ascii_lowercase());
+        // Half of them by name, half by the number shown.
+        let input = if number % 2 == 0 {
+            format!("{}\n", label.to_ascii_lowercase())
+        } else {
+            format!("{number}\n")
+        };
         let (code, text) = terminal_input::play(
             &command,
             &[
                 ("Choose:", "scout\n"),
                 ("Falcon cloud [", "gov1\n"),
+                ("Falcon cloud [", "0\n"),
+                ("Falcon cloud [", "8\n"),
                 ("Falcon cloud [", &input),
                 ("Falcon CID", "00000000000000000000000000000000\n"),
                 ("View for later searches", "team\n"),

@@ -11282,20 +11282,17 @@ fn interactive(
         "pending" | "lookback" => settings_action(&state, choice)?,
         "scout" => {
             use cqlmatic::contracts::{Cloud, EnvironmentId};
-            let labels = Cloud::ALL
-                .iter()
-                .map(|cloud| cloud.label())
-                .collect::<Vec<_>>()
-                .join(" / ");
-            let cloud = prompt_checked(&format!("Falcon cloud [{labels}]"), |answer| {
-                // Keep numeric inputs from the earlier menu tied to their original clouds.
-                match answer.as_str() {
-                    "1" => Ok(Cloud::Us1),
-                    "2" => Ok(Cloud::Us2),
-                    "3" => Ok(Cloud::Eu1),
-                    _ => Cloud::parse_name(&answer)
-                        .ok_or_else(|| fail(&format!("Choose one of {}.", Cloud::names()))),
-                }
+            let choices: Vec<_> = (1..)
+                .zip(Cloud::ALL)
+                .map(|(number, cloud)| format!("{number} {}", cloud.label()))
+                .collect();
+            let choices = choices.join(" / ");
+            let cloud = prompt_checked(&format!("Falcon cloud [{choices}]"), |answer| {
+                let numbered = answer.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+                numbered
+                    .and_then(|index| Cloud::ALL.get(index).copied())
+                    .or_else(|| Cloud::parse_name(&answer))
+                    .ok_or_else(|| fail("Choose a number or a name from the list."))
             })?;
             let tenant = prompt_checked("Falcon CID (32 hex digits, optional -XX)", |answer| {
                 environment::validate_tenant(&answer)?;
