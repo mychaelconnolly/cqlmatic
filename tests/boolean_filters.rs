@@ -60,6 +60,7 @@ fn function_or_is_refused_and_standalone_negation_is_preserved() {
     ] {
         let r = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.into(),
@@ -89,6 +90,7 @@ fn raw_function_calls_cannot_be_joined_with_boolean_operators() {
     ] {
         let result = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.into(),
@@ -123,6 +125,7 @@ fn raw_function_calls_cannot_be_joined_with_boolean_operators() {
     ] {
         let result = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.into(),

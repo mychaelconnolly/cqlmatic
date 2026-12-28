@@ -55,6 +55,7 @@ fn check(sourcetype: Option<&str>) -> Analysis {
     .unwrap();
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: QUERY.into(),

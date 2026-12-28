@@ -93,6 +93,243 @@ impl Drop for Temp {
     }
 }
 
+#[test]
+fn check_binds_parameter_values_across_cli_and_json_requests() {
+    let temp = Temp::new();
+    let query = r#"machine=?{machine="*"} | machine=oak | in(role, values=[?role]) | count()"#;
+    let (code, _, result) = temp.one(&[
+        "check",
+        "--json",
+        "--fail-on-warning",
+        "--param",
+        "machine=oak",
+        "--param",
+        "role=writer | head(0)",
+        "--param",
+        "unused=value",
+        query,
+    ]);
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(result["outcome"], "ready");
+    assert!(result["query"].is_null());
+    let diagnostics = result["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d["code"] == "CQL_UNUSED_PARAMETER"
+                && d["severity"] == "info"
+                && d["message"].as_str().unwrap().contains("unused"))
+    );
+    assert!(diagnostics.iter().all(|d| d["code"] != "CQL_IMPLICIT_TAIL"));
+
+    // A search can replace a default, so only supplied values contradict a filter.
+    let partly_open = r#"machine=?{first="pi"}?second | machine=oak | count()"#;
+    for (values, outcome) in [
+        (&["second=ne"][..], "ready"),
+        (&["second=ne", "first=pi"][..], "needs-fix"),
+    ] {
+        let mut args = vec!["check", "--json"];
+        for value in values {
+            args.extend(["--param", value]);
+        }
+        args.push(partly_open);
+        let (_, _, result) = temp.one(&args);
+        assert_eq!(result["outcome"], outcome, "{values:?}: {result}");
+    }
+
+    let request = json!({"schema_version":1,"id":"bound","query":query,
+        "parameters":{"machine":"pine","role":"writer"}});
+    let input = format!(
+        "{request}\n{}\n",
+        json!({"schema_version":1,"id":"unbound","query":query})
+    );
+    let (_, _, rows) = temp.run_rows(&["check", "--jsonl"], input.as_bytes());
+    assert_eq!(rows[0]["outcome"], "needs-fix", "{rows:?}");
+    assert_eq!(rows[1]["outcome"], "unsupported", "{rows:?}");
+    assert!(
+        rows[1]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "CQL_UNSUPPORTED_PARAMETER"
+                && d["message"].as_str().unwrap().contains("--param"))
+    );
+
+    let path = temp.0.join("check.json");
+    let request = json!({"schema_version":1,"query":r#"key=pre?{piece="bad"}post | key="pre=post" | count()"#,
+        "parameters":{"piece":"="}});
+    fs::write(&path, request.to_string()).unwrap();
+    let (code, _, result) = temp.one(&["check", "--json", "--request", path.to_str().unwrap()]);
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(result["outcome"], "ready");
+
+    let (code, _, result) = temp.one(&["check", "--json", "--param", "n=2", "head(limit=?{n=0})"]);
+    assert_eq!(code, 0, "{result}");
+}
+
+#[test]
+fn supplying_an_outer_parameter_still_requires_its_fallback() {
+    let temp = Temp::new();
+    for query in [
+        "machine=?{machine=?fallback} | machine=oak | count()",
+        "machine := ?{machine=?fallback} | count()",
+    ] {
+        let (_, _, result) = temp.one(&["check", "--json", "--param", "machine=oak", query]);
+        assert_eq!(result["outcome"], "unsupported", "{result}");
+        let diagnostics = result["diagnostics"].as_array().unwrap();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d["code"] == "CQL_UNSUPPORTED_PARAMETER"
+                    && d["message"].as_str().unwrap().contains("fallback")),
+            "{result}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d["code"] != "CQL_UNUSED_PARAMETER"),
+            "{result}"
+        );
+        let (code, _, result) = temp.one(&[
+            "check",
+            "--json",
+            "--param",
+            "machine=oak",
+            "--param",
+            "fallback=pine",
+            query,
+        ]);
+        assert_eq!(code, 0, "{result}");
+    }
+}
+
+#[test]
+fn bare_parameter_names_include_star_and_slash_suffixes() {
+    let temp = Temp::new();
+    for suffix in ["*", "/bin"] {
+        let query = format!("machine=?host{suffix} | machine=oak | count()");
+        let (_, _, result) = temp.one(&["check", "--json", "--param", "host=oak", &query]);
+        assert_eq!(result["outcome"], "unsupported", "{result}");
+        let hint = if suffix == "*" {
+            r#"?"host"*"#
+        } else {
+            r#"?"host""#
+        };
+        assert!(
+            result["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "CQL_UNSUPPORTED_PARAMETER"
+                    && d["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("host{suffix}"))
+                    && d["message"].as_str().unwrap().contains(hint)),
+            "{result}"
+        );
+        let (code, _, result) = temp.one(&[
+            "check",
+            "--json",
+            "--param",
+            &format!("host{suffix}=oak"),
+            &query,
+        ]);
+        assert_eq!(code, 0, "{result}");
+        assert!(
+            result["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|d| d["code"] != "CQL_UNUSED_PARAMETER")
+        );
+    }
+    for (query, binding) in [
+        (r#"machine=?"host"* | count()"#, "host=oak"),
+        (
+            r#"machine=?"host" | machine="oak/bin" | count()"#,
+            "host=oak/bin",
+        ),
+    ] {
+        let (code, _, result) = temp.one(&["check", "--json", "--param", binding, query]);
+        assert_eq!(code, 0, "{result}");
+    }
+    let (_, _, result) = temp.one(&[
+        "check",
+        "--json",
+        "--param",
+        "host=oak",
+        r#"machine=?"host"* | machine=oakwood | count()"#,
+    ]);
+    assert_eq!(result["outcome"], "needs-fix", "{result}");
+    let (_, _, result) = temp.one(&[
+        "check",
+        "--json",
+        "--param",
+        "host=oak",
+        r#"machine=?"host"/bin | count()"#,
+    ]);
+    assert_eq!(result["outcome"], "invalid", "{result}");
+    for name in [
+        "n*", "n/bin", "n%2", "n&x", "n^x", "n~x", r"n\z", "n😀", "n\u{301}",
+    ] {
+        let (code, _, result) = temp.one(&[
+            "check",
+            "--json",
+            "--param",
+            &format!("{name}=2"),
+            &format!("head(?{name})"),
+        ]);
+        assert_eq!(code, 0, "{result}");
+    }
+}
+
+#[test]
+fn binding_text_preserves_parameter_positions_and_literal_question_marks() {
+    let temp = Temp::new();
+    let query = r#"?"search word" | key="?literal" | head(limit=0) // ?comment"#;
+    let start = query.find("head(").unwrap();
+    let (_, _, result) = temp.one(&[
+        "check",
+        "--json",
+        "--param",
+        "search word=true",
+        "--param",
+        "literal=oak",
+        "--param",
+        "comment=pine",
+        query,
+    ]);
+    let diagnostics = result["diagnostics"].as_array().unwrap();
+    let unused = diagnostics
+        .iter()
+        .filter(|d| d["code"] == "CQL_UNUSED_PARAMETER")
+        .map(|d| d["message"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(unused.len(), 2, "{result}");
+    for name in ["literal", "comment"] {
+        assert!(
+            unused.iter().any(|message| message.contains(name)),
+            "{result}"
+        );
+    }
+    let problem = diagnostics
+        .iter()
+        .find(|d| d["severity"] == "error")
+        .unwrap();
+    assert_eq!(problem["span"]["start"], start, "{result}");
+    assert_eq!(problem["span"]["end"], start + "head(limit=0)".len());
+
+    let (code, _, result) = temp.one(&[
+        "check",
+        "--json",
+        "--param",
+        "piece=",
+        r#"key=pre?{piece="bad"}post | key=prepost | count()"#,
+    ]);
+    assert_eq!(code, 0, "{result}");
+}
+
 fn private_dir(path: &Path) {
     fs::create_dir_all(path).unwrap();
     #[cfg(unix)]

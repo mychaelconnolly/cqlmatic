@@ -191,6 +191,7 @@ fn check(
         after_aggregate: false,
         late_text: None,
         ordered_input: false,
+        unknown_rows: false,
         aggregate_parents: vec![],
         enclosed_queries: 0,
         stored_input: true,
@@ -220,10 +221,12 @@ fn check(
         &mut state,
     );
     if !checker.unused_tables.is_empty()
-        && !checker
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.code == "CQL_UNSUPPORTED_FUNCTION")
+        && !checker.diagnostics.iter().any(|diagnostic| {
+            matches!(
+                diagnostic.code.as_str(),
+                "CQL_UNSUPPORTED_FUNCTION" | "CQL_UNSUPPORTED_SYNTAX"
+            )
+        })
     {
         for table in std::mem::take(&mut checker.unused_tables) {
             checker.emit(
@@ -556,6 +559,7 @@ struct PipelineState {
     synthetic: bool,
     replaced: bool,
     ordered: bool,
+    unknown_rows: bool,
     narrowed: bool,
     projected: Option<BTreeSet<String>>,
     projected_origin: ProjectionOrigin,
@@ -581,6 +585,7 @@ impl PipelineState {
         merged.timestamp_written = branches.iter().any(|b| b.timestamp_written);
         merged.replaced = branches.iter().any(|b| b.replaced);
         merged.ordered = branches.iter().all(|b| b.ordered);
+        merged.unknown_rows = branches.iter().any(|b| b.unknown_rows);
         merged.narrowed = branches.iter().all(|b| b.narrowed);
         merged.projected_origin = if branches
             .iter()
@@ -685,6 +690,7 @@ struct Checker<'a> {
     /// aggregate takes it.
     late_text: Option<String>,
     ordered_input: bool,
+    unknown_rows: bool,
     aggregate_parents: Vec<&'static str>,
     enclosed_queries: usize,
     stored_input: bool,
@@ -1229,6 +1235,7 @@ impl Checker<'_> {
         PipelineState {
             narrowed: self.narrowed,
             after_aggregate: self.after_aggregate,
+            unknown_rows: self.unknown_rows,
             projected: self.projected_input.clone(),
             projected_origin: self.projected_origin_input,
             removed: self.removed_input.clone(),
@@ -1320,6 +1327,7 @@ impl Checker<'_> {
             self.ordered_input,
             self.stored_input,
             self.synthetic_input,
+            self.unknown_rows,
         );
         let enclosing_after_aggregate = self.after_aggregate;
         let enclosing_timestamp_written = self.timestamp_written;
@@ -1339,6 +1347,7 @@ impl Checker<'_> {
             mut synthetic,
             mut replaced,
             mut ordered,
+            mut unknown_rows,
             mut narrowed,
             mut projected,
             mut projected_origin,
@@ -1378,6 +1387,7 @@ impl Checker<'_> {
             self.late_text = Some(String::new());
             for (_, advice) in p.advisories.iter().filter(|(stage, _)| *stage == index) {
                 if after_aggregate
+                    && !unknown_rows
                     && matches!(
                         advice.code,
                         "CQL_BARE_FUNCTION_NAME"
@@ -1474,8 +1484,9 @@ impl Checker<'_> {
             self.removed_input = removed.clone();
             self.narrowed = narrowed;
             self.aggregate_input = aggregated;
-            self.after_aggregate = after_aggregate;
+            self.after_aggregate = after_aggregate && !unknown_rows;
             self.ordered_input = ordered;
+            self.unknown_rows = unknown_rows;
             self.stored_input = !synthetic && !replaced;
             self.synthetic_input = synthetic;
             self.timestamp_written = timestamp_written;
@@ -1591,7 +1602,7 @@ impl Checker<'_> {
                     {
                         probe.foreign.set(true);
                     }
-                    if !after_aggregate {
+                    if !after_aggregate && !unknown_rows {
                         self.check_or_free_text(f);
                     }
                     self.check_empty_negations(f, &present, &filter_facts);
@@ -1748,15 +1759,6 @@ impl Checker<'_> {
                 Step::Case(branches) => {
                     let first_case = !std::mem::replace(&mut seen_case, true);
                     self.check_branch_order(branches.iter().map(retains_every_row), Some(branches));
-                    if !branches.iter().any(retains_every_row)
-                        && branches.iter().any(sets_fields)
-                        && !(self.nesting == 1
-                            && own_stages
-                            && first_case
-                            && branches.iter().all(source_dispatch))
-                    {
-                        self.emit("CQL_CASE_NO_DEFAULT", "case block has no catch-all (*) branch and drops events that match no clause. Add a '*' branch if unmatched events should be kept.", None, true);
-                    }
                     let merged = self.branches(
                         branches.iter().map(|p| (p, BTreeSet::new())).collect(),
                         context,
@@ -1768,6 +1770,7 @@ impl Checker<'_> {
                             synthetic,
                             replaced,
                             ordered,
+                            unknown_rows,
                             narrowed,
                             projected: projected.clone(),
                             projected_origin,
@@ -1778,11 +1781,22 @@ impl Checker<'_> {
                             ..PipelineState::default()
                         },
                     );
+                    if !merged.unknown_rows
+                        && !branches.iter().any(retains_every_row)
+                        && branches.iter().any(sets_fields)
+                        && !(self.nesting == 1
+                            && own_stages
+                            && first_case
+                            && branches.iter().all(source_dispatch))
+                    {
+                        self.emit("CQL_CASE_NO_DEFAULT", "case block has no catch-all (*) branch and drops events that match no clause. Add a '*' branch if unmatched events should be kept.", None, true);
+                    }
                     aggregated = merged.aggregated;
                     after_aggregate = merged.after_aggregate;
                     synthetic = merged.synthetic;
                     replaced = merged.replaced;
                     ordered = merged.ordered;
+                    unknown_rows = merged.unknown_rows;
                     narrowed = merged.narrowed;
                     projected = merged.projected;
                     projected_origin = merged.projected_origin;
@@ -1798,16 +1812,14 @@ impl Checker<'_> {
                     }) {
                         self.check_branch_order(arms.iter().map(catch_all_arm), None);
                     }
-                    if !arms.iter().any(catch_all_arm) && arms.iter().any(|(_, p)| sets_fields(p)) {
-                        self.emit("CQL_CASE_NO_DEFAULT", "match block has no catch-all (*) arm and drops events that match no arm. Add a '*' arm if unmatched events should be kept.", None, true);
-                    }
                     let previous = std::mem::take(&mut self.fields);
                     if arms.iter().any(|(pattern, _)| {
                         !matches!(pattern, Pattern::Any | Pattern::Predicate { .. })
                     }) {
                         self.field(field);
                     }
-                    if !narrowed
+                    if !unknown_rows
+                        && !narrowed
                         && field == "@rawstring"
                         && arms.iter().any(|(pattern, _)| costly_raw_pattern(pattern))
                     {
@@ -1862,6 +1874,7 @@ impl Checker<'_> {
                             synthetic,
                             replaced,
                             ordered,
+                            unknown_rows,
                             narrowed,
                             projected: projected.clone(),
                             projected_origin,
@@ -1872,11 +1885,18 @@ impl Checker<'_> {
                             ..PipelineState::default()
                         },
                     );
+                    if !merged.unknown_rows
+                        && !arms.iter().any(catch_all_arm)
+                        && arms.iter().any(|(_, p)| sets_fields(p))
+                    {
+                        self.emit("CQL_CASE_NO_DEFAULT", "match block has no catch-all (*) arm and drops events that match no arm. Add a '*' arm if unmatched events should be kept.", None, true);
+                    }
                     aggregated = merged.aggregated;
                     after_aggregate = merged.after_aggregate;
                     synthetic = merged.synthetic;
                     replaced = merged.replaced;
                     ordered = merged.ordered;
+                    unknown_rows = merged.unknown_rows;
                     narrowed = merged.narrowed;
                     projected = merged.projected;
                     projected_origin = merged.projected_origin;
@@ -1910,12 +1930,32 @@ impl Checker<'_> {
                 Step::Call(c) => {
                     let Some(spec) = catalog::function(&c.name) else {
                         lower = None;
-                        self.unsupported(
-                            "CQL_UNSUPPORTED_FUNCTION",
-                            self.unknown_function(c, false),
-                            Some(c),
-                            false,
-                        );
+                        if c.is_saved_query() {
+                            self.saved_query_step(c);
+                            self.dynamic_table_name = true;
+                        } else {
+                            self.unsupported(
+                                "CQL_UNSUPPORTED_FUNCTION",
+                                self.unknown_function(c, false),
+                                Some(c),
+                                false,
+                            );
+                        }
+                        unknown_rows = true;
+                        order = None;
+                        has_input = false;
+                        aggregated = false;
+                        after_aggregate = false;
+                        synthetic = false;
+                        replaced = false;
+                        ordered = false;
+                        narrowed = false;
+                        timestamp_written = false;
+                        projected = None;
+                        projected_origin = ProjectionOrigin::Projected;
+                        removed.clear();
+                        present.clear();
+                        self.times.write_unknown("");
                         continue;
                     };
                     if spec.effect == Effect::Definition
@@ -1926,7 +1966,8 @@ impl Checker<'_> {
                     }
                     let previous = std::mem::take(&mut self.fields);
                     let preamble = self.nesting == 1 && !has_input && self.definitions == 0;
-                    let has_original_time = !state.aggregated
+                    let has_original_time = !unknown_rows
+                        && !state.aggregated
                         && !replaced
                         && !timestamp_written
                         && !removed.contains("@timestamp")
@@ -2056,6 +2097,7 @@ impl Checker<'_> {
                         }
                     }
                     if own_stages
+                        && !unknown_rows
                         && matches!(spec.name, "sort" | "table" | "top")
                         && let Some(resolved) = catalog::resolve(c)
                         && !resolved.arguments.contains_key("limit")
@@ -2185,6 +2227,7 @@ impl Checker<'_> {
                                 synthetic,
                                 replaced,
                                 ordered,
+                                unknown_rows,
                                 narrowed,
                                 projected: projected.clone(),
                                 projected_origin,
@@ -2210,6 +2253,7 @@ impl Checker<'_> {
                         }
                         synthetic = c.name.eq_ignore_ascii_case("createEvents");
                         replaced = true;
+                        unknown_rows = false;
                         timestamp_written = false;
                         self.times = TimeFields::default();
                         aggregated = false;
@@ -2616,6 +2660,7 @@ impl Checker<'_> {
                     }
                     if matches!(effect, Effect::Aggregate | Effect::Correlation) {
                         aggregated = true;
+                        unknown_rows = false;
                         if !matches!(
                             name.as_str(),
                             "accumulate"
@@ -2740,6 +2785,7 @@ impl Checker<'_> {
             self.ordered_input,
             self.stored_input,
             self.synthetic_input,
+            self.unknown_rows,
         ) = enclosing_input;
         self.after_aggregate = enclosing_after_aggregate;
         self.timestamp_written = enclosing_timestamp_written;
@@ -2761,6 +2807,7 @@ impl Checker<'_> {
             synthetic,
             replaced,
             ordered,
+            unknown_rows,
             narrowed,
             projected,
             projected_origin,
@@ -2961,11 +3008,12 @@ impl Checker<'_> {
         }
     }
     fn unchanged_millisecond_field(&self, field: &str) -> bool {
-        match field {
-            "@timestamp" => !self.timestamp_written,
-            "@ingesttimestamp" => self.stored_input && !self.times.changed.contains(field),
-            _ => false,
-        }
+        !self.unknown_rows
+            && match field {
+                "@timestamp" => !self.timestamp_written,
+                "@ingesttimestamp" => self.stored_input && !self.times.changed.contains(field),
+                _ => false,
+            }
     }
 
     fn sensor_time(&self, field: &str) -> Option<SensorTime> {
@@ -3221,7 +3269,8 @@ impl Checker<'_> {
         alternatives: Option<(&[Filter], bool)>,
         rewritten: bool,
     ) {
-        if !self.narrowed
+        if !self.unknown_rows
+            && !self.narrowed
             && match f {
                 Filter::Compare { field, value, .. } => {
                     field == "@rawstring" && costly_raw_pattern(value)
@@ -3518,15 +3567,48 @@ impl Checker<'_> {
     }
     fn unsupported_parameter(&mut self, name: &str, text_filter: bool) {
         self.opaque_reads = true;
-        let name = parameter_name(name);
-        let message = if text_filter {
-            format!("Give the parameter a value to check the query, such as ?{{{name}=\"*\"}}.")
+        let rendered = parameter_name(name);
+        let mut message = if text_filter {
+            format!("Give the parameter a value to check the query, such as ?{{{rendered}=\"*\"}}.")
         } else {
             format!(
-                "Use ?{{{name}=VALUE}} to supply the parameter and replace VALUE with a value that fits here."
+                "Use ?{{{rendered}=VALUE}} to supply the parameter and replace VALUE with a value that fits here."
             )
         };
+        if rendered == name
+            && let Some(index) = name.find(['*', '/'])
+        {
+            let (prefix, suffix) = name.split_at(index);
+            let prefix = if prefix.is_empty() { "name" } else { prefix };
+            if suffix.starts_with('/') {
+                message.push_str(&format!(
+                    " The slash is part of the bare parameter name. To use the shorter name, write ?{} and supply the complete path as its value.",
+                    quote(prefix),
+                ));
+            } else {
+                message.push_str(&format!(
+                    " The star is part of the bare parameter name. To put it after the parameter reference, write ?{}{suffix}.",
+                    quote(prefix),
+                ));
+            }
+        }
         self.unsupported("CQL_UNSUPPORTED_PARAMETER", message, None, false);
+    }
+    fn saved_query_step(&mut self, call: &Call) {
+        self.unsupported(
+            "CQL_UNSUPPORTED_SYNTAX",
+            "The checker did not read this saved query. It checks later stages without assuming what the saved query returns.",
+            Some(call),
+            false,
+        );
+        if call.args.iter().any(|argument| argument.name.is_none()) {
+            self.emit(
+                "CQL_ARGUMENT_REQUIRED",
+                "Name each saved-query argument, as in field=example.",
+                Some(call),
+                false,
+            );
+        }
     }
     fn value(&mut self, v: &Value, tables: &mut BTreeSet<String>) {
         match v {
@@ -3546,7 +3628,7 @@ impl Checker<'_> {
                 self.value(right, tables);
             }
             Value::Unary { value, .. } => self.value(value, tables),
-            Value::Parameter(name) => self.unsupported_parameter(name, false),
+            Value::Parameter(parameter) => self.unsupported_parameter(&parameter.name, false),
             _ => {}
         }
     }
@@ -4233,7 +4315,10 @@ impl Checker<'_> {
         }
         if spec.name == "reverseDns"
             && (self.nesting != 1
-                || (!self.aggregate_input && !self.synthetic_input && legacy.is_none())
+                || (!self.unknown_rows
+                    && !self.aggregate_input
+                    && !self.synthetic_input
+                    && legacy.is_none())
                 || !self.aggregate_parents.is_empty())
         {
             self.emit(
@@ -4406,7 +4491,7 @@ impl Checker<'_> {
                 );
             }
         }
-        if spec.name == "neighbor" && !neighbor_shown {
+        if spec.name == "neighbor" && !neighbor_shown && !self.unknown_rows {
             if !self.aggregate_input && !self.synthetic_input {
                 let message = self
                     .advises
@@ -4426,7 +4511,7 @@ impl Checker<'_> {
                 self.emit("CQL_NEIGHBOR_UNORDERED", message, Some(c), true);
             }
         }
-        if spec.name == "appendAggregation" && !self.after_aggregate {
+        if spec.name == "appendAggregation" && !self.after_aggregate && !self.unknown_rows {
             self.emit(
                 "CQL_SEQUENCE_PLACEMENT",
                 "appendAggregation adds rows to a result. Use it after head(), groupBy() or another aggregate.",
@@ -4435,6 +4520,7 @@ impl Checker<'_> {
             );
         }
         if !borrowed_shown
+            && !self.unknown_rows
             && matches!(
                 spec.name,
                 "accumulate" | "slidingWindow" | "slidingTimeWindow" | "partition"
@@ -4464,7 +4550,7 @@ impl Checker<'_> {
                 self.emit("CQL_SEQUENCE_ORDER", message, Some(c), true);
             }
         }
-        if spec.name == "statistics:holtWinters" {
+        if spec.name == "statistics:holtWinters" && !self.unknown_rows {
             if !self.aggregate_input {
                 self.emit(
                     "CQL_SEQUENCE_PLACEMENT",
@@ -4680,7 +4766,8 @@ impl Checker<'_> {
                 }
             }
         }
-        if !self.narrowed
+        if !self.unknown_rows
+            && !self.narrowed
             && matches!(spec.name, "regex" | "wildcard")
             && raw_scan_field(spec.name, &args)
         {
@@ -6607,7 +6694,7 @@ impl Checker<'_> {
             equated.extend(catalog::fields(globals));
         }
         let mut graph: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        let mut has_conditional_link = false;
+        let mut unresolved_links = false;
         if matches!(args.get("globalConstraints"), Some(Value::Array(fields)) if fields.is_empty())
         {
             self.emit(
@@ -6833,7 +6920,7 @@ impl Checker<'_> {
             let links = catalog::correlation_links(pipeline);
             for (field, target, nested) in links {
                 if nested {
-                    has_conditional_link |= !aggregation;
+                    unresolved_links |= !aggregation;
                     self.unsupported("CQL_UNSUPPORTED_LINK_CONTEXT","Place links directly in the named query pipeline; conditional link graphs are unsupported.",Some(call),false);
                 }
                 if let Some((other, key)) = target.split_once('.') {
@@ -6866,6 +6953,7 @@ impl Checker<'_> {
             let bindings = std::mem::take(&mut self.bindings);
             let fields = std::mem::take(&mut self.fields);
             let mut state = incoming.clone();
+            let branch_start = self.diagnostics.len();
             self.pipeline_state(
                 pipeline,
                 if aggregation {
@@ -6876,6 +6964,10 @@ impl Checker<'_> {
                 &mut tables.clone(),
                 &mut state,
             );
+            unresolved_links |= !aggregation
+                && self.diagnostics[branch_start..]
+                    .iter()
+                    .any(|d| d.code == "CQL_UNSUPPORTED_SYNTAX");
             self.bindings = bindings;
             self.fields = fields;
             if aggregation && !bounded_single(pipeline, false) {
@@ -6915,7 +7007,7 @@ impl Checker<'_> {
             }
         }
         if names.len() > 1
-            && !has_conditional_link
+            && !unresolved_links
             && args
                 .get("globalConstraints")
                 .is_none_or(|value| !has_parameter(value) && catalog::fields(value).is_empty())
@@ -6983,6 +7075,7 @@ impl Checker<'_> {
         let mut state = PipelineState {
             narrowed: self.narrowed,
             after_aggregate: self.after_aggregate,
+            unknown_rows: self.unknown_rows,
             ..PipelineState::default()
         };
         self.enclosed_queries += 1;
@@ -7131,6 +7224,7 @@ impl Checker<'_> {
                     after_aggregate: self.after_aggregate,
                     synthetic: self.synthetic_input,
                     ordered: self.ordered_input,
+                    unknown_rows: self.unknown_rows,
                     replaced: !self.stored_input,
                     narrowed: self.narrowed,
                     projected: self.projected_input.clone(),
@@ -7148,7 +7242,7 @@ impl Checker<'_> {
                     &mut tables.clone(),
                     &mut state,
                 );
-                if !pipeline_aggregates(pipeline, false) {
+                if !state.unknown_rows && !pipeline_aggregates(pipeline, false) {
                     self.emit(
                         "CQL_AGGREGATE_REQUIRED",
                         "A composite aggregate pipeline must aggregate its input.",
@@ -8165,6 +8259,7 @@ struct LiveFields {
     removed: BTreeSet<String>,
     removed_prefixes: BTreeSet<String>,
     projected: Option<BTreeSet<String>>,
+    opaque: bool,
 }
 
 impl LiveFields {
@@ -8252,6 +8347,7 @@ impl LiveFields {
             return Self::default();
         };
         for branch in iter {
+            merged.opaque |= branch.opaque;
             merged.written.extend(branch.written);
             merged.removed.retain(|f| branch.removed.contains(f));
             merged
@@ -8292,12 +8388,16 @@ impl<'a> LiteralScan<'a> {
     }
 
     fn query(&mut self, pipeline: &'a Pipeline) {
-        self.reads_by_query.push(BTreeSet::new());
-        let query = self.reads_by_query.len() - 1;
+        let query = self.segment();
         self.pipeline(pipeline, query, &mut LiveFields::default());
     }
 
-    fn pipeline(&mut self, pipeline: &'a Pipeline, query: usize, live: &mut LiveFields) {
+    fn segment(&mut self) -> usize {
+        self.reads_by_query.push(BTreeSet::new());
+        self.reads_by_query.len() - 1
+    }
+
+    fn pipeline(&mut self, pipeline: &'a Pipeline, mut query: usize, live: &mut LiveFields) {
         let mut events: Vec<&str> = vec![];
         for step in &pipeline.steps {
             match step {
@@ -8474,6 +8574,9 @@ impl<'a> LiteralScan<'a> {
                         }
                     } else {
                         events.clear();
+                        live.reset_unknown();
+                        live.opaque = true;
+                        query = self.segment();
                     }
                 }
                 Step::Case(branches) => {
@@ -8487,6 +8590,9 @@ impl<'a> LiteralScan<'a> {
                             outcomes.push(local);
                         }
                         *live = LiveFields::merge(outcomes);
+                        if live.opaque {
+                            query = self.segment();
+                        }
                     }
                 }
                 Step::Match { field, arms } => {
@@ -8508,6 +8614,9 @@ impl<'a> LiteralScan<'a> {
                             outcomes.push(local);
                         }
                         *live = LiveFields::merge(outcomes);
+                        if live.opaque {
+                            query = self.segment();
+                        }
                     }
                 }
                 Step::Link { field, .. } => {

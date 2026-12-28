@@ -370,6 +370,7 @@ fn post_aggregate_text_keeps_the_free_text_error() {
 fn check(query: &str) -> Analysis {
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),

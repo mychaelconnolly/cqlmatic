@@ -988,6 +988,7 @@ fn check_analysis_matches_between_strict_and_lenient_across_320_queries_medium_p
     for query in &queries {
         let lenient = app::check_with_evidence(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.clone(),
@@ -1008,6 +1009,7 @@ fn check_analysis_matches_between_strict_and_lenient_across_320_queries_medium_p
 
         let strict = app::check_with_evidence(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.clone(),
@@ -1099,6 +1101,7 @@ fn profile_and_parity_large_maps() {
     let t4 = Instant::now();
     let _res = app::check_with_evidence(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: sample_query.into(),
@@ -1138,6 +1141,7 @@ fn profile_and_parity_large_maps() {
         for (idx, q) in queries.iter().enumerate() {
             let strict_mode = idx % 4 == 0;
             let request = || CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: q.clone(),
@@ -1246,6 +1250,7 @@ fn large_guard_pack_matches_full_validation_and_rejects_invalid_records() {
         let guard = GuardPack::decode(input).unwrap();
         for (i, query) in synthetic_queries(30).into_iter().take(6).enumerate() {
             let request = || CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.clone(),

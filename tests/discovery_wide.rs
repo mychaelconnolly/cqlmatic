@@ -1157,6 +1157,7 @@ fn native_relay_replay_merge_import_check_and_admission_bounds() {
     };
     let ok_measured = app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: "#repo = \"wide\" | z_out_val = \"sample-v1\" | count()".into(),
@@ -1173,6 +1174,7 @@ fn native_relay_replay_merge_import_check_and_admission_bounds() {
 
     let unmeasured_doc = app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: "#repo = \"wide\" | f_03999 = \"x\" | count()".into(),

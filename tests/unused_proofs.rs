@@ -86,6 +86,7 @@ fn ids(repo: &str, day: u32, kinds: &[&str]) -> BTreeSet<String> {
 
 fn codes(pack: &Pack, query: &str) -> BTreeSet<String> {
     let request = CheckRequest {
+        parameters: Default::default(),
         schema_version: 1,
         id: None,
         query: query.into(),

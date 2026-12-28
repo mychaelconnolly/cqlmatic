@@ -431,6 +431,7 @@ fn discovery_declares_a_field_while_keeping_the_maps_newer_zero() {
     let check = |pack: &Pack, require_observed| {
         app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: "#repo=synthetic_repo | user=*".into(),

@@ -184,6 +184,13 @@ struct CheckArgs {
     file: Option<PathBuf>,
     #[arg(long, value_name = "FILE", help = "Read a full v1 CheckRequest JSON")]
     request: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "NAME=VALUE",
+        conflicts_with_all = ["request", "jsonl"],
+        help = "Supply a text value for a query parameter. Repeat for each name."
+    )]
+    param: Vec<String>,
 }
 #[derive(Args)]
 struct AssessArgs {
@@ -1318,11 +1325,14 @@ fn analyze_check(mut request: CheckRequest, common: &Common, pack: Option<&Pack>
     let explicit_view = base_context.environment.as_ref().map(|e| e.view.as_str());
     // One lookup for the whole check, so a switch in the meantime cannot mix two inventories.
     let found = find_inventory(common.inventory_state.as_deref());
+    // A query-text record cannot identify which values this check used.
+    let use_query_history = request.parameters.is_empty();
     let mut capture_wait = capture_cli::feedback::wait_before_check(
         found
             .as_ref()
             .ok()
             .and_then(Option::as_ref)
+            .filter(|_| use_query_history)
             .map(|selected| selected.path.as_path()),
         &query,
         explicit_view,
@@ -1333,6 +1343,7 @@ fn analyze_check(mut request: CheckRequest, common: &Common, pack: Option<&Pack>
             id: request.id.clone(),
             query: query.clone(),
             context: base.clone(),
+            parameters: request.parameters.clone(),
         };
         let read = match &found {
             Ok(Some(selected)) => {
@@ -1385,7 +1396,7 @@ fn analyze_check(mut request: CheckRequest, common: &Common, pack: Option<&Pack>
             result = reloaded_result;
         }
     }
-    let save_hints = !capture_wait.timed_out;
+    let save_hints = use_query_history && !capture_wait.timed_out;
     let mut result = inventory_result(
         result,
         quick.as_ref(),
@@ -1396,7 +1407,7 @@ fn analyze_check(mut request: CheckRequest, common: &Common, pack: Option<&Pack>
         notice,
         save_hints.then(|| query.clone()),
     );
-    if let Some(quick) = quick.as_ref() {
+    if use_query_history && let Some(quick) = quick.as_ref() {
         capture_cli::feedback::record_check_acceptance(
             &quick.selected.path,
             &quick.state,
@@ -1516,6 +1527,7 @@ pub(crate) fn guard_check(
         id: None,
         query,
         context: Context::default(),
+        parameters: BTreeMap::new(),
     };
     let (quick, fallback_state, map_unavailable) = match state {
         Some(path) => load_guard_inventory(path, repository, &mut request.context),
@@ -1716,6 +1728,24 @@ fn check(args: CheckArgs) -> Result<i32, Diagnostic> {
             id: None,
             query,
             context: Context::default(),
+            parameters: {
+                let mut parameters = BTreeMap::new();
+                for pair in args.param {
+                    let Some((name, value)) = pair.split_once('=') else {
+                        return Err(input_error("Pass --param NAME=VALUE."));
+                    };
+                    if name.is_empty() {
+                        return Err(input_error("Pass a nonempty name in --param NAME=VALUE."));
+                    }
+                    if parameters
+                        .insert(name.to_owned(), value.to_owned())
+                        .is_some()
+                    {
+                        return Err(input_error("Pass --param only once for each name."));
+                    }
+                }
+                parameters
+            },
         }
     };
     let analysis = analyze_check(request, &args.common, p.as_ref());

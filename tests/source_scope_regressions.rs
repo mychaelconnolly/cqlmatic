@@ -73,6 +73,7 @@ fn context() -> Context {
 fn check(query: &str, pack: &Pack) -> Analysis {
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),
@@ -310,6 +311,7 @@ const EVENT_FILTERS: [&str; 24] = [
 fn check_ordinary(query: &str, pack: &Pack, saved: &[QueryObservation]) -> Analysis {
     let result = app::check_with_evidence(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),
@@ -471,6 +473,7 @@ fn a_source_that_every_branch_repeats_counts_as_written_once() {
                     let filter = filter.replace("E!=", "#event_simpleName!=");
                     let result = app::check_with_evidence(
                         CheckRequest {
+                            parameters: Default::default(),
                             schema_version: 1,
                             id: None,
                             query: format!("{filter} | {read}=* | count()"),
@@ -810,6 +813,7 @@ fn pack_evidence<'a>(primary: &'a Pack, active: Option<&'a Pack>) -> app::Ground
 fn check_with_packs(query: &str, primary: &Pack, active: Option<&Pack>) -> Analysis {
     app::check_with_evidence(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),
@@ -1480,6 +1484,7 @@ fn partial_array_measurement_requires_opt_in() {
         let pack = pack(data);
         for accept_partial_coverage in [false, true] {
             let request = CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: "#repo=scope_example | split(items)".into(),
@@ -1702,6 +1707,7 @@ fn disjoint_membership_keeps_lenient_basis_and_warning_exit() {
     let pack = pack(family_data("Process"));
     for (extra, unmapped) in [("", false), (" | absent=*", true)] {
         let req = CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: format!(
@@ -1838,6 +1844,7 @@ fn membership_selects_only_saved_rows_from_an_admitted_event_family() {
             ] {
                 let result = app::check_with_evidence(
                     CheckRequest {
+                        parameters: Default::default(),
                         schema_version: 1,
                         id: None,
                         query: format!("#repo={REPO} | {tail}"),
@@ -2035,6 +2042,7 @@ fn strict_checks_admit_only_saved_rows_that_could_pass_the_event_filter() {
 fn assert_strict(query: &str, pack: &Pack, saved: &QueryObservation, admitted: bool) -> Analysis {
     let result = app::check_with_evidence(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),

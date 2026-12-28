@@ -73,6 +73,7 @@ fn check(query: &str, require_observed: bool) -> Analysis {
     let pack = pack();
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),
@@ -88,6 +89,7 @@ fn check(query: &str, require_observed: bool) -> Analysis {
 fn check_without_pack(query: &str) -> Analysis {
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),
@@ -363,6 +365,7 @@ fn optional_branches_and_over_limit_captures_are_not_guaranteed_writes_across_co
     ] {
         let result = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.into(),
@@ -395,6 +398,7 @@ fn optional_branches_and_over_limit_captures_are_not_guaranteed_writes_across_co
     ] {
         let result = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.into(),

@@ -68,6 +68,7 @@ fn check(query: &str, pack: &Pack, require_observed: bool) -> Analysis {
         ..Context::default()
     };
     let request = CheckRequest {
+        parameters: Default::default(),
         schema_version: 1,
         id: None,
         query: query.into(),

@@ -8,6 +8,7 @@ use serde_json::json;
 fn check_with(query: &str, pack: Option<&Pack>, require_observed: bool) -> Analysis {
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),
@@ -320,6 +321,7 @@ fn network_and_regex_text_warn_unless_the_map_observed_that_form() {
     environment.view = "another-view".into();
     let result = app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: NETWORK.into(),
@@ -682,6 +684,7 @@ fn checked(code: &str, query: &str) -> Analysis {
                 schema_version: 1,
                 id: None,
                 query: query.into(),
+                parameters: Default::default(),
                 context: Context::default(),
             },
             None,

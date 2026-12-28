@@ -3,6 +3,7 @@ use cqlmatic::{app, contracts::*};
 fn check_with(query: &str, require_observed: bool) -> Analysis {
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),

@@ -6,6 +6,7 @@ use cqlmatic::{
 fn check(query: &str) -> Analysis {
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),
@@ -312,6 +313,7 @@ fn leading_hash_output_names_survive_projection_and_grounding() {
         ready(query);
         let grounded = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.into(),
@@ -577,6 +579,7 @@ fn direct_function_assignment_matches_an_explicit_alias() {
             let query = format!("{input} | {call} | select({output})");
             ready(&query);
             let mut request = CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.clone(),
@@ -764,6 +767,7 @@ fn source_filters_ignore_query_written_selector_names() {
     let grounded = |query: &str, require_observed| {
         app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.into(),
@@ -1237,6 +1241,7 @@ fn negated_scalar_lookup_grounding_matches_the_negated_filter_form() {
             let grounded = |filter: &str| {
                 app::check(
                     CheckRequest {
+                        parameters: Default::default(),
                         schema_version: 1,
                         id: None,
                         query: format!("#repo=example | {filter} | groupBy(user,limit=max)"),
@@ -1336,6 +1341,7 @@ fn scalar_lookup_keys_use_the_input_map() {
     let grounded = |query: &str| {
         app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.into(),

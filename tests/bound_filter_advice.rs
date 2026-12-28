@@ -6,6 +6,7 @@ fn check(query: &str, pack: Option<&Pack>) -> Analysis {
             schema_version: 1,
             id: None,
             query: query.into(),
+            parameters: Default::default(),
             context: Context::default(),
         },
         pack,

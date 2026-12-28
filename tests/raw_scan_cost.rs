@@ -43,6 +43,7 @@ fn raw_regex_and_wildcard_forms_are_noted_without_changing_acceptance() {
         assert_eq!(raw_scan_notes(query), 1, "{query}");
         let result = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.into(),

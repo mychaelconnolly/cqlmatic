@@ -1133,6 +1133,7 @@ fn types(quiet: &inventory::QuietSource) -> Vec<(String, u64)> {
 fn ready(query: &str) {
     let result = app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),

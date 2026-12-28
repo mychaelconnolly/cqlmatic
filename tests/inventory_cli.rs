@@ -6260,6 +6260,7 @@ fn cumulative_pack_covers_multiple_sources_and_declared_field_batches() {
     ] {
         let result = cqlmatic::app::check(
             cqlmatic::contracts::CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: format!("#repo={repo} {field}=*"),
@@ -6343,6 +6344,7 @@ fn native_fieldset_batches_keep_unselected_fields_pending() {
         for name in ["a", "b"] {
             let result = cqlmatic::app::check(
                 cqlmatic::contracts::CheckRequest {
+                    parameters: Default::default(),
                     schema_version: 1,
                     id: None,
                     query: format!("#repo=synthetic {name}=*"),

@@ -159,7 +159,7 @@ pub fn check_guard_with_window<'a>(
     )
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct CheckOptions<'a> {
     prevalidated: Option<&'a [Vec<environment::LegacyField>]>,
     window_ms: Option<u128>,
@@ -185,21 +185,35 @@ fn check_inner(
     }
     result.diagnostics.clear();
     result.interpretation.path = "check".into();
-    match language::parser::parse_with_line_comments(&request.query) {
-        Ok((parsed, line_comments)) => settle(
-            finish(
+    let parsed = if options.prevalidated.is_some() {
+        language::parser::parse_with_line_comments(&request.query)
+            .map(|(pipeline, comments)| (pipeline, comments, Vec::new()))
+    } else {
+        language::parser::parse_for_check(&request.query, &request.parameters)
+    };
+    match parsed {
+        Ok((pipeline, line_comments, notes)) => {
+            let mut result = finish(
                 result,
-                &parsed,
+                &pipeline,
                 &request.query,
                 &request.context,
                 pack,
                 evidence,
                 options,
-            ),
-            &request.query,
-            &line_comments,
-            false,
-        ),
+            );
+            if options.prevalidated.is_none() {
+                for diagnostic in &mut result.diagnostics {
+                    if diagnostic.code == "CQL_UNSUPPORTED_PARAMETER" {
+                        diagnostic
+                            .message
+                            .push_str(" Or pass --param NAME=VALUE to check.");
+                    }
+                }
+            }
+            result.diagnostics.extend(notes);
+            settle(result, &request.query, &line_comments, false)
+        }
         Err(e) => {
             result.outcome = if e.unsupported {
                 Outcome::Unsupported
@@ -4732,6 +4746,15 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                         }
                         _ => {}
                     }
+                } else if crate::catalog::function(&c.name).is_none() {
+                    state = Flow {
+                        tables: std::mem::take(&mut state.tables),
+                        target: state.target,
+                        origin: Origin::External,
+                        uncertain_source: true,
+                        unknown_enrichment: true,
+                        ..Flow::default()
+                    };
                 } else {
                     mark_unknown_output(&mut state);
                 }
@@ -5603,7 +5626,9 @@ fn ground(
         })
         .collect();
     let mut query_observed = false;
-    let own_query = (!takes_parameters(query)).then(|| crate::sha256_hex(query.as_bytes()));
+    let own_query = (!takes_parameters(query)
+        && (!query.contains('$') || language::parser::parse(query).is_ok()))
+    .then(|| crate::sha256_hex(query.as_bytes()));
     let GroundingReads {
         reads,
         comparisons,
@@ -10573,6 +10598,7 @@ mod tests {
     fn accepted_language_is_not_execution_proof() {
         let a = check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: "count()".into(),

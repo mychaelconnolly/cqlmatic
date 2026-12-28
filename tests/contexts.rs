@@ -12,6 +12,7 @@ fn check(query: &str, strict: bool) -> Analysis {
     let pack = historical();
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),

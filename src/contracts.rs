@@ -138,6 +138,11 @@ pub enum Expression {
     Literal {
         value: Scalar,
     },
+    Parameter {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default: Option<String>,
+    },
     Binary {
         left: Box<Expression>,
         operator: Arithmetic,
@@ -599,6 +604,8 @@ pub struct CheckRequest {
     #[serde(default)]
     pub id: Option<String>,
     pub query: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parameters: BTreeMap<String, String>,
     #[serde(default)]
     pub context: Context,
 }

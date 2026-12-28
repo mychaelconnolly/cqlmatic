@@ -83,6 +83,7 @@ fn check(query: &str, data: PackData, strict: bool) -> Analysis {
     let pack = Pack::new(environment, "2026-01-11T00:00:00Z".into(), data).unwrap();
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),

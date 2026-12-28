@@ -31,7 +31,12 @@ pub enum Value {
         op: String,
         value: Box<Value>,
     },
-    Parameter(String),
+    Parameter(Parameter),
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct Parameter {
+    pub name: String,
+    pub default: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Arg {
@@ -221,11 +226,19 @@ pub fn visible(text: &str) -> String {
     out
 }
 pub(super) fn parameter_name_char(c: char) -> bool {
-    c.is_alphanumeric() || "_@#.:-+".contains(c)
+    if c.is_ascii() {
+        c.is_ascii_alphanumeric() || "#%&*+-./:@\\^_~".contains(c)
+    } else {
+        unreadable_character(c).is_none() && !"«»“”„‟".contains(c)
+    }
 }
 
 pub(super) fn parameter_name(name: &str) -> String {
-    if name.chars().all(parameter_name_char) {
+    if !name.is_empty()
+        && !name.starts_with('/')
+        && !name.ends_with("//")
+        && name.chars().all(parameter_name_char)
+    {
         name.to_owned()
     } else {
         quote(name)
@@ -439,7 +452,8 @@ impl Value {
     }
     pub fn text(&self) -> Option<&str> {
         match self {
-            Self::Word(s) | Self::String(s) | Self::Number(s) | Self::Parameter(s) => Some(s),
+            Self::Word(s) | Self::String(s) | Self::Number(s) => Some(s),
+            Self::Parameter(parameter) => Some(&parameter.name),
             Self::ArrayPath { name, .. } => Some(name),
             _ => None,
         }
@@ -450,7 +464,13 @@ impl Value {
             Self::String(s) => quote(s),
             Self::ArrayPath { spelling, .. } => quote(spelling),
             Self::Bool(b) => b.to_string(),
-            Self::Parameter(s) => format!("?{}", parameter_name(s)),
+            Self::Parameter(parameter) => {
+                let name = parameter_name(&parameter.name);
+                match &parameter.default {
+                    Some(default) => format!("?{{{name}={}}}", quote(default)),
+                    None => format!("?{name}"),
+                }
+            }
             Self::Array(xs) => format!(
                 "[{}]",
                 xs.iter().map(Self::render).collect::<Vec<_>>().join(", ")
@@ -491,6 +511,9 @@ impl Call {
     }
     pub fn render(&self) -> String {
         self.render_without_arg(None)
+    }
+    pub(crate) fn is_saved_query(&self) -> bool {
+        self.name.starts_with('$')
     }
     fn render_without_arg(&self, excluded: Option<usize>) -> String {
         format!(

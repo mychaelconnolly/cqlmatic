@@ -6,6 +6,7 @@ fn check(query: &str, strict: bool) -> Analysis {
         serde_json::from_str(include_str!("fixtures/legacy-core-v1-pack.json")).unwrap();
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),
@@ -529,6 +530,7 @@ fn check_links(query: &str) -> Analysis {
             schema_version: 1,
             id: None,
             query: query.into(),
+            parameters: Default::default(),
             context: Context::default(),
         },
         None,

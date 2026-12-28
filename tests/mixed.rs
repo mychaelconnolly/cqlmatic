@@ -6,6 +6,7 @@ fn pack() -> Pack {
 fn check(query: &str, strict: bool) -> Analysis {
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),

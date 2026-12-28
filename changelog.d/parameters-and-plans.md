@@ -1,0 +1,4 @@
+- Check reusable queries with `--param NAME=VALUE` or a JSON request's `parameters` object. Check uses the full name in references such as `?host*` and `?host/bin`, and resolves any parameter used as a fallback before applying an override.
+- Use a typed `parameter` expression to generate a parameter reference with a text default.
+- Check surrounding stages when a pipeline includes a saved-query call. The call remains unsupported, and later checks use facts established after it.
+- Generate leading table declarations before a typed plan's source selectors and filters.

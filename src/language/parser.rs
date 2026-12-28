@@ -1,8 +1,13 @@
 //! Context-sensitive recursive descent: filters deliberately give OR higher precedence.
 use super::ast::*;
 use crate::catalog::{self, ArgumentRole};
-use crate::contracts::{Diagnostic, MAX_DEPTH, MAX_NODES, MAX_QUERY_UTF16};
-use std::ops::Range;
+use crate::contracts::{
+    Diagnostic, MAX_DEPTH, MAX_NODES, MAX_QUERY_UTF16, MAX_REQUEST_BYTES, Severity,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 mod borrowed_filters;
 mod precedence;
@@ -315,17 +320,19 @@ pub fn bare_comparisons<'a>(
     pipeline: &'a Pipeline,
     input: &str,
 ) -> Vec<(&'a Filter, BareComparison)> {
-    let Ok((_, _, comparisons, _)) = parse_all(input) else {
+    let empty = BTreeMap::new();
+    let options = input.contains('$').then_some(&empty);
+    let Ok(parsed) = parse_all(input, options) else {
         return Vec::new();
     };
     let mut nodes = Vec::new();
     comparison_nodes(pipeline, &mut nodes);
-    if nodes.len() != comparisons.len() {
+    if nodes.len() != parsed.comparisons.len() {
         return Vec::new();
     }
     nodes
         .into_iter()
-        .zip(comparisons)
+        .zip(parsed.comparisons)
         .filter_map(|(node, bare)| Some((node, bare?)))
         .collect()
 }
@@ -397,11 +404,11 @@ pub fn parse(input: &str) -> Result<Pipeline> {
 /// Parses `input` and returns the byte ranges of the `//` comments the parser skipped as
 /// trivia, in order. Text inside a string or regex literal is never one of them.
 pub fn parse_with_line_comments(input: &str) -> Result<(Pipeline, Vec<std::ops::Range<usize>>)> {
-    parse_all(input).map(|(pipeline, comments, _, _)| (pipeline, comments))
+    parse_all(input, None).map(|parsed| (parsed.pipeline, parsed.comments))
 }
 
 pub(crate) fn parse_with_parameters(input: &str) -> Result<(Pipeline, bool)> {
-    parse_all(input).map(|(pipeline, _, _, parameters)| (pipeline, parameters))
+    parse_all(input, None).map(|parsed| (parsed.pipeline, parsed.has_parameters))
 }
 
 /// Reparse a call to distinguish a default from literal text in the same argument list.
@@ -412,14 +419,38 @@ pub(super) fn call_without_defaults(input: &str) -> Result<Call> {
     parser.call(name, 0)
 }
 
-type Parsed = (
-    Pipeline,
-    Vec<std::ops::Range<usize>>,
-    Vec<Option<BareComparison>>,
-    bool,
-);
+pub(crate) fn parse_for_check(
+    input: &str,
+    parameters: &BTreeMap<String, String>,
+) -> Result<(Pipeline, Vec<Range<usize>>, Vec<Diagnostic>)> {
+    let parsed = parse_all(input, Some(parameters))?;
+    let notes = parameters
+        .keys()
+        .filter(|name| !parsed.bound.contains(name.as_str()))
+        .map(|name| {
+            let mut note = Diagnostic::warning(
+                "CQL_UNUSED_PARAMETER",
+                format!("The query does not use parameter {}.", quote(name)),
+            );
+            note.severity = Severity::Info;
+            note
+        })
+        .collect();
+    Ok((parsed.pipeline, parsed.comments, notes))
+}
 
-fn parse_all(input: &str) -> Result<Parsed> {
+struct Parsed<'a> {
+    pipeline: Pipeline,
+    comments: Vec<Range<usize>>,
+    comparisons: Vec<Option<BareComparison>>,
+    has_parameters: bool,
+    bound: BTreeSet<&'a str>,
+}
+
+fn parse_all<'a>(
+    input: &'a str,
+    parameters: Option<&'a BTreeMap<String, String>>,
+) -> Result<Parsed<'a>> {
     if input.len() > MAX_QUERY_UTF16
         && input.encode_utf16().take(MAX_QUERY_UTF16 + 1).count() > MAX_QUERY_UTF16
     {
@@ -434,13 +465,13 @@ fn parse_all(input: &str) -> Result<Parsed> {
     if let Some(failure) = unreadable_query_text(input) {
         return Err(failure);
     }
-    let stop = match parse_pipeline(input, false, true) {
+    let stop = match parse_pipeline(input, false, true, parameters) {
         Ok(parsed) => return Ok(parsed),
         Err(stop) => stop,
     };
     // Recognize function composition only when the complete query can be parsed.
     if stop.failure.unsupported {
-        match parse_pipeline(input, true, true) {
+        match parse_pipeline(input, true, true, parameters) {
             Ok(parsed) => return Ok(parsed),
             Err(alternative)
                 if matches!(
@@ -469,10 +500,10 @@ fn parse_all(input: &str) -> Result<Parsed> {
 
 /// Reads a complete query without advice, so that advice can try what it is about to suggest.
 pub(super) fn read_query(input: &str) -> Option<Pipeline> {
-    parse_pipeline(input, false, false)
-        .or_else(|_| parse_pipeline(input, true, false))
+    parse_pipeline(input, false, false, None)
+        .or_else(|_| parse_pipeline(input, true, false, None))
         .ok()
-        .map(|(pipeline, ..)| pipeline)
+        .map(|parsed| parsed.pipeline)
 }
 
 /// The field name at `start` and where it ends.
@@ -513,13 +544,15 @@ fn unreadable_query_text(input: &str) -> Option<Failure> {
     })
 }
 
-fn parse_pipeline(
-    input: &str,
+fn parse_pipeline<'a>(
+    input: &'a str,
     function_composition: bool,
     bound_rewrites: bool,
-) -> std::result::Result<Parsed, Box<Stop>> {
+    parameters: Option<&'a BTreeMap<String, String>>,
+) -> std::result::Result<Parsed<'a>, Box<Stop>> {
     let mut p = Parser::new(input, 0, function_composition);
     p.bound_rewrites = bound_rewrites;
+    p.parameters = parameters;
     let result = match p.query() {
         Ok(result) => result,
         Err(failure) => {
@@ -533,15 +566,17 @@ fn parse_pipeline(
             }));
         }
     };
-    Ok((
-        result,
-        p.comments
+    Ok(Parsed {
+        pipeline: result,
+        comments: p
+            .comments
             .into_iter()
             .filter(|range| input[range.start..].starts_with("//"))
             .collect(),
-        p.comparisons.into_iter().map(|(_, bare)| bare).collect(),
-        !p.parameters.is_empty(),
-    ))
+        comparisons: p.comparisons.into_iter().map(|(_, bare)| bare).collect(),
+        has_parameters: !p.parameter_starts.is_empty(),
+        bound: p.bound.into_iter().map(|(_, name)| name).collect(),
+    })
 }
 
 struct Parser<'a> {
@@ -562,8 +597,11 @@ struct Parser<'a> {
     comparisons: Vec<(usize, Option<BareComparison>)>,
     /// Quoted strings of the stage being parsed, along the committed parse.
     strings: Vec<QuotedString>,
-    parameters: Vec<usize>,
+    parameter_starts: Vec<usize>,
     mask_defaults: bool,
+    parameters: Option<&'a BTreeMap<String, String>>,
+    bound: Vec<(usize, &'a str)>,
+    bound_bytes: usize,
     /// Where the innermost unfinished stage and its filter terms start, and the last complete call.
     stage: usize,
     terms: Vec<usize>,
@@ -648,8 +686,11 @@ impl<'a> Parser<'a> {
             comments: Vec::new(),
             comparisons: Vec::new(),
             strings: Vec::new(),
-            parameters: Vec::new(),
+            parameter_starts: Vec::new(),
             mask_defaults: false,
+            parameters: None,
+            bound: Vec::new(),
+            bound_bytes: 0,
             stage: pos,
             terms: Vec::new(),
             last_call: pos..pos,
@@ -657,7 +698,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     fn query(&mut self) -> Result<Pipeline> {
         let result = self.pipeline(PipelineKind::TopLevel)?;
         if pipeline_depth(&result) > MAX_DEPTH {
@@ -729,21 +770,26 @@ impl Parser<'_> {
         self.comments.retain(|range| range.start < pos);
         self.comparisons.retain(|(start, _)| *start < pos);
         self.strings.retain(|string| string.range.start < pos);
-        self.parameters.retain(|start| *start < pos);
+        self.parameter_starts.retain(|start| *start < pos);
+        while self.bound.last().is_some_and(|(end, _)| *end > pos) {
+            self.bound.pop();
+        }
     }
     fn probe<T>(&mut self, pos: usize, f: impl FnOnce(&mut Self) -> T) -> T {
         let saved_pos = self.pos;
         let saved_comments = self.comments.len();
         let saved_comparisons = self.comparisons.len();
         let saved_strings = self.strings.len();
-        let saved_parameters = self.parameters.len();
+        let saved_parameters = self.parameter_starts.len();
+        let saved_bound = self.bound.len();
         self.pos = pos;
         let out = f(self);
         self.pos = saved_pos;
         self.comments.truncate(saved_comments);
         self.comparisons.truncate(saved_comparisons);
         self.strings.truncate(saved_strings);
-        self.parameters.truncate(saved_parameters);
+        self.parameter_starts.truncate(saved_parameters);
+        self.bound.truncate(saved_bound);
         out
     }
     fn space(&mut self) {
@@ -1226,7 +1272,7 @@ impl Parser<'_> {
             precedence::advise(
                 &steps,
                 &step_ranges,
-                &p.parameters,
+                &p.parameter_starts,
                 std::mem::replace(&mut p.mixed_groups, enclosing_groups),
                 &mut advisories,
             );
@@ -1250,6 +1296,20 @@ impl Parser<'_> {
     fn step(&mut self, after_pipe: bool, suffix: &mut LinkSuffix) -> Result<Option<Step>> {
         self.space();
         let start = self.pos;
+        if self.parameters.is_some()
+            && let Some((end, parenthesis)) = self.saved_call_header()
+        {
+            let name = &self.input[start..end];
+            if !name[1..].trim_start_matches('"').starts_with("parser://") {
+                self.pos = parenthesis;
+                if let Ok(call) = self.call(name.into(), start)
+                    && self.ending()
+                {
+                    return Ok(Some(Step::Call(call)));
+                }
+                self.rewind(start);
+            }
+        }
         if self.keyword("case") && self.eat("{") {
             let mut cases = Vec::new();
             loop {
@@ -1772,7 +1832,7 @@ impl Parser<'_> {
             let filter_end = suffix.filter_end.unwrap_or(self.pos);
             let end = start + self.input[start..filter_end].trim_end().len();
             let range = start..end;
-            let can_rewrite = !has_position(&self.parameters, &range);
+            let can_rewrite = !has_position(&self.parameter_starts, &range);
             self.mixed_groups.insert(
                 xs.as_ptr(),
                 precedence::MixedGroup {
@@ -2201,7 +2261,7 @@ impl Parser<'_> {
                         };
                         let value_start = p.pos;
                         let value = p.comparison_pattern(&name, op)?;
-                        let parameterized = has_position(&p.parameters, &(value_start..p.pos));
+                        let parameterized = p.has_open_parameter(value_start);
                         let borrowed = p.advise_borrowed_comparison(start, &name, op, value_start, &value);
                         if !borrowed {
                             p.advise_split_comparison(&name, &value, value_start);
@@ -2264,7 +2324,7 @@ impl Parser<'_> {
                         field: name.clone(),
                         op: "like".into(),
                         value,
-                        parameterized: has_position(&p.parameters, &(value_start..p.pos)),
+                        parameterized: p.has_open_parameter(value_start),
                     }));
                 }
             }
@@ -2279,11 +2339,12 @@ impl Parser<'_> {
             p.advise_explicit_colon(start);
             let pattern = p.pattern(true)?;
             if !quoted && let Pattern::Text(word) = &pattern
+                && p.input[start..p.pos] == *word
                 && ["and", "or", "not", "like", "in", "match", "case", "true", "false"].contains(&word.to_ascii_lowercase().as_str())
             {
                 return Err(Failure { diagnostic: Diagnostic::error("CQL_RESERVED_WORD", format!("'{word}' is reserved; use the lower-case or upper-case operator spelling where supported, or quote it to search for text.")), unsupported: false });
             }
-            if !quoted && pattern == Pattern::Text("&&".into()) {
+            if !quoted && p.input[start..p.pos] == *"&&" {
                 p.advise("CQL_OPERATOR_TEXT", "&& is searched as text; use and or a space between the terms.", false, Some(start..p.pos));
             }
             if !quoted && let Pattern::Text(word) = &pattern
@@ -2518,30 +2579,56 @@ impl Parser<'_> {
         }
         let bare_start = self.pos;
         let mut text = String::new();
-        let mut has_default = false;
+        let mut has_parameter_value = false;
         while let Some(c) = self.rest().chars().next() {
             if c == '$' {
                 return self.fail("Put values containing $ in double quotes.", false);
             }
             if c == '?' {
-                self.parameters.push(self.pos);
+                self.parameter_starts.push(self.pos);
                 self.pos += 1;
                 if self.rest().starts_with('{') {
                     self.pos += 1;
-                    self.parameter_default_start()?;
+                    let name = self.parameter_default_start()?;
                     let value = self.nested(|p| p.pattern(allow_regex))?;
                     self.expect("}")?;
+                    let binding = self.bound_parameter(&name)?;
                     match value {
-                        Pattern::Text(default) => text.push_str(&default),
-                        Pattern::Parameter(name) => return Ok(Pattern::Parameter(name)),
+                        Pattern::Text(default) => {
+                            text.push_str(binding.unwrap_or(&default));
+                        }
+                        Pattern::Parameter(fallback) => return Ok(Pattern::Parameter(fallback)),
                         _ => {
                             return self.fail("Put the parameter default in double quotes.", false);
                         }
                     }
-                    has_default = true;
-                    continue;
+                } else {
+                    self.space();
+                    let quoted = self.rest().starts_with('"');
+                    let name = self.parameter_name()?;
+                    if self.rest().starts_with('/')
+                        && !self.rest().starts_with("//")
+                        && !self.rest().starts_with("/*")
+                    {
+                        return self.fail(
+                            "Include the complete path in the supplied parameter value.",
+                            false,
+                        );
+                    }
+                    let Some(value) = self.bound_parameter(&name)? else {
+                        return Ok(Pattern::Parameter(name));
+                    };
+                    text.push_str(value);
+                    if quoted {
+                        has_parameter_value = true;
+                        break;
+                    }
                 }
-                return self.parameter_name().map(Pattern::Parameter);
+                has_parameter_value = true;
+                if self.rest().starts_with('/') {
+                    break;
+                }
+                continue;
             }
             if bare_pattern_delimiter(c) {
                 break;
@@ -2558,7 +2645,7 @@ impl Parser<'_> {
             self.pos += c.len_utf8();
             text.push(c);
         }
-        if text.is_empty() && !has_default {
+        if text.is_empty() && !has_parameter_value {
             return self.fail(NO_VALUE, false);
         }
         if self.input[bare_start..self.pos].ends_with("//") {
@@ -2570,8 +2657,15 @@ impl Parser<'_> {
         Ok(Pattern::Text(text))
     }
     fn parameter_name(&mut self) -> Result<String> {
+        self.space();
         if self.rest().starts_with('"') {
             return self.string();
+        }
+        if self.rest().starts_with('/') {
+            return self.fail(
+                "Put a parameter name that starts with '/' in double quotes.",
+                false,
+            );
         }
         let start = self.pos;
         while let Some(c) = self
@@ -2588,11 +2682,17 @@ impl Parser<'_> {
                 false,
             );
         }
-        Ok(self.input[start..self.pos].into())
+        let name = &self.input[start..self.pos];
+        if name.ends_with("//") {
+            return self.fail(
+                "Put a parameter name that ends with '//' in double quotes.",
+                false,
+            );
+        }
+        Ok(name.into())
     }
-    fn parameter_default_start(&mut self) -> Result<()> {
-        self.space();
-        self.parameter_name()?;
+    fn parameter_default_start(&mut self) -> Result<String> {
+        let name = self.parameter_name()?;
         self.expect("=")?;
         self.space();
         if self.rest().starts_with('/') {
@@ -2604,12 +2704,47 @@ impl Parser<'_> {
         if self.rest().starts_with(['[', '{', '(', '!']) {
             return self.fail(PARAMETER_DEFAULT, false);
         }
-        Ok(())
+        Ok(name)
+    }
+    fn bound_parameter(&mut self, name: &str) -> Result<Option<&'a str>> {
+        let Some((name, value)) = self.parameters.and_then(|p| p.get_key_value(name)) else {
+            return Ok(None);
+        };
+        // Count text copied during speculative parses as well as the committed parse.
+        self.bound_bytes = self.bound_bytes.saturating_add(value.len());
+        if self.bound_bytes > MAX_REQUEST_BYTES {
+            return Err(Failure {
+                diagnostic: Diagnostic::unsupported(
+                    "CQL_UNSUPPORTED_BUDGET",
+                    "Parameter text exceeds the checking budget. Supply smaller values.",
+                ),
+                unsupported: true,
+            });
+        }
+        self.bound.push((self.pos, name));
+        Ok(Some(value))
+    }
+    /// Whether the text read since `start` uses a parameter that got no value for this check.
+    fn has_open_parameter(&self, start: usize) -> bool {
+        let written = self.parameter_starts.iter().rev();
+        let supplied = self.bound.iter().rev();
+        written.take_while(|at| **at >= start).count()
+            > supplied.take_while(|(end, _)| *end > start).count()
     }
     fn saved_call(&mut self) -> Result<()> {
         self.space();
+        if self.saved_call_header().is_some() {
+            self.fail(
+                "Saved-query and resource invocations require resolution outside this profile.",
+                true,
+            )
+        } else {
+            Ok(())
+        }
+    }
+    fn saved_call_header(&mut self) -> Option<(usize, usize)> {
         if !self.rest().starts_with('$') {
-            return Ok(());
+            return None;
         }
         let start = self.pos;
         self.pos += 1;
@@ -2625,16 +2760,11 @@ impl Parser<'_> {
             }
             self.pos > name
         };
-        let invocation = named && self.eat("(");
+        let end = self.pos;
+        self.space();
+        let invocation = (named && self.rest().starts_with('(')).then_some((end, self.pos));
         self.rewind(start);
-        if invocation {
-            self.fail(
-                "Saved-query and resource invocations require resolution outside this profile.",
-                true,
-            )
-        } else {
-            Ok(())
-        }
+        invocation
     }
     fn call(&mut self, name: String, start: usize) -> Result<Call> {
         self.nested(|p| {
@@ -3262,9 +3392,10 @@ impl Parser<'_> {
                 p.pos += pattern.len();
                 Value::String(pattern)
             } else if p.eat("?") {
-                p.parameters.push(p.pos - 1);
-                if p.eat("{") {
-                    p.parameter_default_start()?;
+                p.parameter_starts.push(p.pos - 1);
+                if p.rest().starts_with('{') {
+                    p.pos += 1;
+                    let name = p.parameter_default_start()?;
                     let bare = p
                         .rest()
                         .split(bare_pattern_delimiter)
@@ -3275,7 +3406,10 @@ impl Parser<'_> {
                     {
                         match p.nested(|p| p.pattern(true))? {
                             Pattern::Text(text) => Value::String(text),
-                            Pattern::Parameter(name) => Value::Parameter(name),
+                            Pattern::Parameter(name) => Value::Parameter(Parameter {
+                                name,
+                                default: None,
+                            }),
                             _ => {
                                 return p
                                     .fail("Put the parameter default in double quotes.", false);
@@ -3291,13 +3425,25 @@ impl Parser<'_> {
                         value
                     };
                     p.expect("}")?;
-                    if p.mask_defaults {
-                        Value::Parameter(String::new())
-                    } else {
-                        value
+                    match (p.bound_parameter(&name)?, value) {
+                        (Some(text), default) if !matches!(default, Value::Parameter(_)) => {
+                            Value::String(text.into())
+                        }
+                        _ if p.mask_defaults => Value::Parameter(Parameter {
+                            name: String::new(),
+                            default: None,
+                        }),
+                        (_, default) => default,
                     }
                 } else {
-                    Value::Parameter(p.parameter_name()?)
+                    let name = p.parameter_name()?;
+                    match p.bound_parameter(&name)? {
+                        Some(text) => Value::String(text.into()),
+                        None => Value::Parameter(Parameter {
+                            name,
+                            default: None,
+                        }),
+                    }
                 }
             } else if let Some(number) = p.number_atom() {
                 number

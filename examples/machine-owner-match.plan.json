@@ -1,0 +1,47 @@
+{
+  "source": {"event": "SessionOpened"},
+  "steps": [
+    {
+      "op": "call",
+      "function": "defineTable",
+      "args": [
+        {"name": "name", "value": {"kind": "literal", "value": "machineOwners"}},
+        {
+          "name": "query",
+          "value": {
+            "kind": "query",
+            "plan": {
+              "source": {"event": "MachineAssigned"},
+              "steps": [{"op": "select", "fields": ["machine", "owner"]}]
+            }
+          }
+        },
+        {
+          "name": "include",
+          "value": {
+            "kind": "array",
+            "items": [
+              {"kind": "literal", "value": "machine"},
+              {"kind": "literal", "value": "owner"}
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "op": "call",
+      "function": "match",
+      "args": [
+        {"name": "file", "value": {"kind": "literal", "value": "machineOwners"}},
+        {"name": "field", "value": {"kind": "field", "name": "machine"}},
+        {"name": "column", "value": {"kind": "literal", "value": "machine"}},
+        {
+          "name": "include",
+          "value": {"kind": "array", "items": [{"kind": "literal", "value": "owner"}]}
+        },
+        {"name": "strict", "value": {"kind": "literal", "value": true}}
+      ]
+    },
+    {"op": "select", "fields": ["machine", "owner"]}
+  ]
+}

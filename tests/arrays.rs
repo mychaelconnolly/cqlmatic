@@ -31,6 +31,7 @@ fn accepted_outcome(result: &Analysis) -> Outcome {
 fn check(query: &str, strict: bool) -> Analysis {
     app::check(
         CheckRequest {
+            parameters: Default::default(),
             schema_version: 1,
             id: None,
             query: query.into(),
@@ -82,6 +83,7 @@ fn backtick_array_paths_use_the_physical_names_in_the_map() {
                     schema_version: 1,
                     id: None,
                     query: format!("#repo=example | {}", call.replace("ARRAY", array)),
+                    parameters: Default::default(),
                     context: Context {
                         require_observed,
                         ..Context::default()
@@ -801,6 +803,7 @@ fn joins_can_read_fields_kept_by_row_retaining_array_reducers() {
         );
         let result = app::check(
             CheckRequest {
+                parameters: Default::default(),
                 schema_version: 1,
                 id: None,
                 query: query.clone(),
