@@ -20,6 +20,15 @@ fn repair(prefix: &str, borrowed: &str, suffix: &str, expected: &str) -> Result<
     let query = format!("{prefix}{borrowed}{suffix}");
     let result = check(&query);
     let Some((code, form)) = result.diagnostics.iter().find_map(|diagnostic| {
+        // A command repair must apply to the command, including its leading keyword.
+        if borrowed.starts_with("where ")
+            && diagnostic
+                .span
+                .as_ref()
+                .is_none_or(|span| span.start != prefix.len())
+        {
+            return None;
+        }
         let message = &diagnostic.message;
         let (_, form) = message
             .split_once(" Write ")
