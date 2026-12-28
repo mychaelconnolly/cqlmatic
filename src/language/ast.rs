@@ -57,6 +57,7 @@ pub enum Pattern {
     Text(String),
     Regex { pattern: String, flags: String },
     Parameter(String),
+    Predicate { call: Call, negated: bool },
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
@@ -76,10 +77,17 @@ pub enum Step {
         target: String,
     },
 }
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Pipeline {
     pub steps: Vec<Step>,
     pub advisories: Vec<(usize, Advisory)>,
+    pub step_ranges: Vec<std::ops::Range<usize>>,
+}
+
+impl PartialEq for Pipeline {
+    fn eq(&self, other: &Self) -> bool {
+        self.steps == other.steps && self.advisories == other.advisories
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -173,6 +181,17 @@ pub fn quote(s: &str) -> String {
     }
     out.push('"');
     out
+}
+pub(super) fn parameter_name_char(c: char) -> bool {
+    c.is_alphanumeric() || "_@#.:-+".contains(c)
+}
+
+pub(super) fn parameter_name(name: &str) -> String {
+    if name.chars().all(parameter_name_char) {
+        name.to_owned()
+    } else {
+        quote(name)
+    }
 }
 pub fn escape_regex_delimiter(pattern: &str) -> String {
     let mut out = String::new();
@@ -295,7 +314,7 @@ impl Value {
             Self::Word(s) | Self::Number(s) => s.clone(),
             Self::String(s) => quote(s),
             Self::Bool(b) => b.to_string(),
-            Self::Parameter(s) => format!("?{s}"),
+            Self::Parameter(s) => format!("?{}", parameter_name(s)),
             Self::Array(xs) => format!(
                 "[{}]",
                 xs.iter().map(Self::render).collect::<Vec<_>>().join(", ")
@@ -375,7 +394,12 @@ impl Pattern {
             Self::Any => "*".into(),
             Self::Text(s) => quote(s),
             Self::Regex { pattern, flags } => format!("/{pattern}/{flags}"),
-            Self::Parameter(s) => format!("?{s}"),
+            Self::Parameter(s) => format!("?{}", parameter_name(s)),
+            Self::Predicate { call, negated } => format!(
+                "{}{}",
+                if *negated { "!" } else { "" },
+                call.render_without_arg(call.field_binding)
+            ),
         }
     }
 }

@@ -1157,10 +1157,7 @@ fn captures_assignments_aggregates_selectors_and_extra_fields_stay_refused() {
             r#"#repo="synthetic" | table([aid, ComputerName], limit=x+1)"#,
             profile,
         ),
-        (
-            r#"#repo="synthetic" | table([*])"#,
-            "Expected an identifier.",
-        ),
+        (r#"#repo="synthetic" | table([*])"#, unchanged),
         (r#"#repo="synthetic" | table(["a*"])"#, unchanged),
         (
             r#"#repo="synthetic" | select([aid]) | table([aid, ComputerName])"#,

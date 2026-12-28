@@ -219,7 +219,7 @@ Use `--json --brief` on both status and inventory action calls. `--summary` stil
 
 | Code | Meaning and action |
 | --- | --- |
-| `CQL_EMPTY_STAGE` | A leading or trailing empty stage has no effect and is usually a typing slip; remove the pipe. |
+| `CQL_EMPTY_STAGE` | Remove the leading or trailing pipe highlighted in the main query, or the leading pipe highlighted in a subquery. Empty stages that the platform rejects report a syntax error. |
 | `CQL_RESERVED_WORD` | Use a supported lower-case or upper-case operator spelling, or quote the reserved word to search for text. |
 | `CQL_REGEX_FLAGS` | Literal flags may contain only `g`, `m`, `i`, `d`, `F`; repeats are allowed. Function flags have separate rules. |
 | `CQL_QUOTE` | Use straight double quotes as string delimiters. Quotes inside strings, regex literals and comments are ordinary content. |

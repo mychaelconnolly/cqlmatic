@@ -1095,7 +1095,19 @@ fn inspect_pipeline(
                     .collect();
                 state = merge_inspections(state, branches);
             }
-            Step::Match { arms, .. } => {
+            Step::Match { field, arms } => {
+                for (pattern, _) in arms {
+                    match pattern {
+                        Pattern::Any => {}
+                        Pattern::Predicate { call, .. } => {
+                            call_filter_fields(call, &mut state.source.fields);
+                        }
+                        _ if field.starts_with('#') => {}
+                        _ => {
+                            state.source.fields.insert(field.clone());
+                        }
+                    }
+                }
                 let branches = arms
                     .iter()
                     .filter(|(_, branch)| !rejects_all(branch))

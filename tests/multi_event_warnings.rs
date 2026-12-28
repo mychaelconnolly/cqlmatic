@@ -229,6 +229,22 @@ fn correlate_names_a_field_it_does_not_export_and_its_query() {
 }
 
 #[test]
+fn an_unexported_read_identifies_its_stage() {
+    let query = format!("{SEQUENCE}\n| groupBy([first.host], limit=max)");
+    let result = ready(&query);
+    let span = result
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CQL_UNEXPORTED_FIELD")
+        .and_then(|d| d.span.as_deref())
+        .unwrap();
+    assert_eq!(
+        (span.line, &query[span.start..span.end]),
+        (2, "groupBy([first.host], limit=max)")
+    );
+}
+
+#[test]
 fn a_read_both_warnings_describe_gets_both() {
     for (query, unexported, dropped) in [
         (

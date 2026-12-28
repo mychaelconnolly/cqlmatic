@@ -1559,7 +1559,7 @@ fn event_membership_literal_proof_and_lineage_boundaries() {
     let pack = pack(family_data("Process"));
     for filter in [
         r##"in(?{field="#event_simpleName"},values=["File"])"##,
-        r#"in(#event_simpleName,values=?{names=["File"]})"#,
+        r#"in(#event_simpleName,values=[?{names="File"}])"#,
         r#"in(#event_simpleName,values=["File"],ignoreCase=?{flag=true})"#,
         r#"in(#event_simpleName,values=["Fi*"])"#,
         r#"!in(#event_simpleName,values=["Process"])"#,
