@@ -2,6 +2,8 @@
 
 #[path = "support/cli.rs"]
 mod cli_support;
+#[path = "support/relay_clock.rs"]
+mod relay_clock;
 
 use serde_json::{Value, json};
 use std::{
@@ -576,6 +578,39 @@ fn below_minimum_budget_reprompts_then_prepares_and_reserves_probe() {
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("\"settled\":true"), "{text}");
     assert!(text.contains("query_string"), "{text}");
+}
+
+#[test]
+fn the_permission_question_shows_the_time_limit_that_holds_now() {
+    let terminal = Terminal::new();
+    terminal.confirm();
+    let prepared = terminal.action(json!({"kind":"prepare-discovery",
+        "start":"2026-01-01T00:00:00Z","end":"2026-01-02T00:00:00Z",
+        "max_queries":100,"max_seconds":300}));
+    let checkpoint = prepared["status"]["discovery_runs"][0]["state_path"]
+        .as_str()
+        .unwrap();
+    let limit = || {
+        let (_, text) = terminal.run("probe\nreserve\n\nno\n");
+        let line = text.lines().find(|line| line.starts_with("Limit: "));
+        line.unwrap_or_else(|| panic!("{text}")).trim().to_owned()
+    };
+    relay_clock::let_time_pass(checkpoint.as_ref(), 400);
+    assert_eq!(
+        limit(),
+        "Limit: 100 searches and 300 seconds, 0 seconds left"
+    );
+    terminal.action(json!({"kind":"next-probe"}));
+    terminal.action(json!({"kind":"resume-discovery","max_seconds":3600}));
+    relay_clock::let_time_pass(checkpoint.as_ref(), 1000);
+    let renewed = limit();
+    let left = renewed
+        .strip_prefix("Limit: 100 searches and 3600 seconds, ")
+        .and_then(|rest| rest.strip_suffix(" seconds left"))
+        .unwrap_or_else(|| panic!("{renewed}"));
+    // The commands of this test take some seconds too.
+    let left: u64 = left.parse().unwrap();
+    assert!((2570..=2600).contains(&left), "{renewed}");
 }
 
 #[test]
