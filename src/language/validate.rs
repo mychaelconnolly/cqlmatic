@@ -1312,10 +1312,11 @@ impl Checker<'_> {
             }
             let mut code = "CQL_DROPPED_FIELD";
             let shown = named_field(field);
-            let message = if removed.contains(field) {
-                format!(
-                    "{shown} is not available here; an earlier step removed it. Keep it before that step, use the new name after rename, or recompute it before reading it."
-                )
+            let one_field = field
+                .strip_suffix("[]")
+                .is_some_and(|name| available.is_some_and(|fields| fields.contains(name)));
+            let message = if one_field || removed.contains(field) {
+                removed_field(field, one_field)
             } else {
                 match origin {
                     ProjectionOrigin::CreateEvents => {
@@ -5409,6 +5410,14 @@ impl Checker<'_> {
         }
         match spec.name {
             "select" if args.get("fields").is_some_and(|v|catalog::fields(v).iter().any(|field|field.ends_with("[]"))) => self.emit("CQL_ARRAY_PROJECTION_LITERAL", "The profile requires explicit indexed projection fields; a trailing [] does not establish whole-array selection.", Some(c), true),
+            "concatArray" | "split"
+                if args
+                    .get("field")
+                    .and_then(|value| catalog::static_field_name(value))
+                    .is_some_and(|name| name.contains("[]")) =>
+            {
+                self.emit("CQL_ARRAY_NO_OUTPUT", bracketed_array(c), Some(c), true);
+            }
             "split" => self.info("CQL_SPLIT_SHAPE", "split defaults to _events, expands indexed fields, adds _index and can rewrite @id. Verify strip/prefix mappings and memory growth; unresolved member shapes are not deployment evidence.", Some(c)),
             "top" => self.info("CQL_APPROXIMATE_TOP", "top uses a sketch. With default settings, ranking is exact up to 24,576 distinct items in historical searches and 6,144 in live searches. Beyond those thresholds, top can miss rows and overestimate counts.", Some(c)),
             "collect" => self.info("CQL_COLLECT_LIMIT", "collect has distinct-value and memory caps, undefined value order, and can return partial results; inspect execution warnings.", Some(c)),
@@ -11327,6 +11336,60 @@ fn timezone_name(zone: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_+-".contains(&b))
         })
+}
+
+/// `one_field`: the name of the missing array is a plain field here.
+pub(crate) fn removed_field(field: &str, one_field: bool) -> String {
+    let shown = super::ast::named_field(field);
+    let Some(name) = field.strip_suffix("[]").filter(|_| one_field) else {
+        return format!(
+            "{shown} is not available here; an earlier step removed it. Keep it before that step, use the new name after rename, or recompute it before reading it."
+        );
+    };
+    let name = super::ast::field(name);
+    format!(
+        "{shown} is not available here: {name} is one field, not an array. collect() writes one text, by default with a line break between the values. splitString(field={name}, by=\"\\n\", as={name}) makes an array of it."
+    )
+}
+
+/// `concatArray` and `split` read `name[0]`, `name[1]` and so on, so a name with `[]` in it reads nothing.
+fn bracketed_array(call: &Call) -> String {
+    let effect = if call.name == "split" {
+        "changes nothing"
+    } else {
+        "writes nothing"
+    };
+    let mut call = call.clone();
+    let mut repair = String::new();
+    let field = call
+        .args
+        .iter_mut()
+        .find(|arg| arg.name.as_deref().is_none_or(|name| name == "field"));
+    if let Some(value) = field.map(|arg| &mut arg.value)
+        && let Some((array, member)) = catalog::static_field_name(value)
+            .and_then(|name| name.split_once("[]"))
+            .map(|(array, member)| (array.to_owned(), member.to_owned()))
+        && !array.is_empty()
+    {
+        if member.is_empty() {
+            *value = if array.contains('[') || super::ast::field(&array) != array {
+                Value::String(array)
+            } else {
+                Value::Word(array)
+            };
+            repair = format!(" Write {}.", call.render());
+        } else if member.starts_with('.') && !member.contains('[') {
+            repair = format!(
+                " Use split({}), then read {} in each row.",
+                super::ast::field(&array),
+                super::ast::field(&format!("{array}{member}"))
+            );
+        }
+    }
+    format!(
+        "{}() takes the array name without brackets. With [] in the name it {effect}.{repair}",
+        call.name
+    )
 }
 
 /// The argument that takes an array name ending in `[]`.

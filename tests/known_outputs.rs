@@ -340,6 +340,83 @@ fn array_mapping_keeps_unfiltered_case_and_allows_an_explicit_guard() {
     assert!(!has(&check(may_drop), "CQL_UNREACHABLE_BRANCH"));
 }
 
+fn message(query: &str, code: &str) -> String {
+    let result = check(query);
+    assert_eq!(result.outcome, Outcome::NeedsFix, "{query}");
+    let found = result.diagnostics.iter().find(|d| d.code == code);
+    found
+        .unwrap_or_else(|| panic!("{query}: {:?}", result.diagnostics))
+        .message
+        .clone()
+}
+
+#[test]
+fn an_array_name_with_brackets_joins_and_splits_nothing() {
+    for (query, repair) in [
+        (
+            r#"concatArray("tags[]", separator=",", as=joined)"#,
+            r#"Write concatArray(tags, separator=",", as=joined)."#,
+        ),
+        (
+            r#"joined := concatArray(separator=",", field="tags[]")"#,
+            r#"Write concatArray(separator=",", field=tags, as="joined")."#,
+        ),
+        (r#"split("tags[]")"#, "Write split(tags)."),
+        (r#"split("my tags[]")"#, r#"Write split("my tags")."#),
+        (
+            r#"split("items[0].tags[]")"#,
+            r#"Write split("items[0].tags")."#,
+        ),
+        (
+            r#"split("items[].name")"#,
+            "Use split(items), then read items.name in each row.",
+        ),
+        (
+            r#"concatArray("items[].name", as=names)"#,
+            "Use split(items), then read items.name in each row.",
+        ),
+        (r#"split("a[][0][]")"#, "it changes nothing."),
+    ] {
+        let message = message(query, "CQL_ARRAY_NO_OUTPUT");
+        assert!(message.ends_with(repair), "{query}: {message}");
+    }
+    for query in [
+        r#"concatArray(tags, separator=",", as=joined) | joined=*"#,
+        r#"concatArray("items[0].tags", as=joined)"#,
+        r#"split("items[0].tags")"#,
+        "split(items) | items.name=main",
+        r#"array:length("tags[]", as=n)"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+    }
+}
+
+#[test]
+fn collected_values_are_one_text_and_no_array() {
+    let collected = "groupBy(host, function=collect(user))";
+    let array = r#"splitString(field=user, by="\n", as=user)"#;
+    for step in [
+        r#"concatArray(user, separator=",", as=users)"#,
+        "split(user)",
+        r#"array:length("user[]", as=n)"#,
+        r#"array:contains("user[]", value=main)"#,
+    ] {
+        let message = message(&format!("{collected} | {step}"), "CQL_DROPPED_FIELD");
+        assert!(
+            message.contains("user is one field, not an array") && message.contains(array),
+            "{step}: {message}"
+        );
+        let result = check(&format!("{collected} | {array} | {step}"));
+        assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+    }
+    let gone = message(
+        r#"groupBy(host) | array:length("user[]", as=n)"#,
+        "CQL_DROPPED_FIELD",
+    );
+    assert!(!gone.contains("collect()"), "{gone}");
+}
+
 #[test]
 fn object_array_filter_or_capture_without_mapping_has_no_output() {
     for callback in [
