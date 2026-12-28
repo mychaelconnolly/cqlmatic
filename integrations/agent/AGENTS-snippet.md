@@ -55,7 +55,7 @@ Review [setup effects](https://docs.cqlmatic.dev/setup/#actions-and-resumable-st
 
 ## Write a query
 
-Establish the user's intended result, source, fields, missing-value policy and exactness.
+Establish the user's intended result, source, fields, missing-value policy and exactness. Before the first draft, read [CQL is not SQL or SPL](https://docs.cqlmatic.dev/query-reference/#cql-is-not-sql-or-spl).
 
 `check` judges searches. For [rules, schedules and workflows](https://docs.cqlmatic.dev/query-reference/#queries-for-rules-schedules-and-workflows), check destination limits. Use no aggregates for real-time rules. Keep host, user and IP fields with `collect()` unless they are grouping keys. Reserve `setTimeInterval()` for interactive searches and dashboards. Use `start()` or `end()` for schedules because `now()` gives the run time. **Workflow actions.** Give `@` and `#` fields plain names, turn lists into text and set a row limit.
 

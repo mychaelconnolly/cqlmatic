@@ -2,6 +2,10 @@
 #[path = "support/cli.rs"]
 mod cli_support;
 
+use cqlmatic::{
+    app,
+    contracts::{CheckRequest, Context, Outcome},
+};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -317,4 +321,140 @@ fn both_modes_save_field_names_from_checks_as_the_guide_says() {
             "{mode}"
         );
     }
+}
+
+const GUIDE: &str = "docs/QUERY-REFERENCE.md";
+const MISTAKES: &str = "## CQL is not SQL or SPL";
+
+/// Full queries for the forms that leave something out or read the result of another step.
+const FRAMES: [(&str, &str); 3] = [
+    (
+        "correlate(a: {...}, b: {... | t := @timestamp | ip <=> a.ip}, within=5m)",
+        "correlate(a: {#repo=orchid door=open}, b: {#repo=orchid door=shut | t := @timestamp | ip <=> a.ip}, within=5m)",
+    ),
+    (
+        "correlate(a: {...} include: [user], b: {...} include: [cmd], within=5m) | table([a.user, b.cmd], limit=max)",
+        "correlate(a: {#repo=orchid door=open} include: [user], b: {#repo=orchid door=shut | ip <=> a.ip} include: [cmd], within=5m) | table([a.user, b.cmd], limit=max)",
+    ),
+    (
+        "prev.x",
+        "sort(@timestamp, order=asc, limit=max) | neighbor(x, prefix=prev) | test(prev.x != x)",
+    ),
+];
+
+/// The same for forms in the first column.
+const WRONG_FRAMES: [(&str, &str); 4] = [
+    ("partition(by=k, ...)", "partition(by=k, function=count())"),
+    (
+        "correlate(a: {...}, b: {...}, field=ip)",
+        "correlate(a: {#repo=orchid door=open}, b: {#repo=orchid door=shut}, field=ip)",
+    ),
+    (
+        "b: {... | ip <=> a.ip | t := @timestamp}",
+        "correlate(a: {#repo=orchid door=open}, b: {#repo=orchid door=shut | ip <=> a.ip | t := @timestamp}, within=5m)",
+    ),
+    (
+        "correlate(a: {...}, b: {...}, within=5m) | table([a.user, b.cmd])",
+        "correlate(a: {#repo=orchid door=open}, b: {#repo=orchid door=shut | ip <=> a.ip}, within=5m) | table([a.user, b.cmd], limit=max)",
+    ),
+];
+
+/// Forms in the first column that are right for another question, so a check accepts them.
+const RIGHT_ELSEWHERE: [&str; 10] = [
+    "sort(n) | table([k, n])",
+    "sort(n)",
+    "table([a, b])",
+    "select([a, b])",
+    "user + \"@\" + host",
+    "\"failed password\"",
+    "user=admin",
+    "groupBy(host)",
+    "event.module=zeek",
+    "groupBy(event.module)",
+];
+
+fn check(query: &str) -> cqlmatic::contracts::Analysis {
+    app::check(
+        CheckRequest {
+            schema_version: 1,
+            id: None,
+            query: query.into(),
+            context: Context::default(),
+            parameters: Default::default(),
+        },
+        None,
+    )
+}
+
+/// The rows of the table without its heading, as cells.
+fn mistakes() -> Vec<Vec<String>> {
+    let guide = read(GUIDE);
+    let rows: Vec<_> = section(&guide, MISTAKES)
+        .lines()
+        .filter(|line| line.starts_with('|'))
+        .map(cells)
+        .collect();
+    assert_eq!(rows[0][1], "Write");
+    assert!(rows.len() > 2);
+    rows[2..].to_vec()
+}
+
+/// The cells of a table row. `\|` is a pipe inside a cell.
+fn cells(row: &str) -> Vec<String> {
+    row.trim_matches('|')
+        .replace("\\|", "\0")
+        .split('|')
+        .map(|cell| cell.trim().replace('\0', "|"))
+        .collect()
+}
+
+#[test]
+fn every_form_that_the_table_of_mistakes_recommends_passes_the_check() {
+    let mut framed = vec![];
+    for row in mistakes() {
+        assert_eq!(row.len(), 3, "{row:?}");
+        let forms: Vec<_> = row[1].split('`').skip(1).step_by(2).collect();
+        assert!(!forms.is_empty(), "{row:?}");
+        for form in forms {
+            let frame = FRAMES.iter().find(|(framed, _)| *framed == form);
+            framed.extend(frame.map(|(form, _)| *form));
+            let query = frame.map_or(form, |(_, query)| query);
+            assert!(!query.contains("..."), "{form} needs a full query");
+            let result = check(query);
+            assert!(
+                matches!(result.outcome, Outcome::Ready | Outcome::NeedsContext),
+                "{form}: {:?}",
+                result.diagnostics
+            );
+        }
+    }
+    assert_eq!(framed, FRAMES.map(|(form, _)| form));
+}
+
+#[test]
+fn every_form_that_the_table_warns_about_is_stopped_or_right_elsewhere() {
+    let (mut framed, mut elsewhere) = (vec![], vec![]);
+    for row in mistakes() {
+        for form in row[0].split('`').skip(1).step_by(2) {
+            let frame = WRONG_FRAMES.iter().find(|(framed, _)| *framed == form);
+            framed.extend(frame.map(|(form, _)| *form));
+            let query = frame.map_or(form, |(_, query)| query);
+            assert!(!query.contains("..."), "{form} needs a full query");
+            if matches!(check(query).outcome, Outcome::Ready | Outcome::NeedsContext) {
+                elsewhere.push(form.to_string());
+            }
+        }
+    }
+    assert_eq!(framed, WRONG_FRAMES.map(|(form, _)| form));
+    assert_eq!(elsewhere, RIGHT_ELSEWHERE);
+}
+
+#[test]
+fn the_skill_and_the_guide_hold_the_same_table_of_mistakes() {
+    let [guide, skill] = [GUIDE, "integrations/agent/SKILL.md"].map(|name| {
+        let text = read(name);
+        let section = section(&text, MISTAKES);
+        section[section.find("\n| ").unwrap()..].trim().to_string()
+    });
+    assert_eq!(guide, skill);
 }
