@@ -465,7 +465,7 @@ fn borrowed_commands_need_a_command_shape() {
         ("render piechart", "Leave this step out"),
         ("render table", "Leave this step out"),
         ("render barchart with (title=X)", "Leave this step out"),
-        ("bin span=1h X", "bucket()"),
+        ("bin span=1h X", "math:floor()"),
         ("reverse", "sort()"),
         ("uniq", "groupBy()"),
         (
