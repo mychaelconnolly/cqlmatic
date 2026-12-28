@@ -911,7 +911,7 @@ fn opposite_order(value: &Value) -> Option<Value> {
     Some(Value::Word(opposite.into()))
 }
 
-fn ready(cql: &str) -> bool {
+pub(super) fn ready(cql: &str) -> bool {
     !cql.is_empty()
         && cql.len() <= LONGEST
         && !cql.contains(['\n', '\r'])

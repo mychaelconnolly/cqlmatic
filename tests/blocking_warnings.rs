@@ -2010,3 +2010,330 @@ fn element_writes_invalidate_array_distance_caps() {
         "never matches",
     );
 }
+
+#[test]
+fn truth_values_cannot_be_arithmetic_operands() {
+    for query in [
+        "score := (level > 3) * 10",
+        "score := 1 - (level > 3)",
+        "score := -(level > 3)",
+        "score := !enabled + 1",
+        "score := true + 1",
+        "score := weight + false",
+        "eval(score = (level > 3) + 1)",
+        "test((level > 3) + (size > 8) == 2)",
+        r#"score := text:contains(label, substring="ok") + 1"#,
+    ] {
+        silent_warning(query, "CQL_TRUTH_OPERAND", "Arithmetic takes numbers");
+    }
+    silent_warning(
+        "score := (level > 3) + (size > 8)",
+        "CQL_TRUTH_OPERAND",
+        "Write if(level > 3, then=1, else=0) + if(size > 8, then=1, else=0)",
+    );
+    silent_ready(&[
+        "score := if(level > 3, then=1, else=0) + if(size > 8, then=1, else=0)",
+        "score := -if(level > 3, then=1, else=0)",
+        "score := level + size",
+    ]);
+}
+
+#[test]
+fn numeric_consumers_follow_truth_fields() {
+    let assigned = "flag := level > 3";
+    for (step, hint) in [
+        ("sum(flag)", "sum() finds no number and gives 0."),
+        ("avg(flag)", "avg() finds no number."),
+        ("min(flag)", "min() finds no number."),
+        ("max(flag)", "max() finds no number."),
+        (
+            "percentile(flag, percentiles=[75])",
+            "percentile() finds no number.",
+        ),
+        ("stdDev(flag)", "stdDev() finds no number."),
+        ("range(flag)", "range() finds no number."),
+        ("round(flag)", "round() finds no number."),
+        (
+            "groupBy(label, function=sum(flag))",
+            "sum() finds no number",
+        ),
+        (
+            "bucket(span=1h, function=sum(flag))",
+            "sum() finds no number",
+        ),
+        ("score := flag * 10", "Arithmetic takes numbers"),
+        ("score := flag + flag", "Arithmetic takes numbers"),
+        ("flag=1", "Write flag=true"),
+        ("flag=0", "Write flag=false"),
+        ("flag>0", "Write flag=true"),
+        ("flag!=0", "Write flag=true"),
+        ("not flag=0", "Write flag=true"),
+        ("test(flag == 1)", "Write flag == true"),
+        (r#"test(flag == "1")"#, "Write flag == true"),
+        ("test(0 == flag)", "Write flag == false"),
+        ("flag>=1", "Write flag=true"),
+        ("flag=7", "Compare it with true or false"),
+        (
+            "score := if(flag > 0, then=1, else=2)",
+            "Write flag == true",
+        ),
+        ("in(flag, values=[0, 1])", "Use true and false"),
+        ("!in(flag, values=[1])", "Use true and false"),
+        ("count(flag)", "counts false as well"),
+        (
+            "groupBy(label, function=count(flag, as=hits))",
+            "{ flag=true | count(as=hits) }",
+        ),
+    ] {
+        silent_warning(&format!("{assigned} | {step}"), "CQL_TRUTH_OPERAND", hint);
+    }
+    silent_warning(
+        &format!("{assigned} | sum(flag)"),
+        "CQL_TRUTH_OPERAND",
+        "Write flag := if(level > 3, then=1, else=0)",
+    );
+    silent_ready(&[
+        "flag := if(level > 3, then=1, else=0) | sum(flag)",
+        "groupBy(label, function=[{level > 3 | count(as=flagged)}, count()])",
+        "flag := level > 3 | groupBy(label, function={flag=true | count(as=hits)})",
+    ]);
+    for step in [
+        "flag=true",
+        "flag=false",
+        "test(flag)",
+        "n := if(flag, then=1, else=0)",
+        "n := if(flag == true, then=1, else=0)",
+        "in(flag, values=[false, 1])",
+        "groupBy(flag)",
+        "sort(flag)",
+        "top(flag)",
+        "collect(flag)",
+        "selectLast(flag)",
+        "count(flag, distinct=true)",
+        "flag=true | count(flag)",
+        "test(flag) | count(flag)",
+    ] {
+        silent_ready(&[&format!("{assigned} | {step}")]);
+    }
+}
+
+#[test]
+fn truth_facts_follow_assignments_and_branches() {
+    for writer in [
+        "flag := !enabled",
+        "flag := false",
+        "flag := if(level > 3, then=true, else=false)",
+        "if(level > 3, then=true, else=false, as=flag)",
+        "case { level > 3 | flag := true; * | flag := false }",
+        "case { level > 3 | flag := true; * }",
+        "case { level > 3 | marker := 1; * | flag := true }",
+        "createEvents([\"level=1\", \"level=8\"]) | kvParse() | case { level > 3 | flag := true; * }",
+        "test_flag := level > 3 | flag := test_flag",
+        "test_flag := level > 3 | rename(test_flag, as=flag)",
+        "eval(temp = level > 3, flag = temp)",
+    ] {
+        silent_warning(
+            &format!("{writer} | sum(flag)"),
+            "CQL_TRUTH_OPERAND",
+            "Use if() to write 1 or 0.",
+        );
+    }
+    silent_warning(
+        "case { level > 3 | flag := true; * | flag := false } | count(flag)",
+        "CQL_TRUTH_OPERAND",
+        "counts false as well",
+    );
+    let result = check("case { level > 3 | flag := true; * } | [sum(flag), count(flag)]");
+    assert_eq!(
+        warning_codes(&result)
+            .iter()
+            .filter(|&&code| code == "CQL_TRUTH_OPERAND")
+            .count(),
+        1,
+        "{result:?}"
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_TRUTH_OPERAND" && d.message.contains("sum()")),
+        "{result:?}"
+    );
+    silent_ready(&[
+        "case { level > 3 | flag := true; * } | count(flag)",
+        "case { level > 3 | flag := false; * } | count(flag)",
+        "flag := true | count(flag)",
+        "flag := 4 | case { level > 3 | flag := true; * } | sum(flag)",
+        "case { level > 3 | flag := true; * | flag := 4 } | sum(flag)",
+        "case { level > 3 | flag := true; * | parseJson() } | sum(flag)",
+        "parseJson() | case { level > 3 | flag := true; * } | sum(flag)",
+        "kvParse() | case { level > 3 | flag := true; * } | sum(flag)",
+        "createEvents([\"level=1 flag=4\", \"level=8\"]) | kvParse() | case { level > 3 | flag := true; * } | sum(flag)",
+        "case { level > 3 | flag := true; * } | n := if(level > 4, then=flag, else=1) | sum(n)",
+    ]);
+}
+
+#[test]
+fn unknown_writers_end_truth_facts() {
+    silent_ready(&[
+        "flag := level > 3 | flag := 7 | sum(flag)",
+        "flag := level > 3 | parseJson() | sum(flag)",
+        "flag := level > 3 | match(file=\"labels.csv\", field=label, include=[flag], strict=false) | sum(flag)",
+        "flag := level > 3 | regex(\"(?<flag>[0-9]+)\") | sum(flag)",
+        "flag := level > 3 | groupBy(label, function=[{new := 2 | sum(new)}, count()])",
+        "flag := level > 3 | groupBy(label, function=[{flag := 2 | sum(flag)}, count()])",
+    ]);
+    for query in [
+        "flag := level > 3 | unlistedFunction() | sum(flag)",
+        "flag := level > 3 | createEvents([\"flag=1\"]) | kvParse() | sum(flag)",
+    ] {
+        let result = check(query);
+        assert!(
+            !warning_codes(&result).contains(&"CQL_TRUTH_OPERAND"),
+            "{result:?}"
+        );
+    }
+
+    let pack = pack_with_values(["true", "false"].into_iter().map(|value| {
+        json!({
+            "id": format!("env:value:synthetic:{value}"), "field_id": "env:field:synthetic:src_ip",
+            "value_kind": "sample", "value": value, "vocabulary": "sampled",
+            "evidence_kind": "observed", "provenance_ids": ["prov:synthetic"]
+        })
+    }).collect());
+    let result = check_with("#type=synthetic | sum(src_ip)", Some(&pack), false);
+    assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+}
+
+#[test]
+fn generated_arithmetic_and_aggregation_use_truth_checks() {
+    let assign = json!({"op":"assign","field":"flag","expression":{
+        "kind":"compare","operator":"gt","left":{"kind":"field","name":"level"},
+        "right":{"kind":"literal","value":3}
+    }});
+    for consumer in [
+        json!({"op":"assign","field":"score","expression":{"kind":"binary","operator":"multiply",
+            "left":{"kind":"field","name":"flag"},"right":{"kind":"literal","value":7}}}),
+        json!({"op":"call","function":"sum","args":[{"value":{"kind":"field","name":"flag"}}]}),
+    ] {
+        let request =
+            serde_json::from_value(json!({"schema_version":1,"input":{"mode":"plan","plan":{
+                "source":{},"steps":[assign, consumer]
+            }}}))
+            .unwrap();
+        let result = app::generate(request, None);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{result:?}");
+        assert_eq!(
+            warning_codes(&result)
+                .iter()
+                .filter(|&&code| code == "CQL_TRUTH_OPERAND")
+                .count(),
+            1,
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn numeric_and_fixed_text_conditions_need_a_boolean_test() {
+    for (query, hint) in [
+        (
+            "flag := if(level > 3, then=1, else=0) | test(flag)",
+            "Write flag != 0",
+        ),
+        ("flag := weight + 1 | test(flag)", "this test never passes"),
+        ("flag := -weight | test(flag)", "Write flag != 0"),
+        (
+            "flag := 1 | label := if(flag, then=1, else=0)",
+            "always takes else",
+        ),
+        ("label := if(1, then=2, else=3)", "Write true"),
+        (
+            "label := if(weight - 3, then=2, else=3)",
+            "Write (weight - 3) != 0",
+        ),
+        (
+            "count(as=n) | label := if(n, then=2, else=3)",
+            "Write n != 0",
+        ),
+        ("count() | test(_count)", "Write _count != 0"),
+        ("length(label, as=n) | test(n)", "Write n != 0"),
+        ("array:length(\"items[]\", as=n) | test(n)", "Write n != 0"),
+        ("text:length(label, as=n) | test(n)", "Write n != 0"),
+        ("math:abs(weight, as=n) | test(n)", "Write n != 0"),
+        ("round(weight, as=n) | test(n)", "Write n != 0"),
+        (
+            "percentile(weight, percentiles=[75], as=p) | test(p_75)",
+            "Write p_75 != 0",
+        ),
+        (
+            "flag := if(level > 3, then=\"yes\", else=\"no\") | test(flag)",
+            "Write flag == \"yes\"",
+        ),
+        (
+            "flag := \"enabled\" | test(flag)",
+            "Write flag == \"enabled\"",
+        ),
+        (
+            "flag := if(level > 3, then=\"dead\", else=\"beef\") | test(flag)",
+            "Write flag == \"dead\"",
+        ),
+        (
+            "flag := weight + 1 | rename(flag, as=n) | test(n)",
+            "Write n != 0",
+        ),
+    ] {
+        silent_warning(query, "CQL_TRUTH_OPERAND", hint);
+    }
+    silent_ready(&[
+        "flag := if(level > 3, then=1, else=0) | test(flag != 0)",
+        "flag := if(level > 3, then=1, else=0) | test(!flag)",
+        "flag := if(level > 3, then=1, else=0) | label := !flag",
+        "flag := if(level > 3, then=1, else=0) | label := if(flag > 0, then=2, else=3)",
+        "flag := 1 | label := if(flag == 1, then=2, else=3)",
+        "flag := if(level > 3, then=\"yes\", else=\"no\") | test(flag == \"yes\")",
+        "flag := if(level > 3, then=\"true\", else=\"false\") | test(flag)",
+        "flag := \"false\" | test(flag)",
+        "flag := 1 | flag := \"true\" | test(flag)",
+        "test(\"example\")",
+        "test(flag)",
+    ]);
+}
+
+#[test]
+fn computed_number_filters_use_unpadded_decimal_text() {
+    for (query, hint) in [
+        ("ratio := weight / weight | ratio=1.0", "Write ratio=1"),
+        ("ratio := weight / weight | ratio!=1.0", "keeps every row"),
+        ("ratio := weight / weight | not ratio=1.0", "Write ratio!=1"),
+        (
+            "ratio := weight / weight | in(ratio, values=[1.0])",
+            "Write 1 in values=",
+        ),
+        ("avg(weight, as=n) | n=0.0", "Write n=0"),
+        ("avg(weight, as=n) | n=0.50", "Write n=0.5"),
+        ("avg(weight, as=n) | n=.5", "Write n=0.5"),
+        ("n := 007 | n=007", "Write n=7"),
+        ("n := 1e3 | n=1e3", "Write n=1000"),
+        ("n := 1.0 | n=\"+1\"", "Write n=1"),
+        ("n := .5 | n=\".5\"", "Write n=0.5"),
+        ("n := 1.0 | copy := n | copy=1.0", "Write copy=1"),
+    ] {
+        silent_warning(query, "CQL_TEXT_NEVER_WRITTEN", hint);
+    }
+    silent_ready(&[
+        "ratio := weight / weight | ratio=1",
+        "avg(weight, as=n) | n=0.5",
+        "ratio := weight / weight | ratio>=1.0",
+        "ratio := weight / weight | test(ratio == 1.0)",
+        "ratio := weight / weight | in(ratio, values=[1.0,1])",
+        "ratio := format(\"%.1f\", field=weight) | ratio=1.0",
+        "ratio := formatTime(\"%S.0\") | ratio=01.0",
+        "ratio := \"1.0\" | ratio=1.0",
+        "ratio=1.0",
+        "n := 1.0 | n=1234567890123456.0",
+        "n := 1.0 | n=1.234567890123450",
+        "n := weight * weight | n=1.0E24",
+        "n := 1.0 | parseJson() | n=1.0",
+    ]);
+}

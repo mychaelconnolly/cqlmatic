@@ -1449,11 +1449,12 @@ fn bare_boolean_is_not_a_filter_comparison_field() {
 
 #[test]
 fn negative_operands_need_parentheses_or_spacing_in_expressions() {
+    let converted = "x := -if(!a, then=1, else=0)";
     for (query, example) in [
-        ("test(- !a)", "x := -(!a)"),
-        ("x := -!a", "x := -(!a)"),
-        ("x := if(- /* gap */ !a, then=1, else=2)", "x := -(!a)"),
-        ("test(-\n!a)", "x := -(!a)"),
+        ("test(- !a)", converted),
+        ("x := -!a", converted),
+        ("x := if(- /* gap */ !a, then=1, else=2)", converted),
+        ("test(-\n!a)", converted),
         ("test(-5+a[0])", "x := -5 + now()"),
         (r#"x := -5+"5""#, "x := -5 + now()"),
         ("x := if(-5+now(), then=1, else=2)", "x := -5 + now()"),
@@ -1479,20 +1480,35 @@ fn negative_operands_need_parentheses_or_spacing_in_expressions() {
         assert_eq!(check(example).outcome, Outcome::Ready, "{example}");
     }
     for query in [
-        "test(-5)",
-        "test(-(!a))",
-        "test(-5 + a[0])",
+        "test(-5 == a)",
+        "test(-5 + a[0] != 0)",
         "x := -5 + now()",
         r#"x := -5 + "5""#,
-        "test(-5 /* gap */+a[0])",
-        "test((-5)+a[0])",
-        "test(- 5+a[0])",
-        "test(-.5+a[0])",
-        "test(5+now())",
-        "join({ test(-5 + a[0]) }, field=k, key=k)",
+        "test(-5 /* gap */+a[0] != 0)",
+        "test((-5)+a[0] != 0)",
+        "test(- 5+a[0] != 0)",
+        "test(-.5+a[0] != 0)",
+        "test(5+now() != 0)",
+        "join({ test(-5 + a[0] != 0) }, field=k, key=k)",
     ] {
         let result = check(query);
         assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+    for query in ["test(-5)", "test(-(!a))", "test(-5 + a[0])"] {
+        let result = check(query);
+        assert_eq!(
+            result.validation.status,
+            Acceptance::Accepted,
+            "{query}: {result:?}"
+        );
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_TRUTH_OPERAND"),
+            "{query}: {result:?}"
+        );
     }
 }
 
@@ -1501,7 +1517,7 @@ fn tight_arithmetic_after_a_negative_number_reads_one_field() {
     for (query, written, spaced) in [
         ("x := -1*b", "-1*b", "-1 * b"),
         ("x := -5+2", "-5+2", "-5 + 2"),
-        ("test(-5+a)", "-5+a", "-5 + a"),
+        ("test(-5+a != 0)", "-5+a", "-5 + a"),
         ("x := -5+-b", "-5+-b", "-5 + -b"),
         ("x := a*-5+b*2", "-5+b*2", "-5 + b * 2"),
         ("test(a > -1*b)", "-1*b", "-1 * b"),
