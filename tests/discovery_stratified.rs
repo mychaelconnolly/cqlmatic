@@ -229,6 +229,43 @@ fn bounded_mode_is_opt_in_and_checks_the_population_cap() {
     assert_eq!(rare(&old).len(), 1);
 }
 
+/// The words of `event.action` are listed for the checks and kept as samples. They choose no rare
+/// kinds, so they cost a source with many events one search, unless the request names the field as
+/// a kind of record.
+#[test]
+fn the_values_of_a_standard_field_are_listed_without_further_searches() {
+    let scenario = Scenario {
+        sampled: vec!["event.action".into(), "user".into()],
+        facets: BTreeMap::from([(
+            "event.action".into(),
+            vec![
+                json!({"event.action":"PROCESS/CREATE","events":999_000}),
+                json!({"event.action":"FILE/CREATE","events":1_000}),
+            ],
+        )]),
+        rare_fields: vec!["file.name".into()],
+        ..Scenario::default()
+    };
+    let mut kind = json!({
+        "field":"event.action", "values":["PROCESS/CREATE", "FILE/CREATE"], "truncated":false
+    });
+    let mut named = request();
+    named.kind_fields = vec!["event.action".into()];
+    for (request, listings) in [(named, 1), (request(), 0)] {
+        let (pack, probes) = execute(&request, &scenario);
+        let of_kind = |kind: &str| probes.iter().filter(|p| p.kind == kind).count();
+        assert_eq!(of_kind("record-kind-facet"), 1);
+        assert_eq!(of_kind("kind-fieldset"), listings);
+        if listings == 0 {
+            kind["values_only"] = json!(true);
+        }
+        let kinds = &pack.data.sources[0]["relationship"]["record_kinds"];
+        assert!(kinds.as_array().unwrap().contains(&kind), "{kinds}");
+        let values: Vec<_> = pack.data.values.iter().map(|v| &v["value"]).collect();
+        assert_eq!(values, ["PROCESS/CREATE", "FILE/CREATE"]);
+    }
+}
+
 #[test]
 fn rare_kind_cutoff_is_inclusive_and_zero_and_larger_groups_are_skipped() {
     let mut scenario = Scenario::default();
@@ -1010,24 +1047,24 @@ fn malformed_facets_budgets_and_timeouts_leave_the_active_pack_untouched() {
 #[test]
 fn expected_searches_follow_the_request_shape() {
     let capped = request();
-    // Two base searches and one tag batch at least; at most five facets, ten rare-kind
-    // listings, and 128 fields split between the sample and the full window, each with a value
-    // sample.
+    // Two base searches and one tag batch at least; at most five facets, three value lists, ten
+    // rare-kind listings, and 128 fields split between the sample and the full window, each with a
+    // value sample.
     let expected = discovery::expected_searches(&capped).unwrap();
     assert_eq!(
         (expected.low, expected.minimum_all_live, expected.high),
-        (3, 3, 28)
+        (3, 3, 31)
     );
     let plan = discovery::initial_plan(&capped).unwrap();
     assert_eq!(
         plan["searches"],
-        json!({"expected_low":3,"minimum_all_live":3,"expected_high":28,"limit":capped.max_queries,"below_expected_high":false})
+        json!({"expected_low":3,"minimum_all_live":3,"expected_high":31,"limit":capped.max_queries,"below_expected_high":false})
     );
     let mut two = capped.clone();
     two.sources
         .push(serde_json::from_value(json!({"repo":"second"})).unwrap());
     let two = discovery::expected_searches(&two).unwrap();
-    assert_eq!((two.low, two.minimum_all_live, two.high), (4, 6, 56));
+    assert_eq!((two.low, two.minimum_all_live, two.high), (4, 6, 62));
     let mut valued = capped.clone();
     valued.value_fields = vec!["user".into()];
     assert_eq!(discovery::expected_searches(&valued).unwrap().low, 4);
@@ -1035,7 +1072,7 @@ fn expected_searches_follow_the_request_shape() {
     let mut uncapped = capped.clone();
     uncapped.max_population_fields_per_source = None;
     let full = discovery::expected_searches(&uncapped).unwrap();
-    assert_eq!((full.low, full.high), (3, 221));
+    assert_eq!((full.low, full.high), (3, 224));
     // A census names its own sources.
     let mut census = uncapped.clone();
     census.census = true;
@@ -1382,7 +1419,7 @@ fn single_value_discriminator_with_missing_events_falls_back_when_no_multi_value
     };
     let (_, probes) = execute(&explicit, &zero_datasets);
     assert!(probes.iter().all(|p| p.kind != "kind-fieldset"));
-    assert_eq!(discovery::expected_searches(&explicit).unwrap().high, 12);
+    assert_eq!(discovery::expected_searches(&explicit).unwrap().high, 15);
     assert_eq!(probes.len(), 7);
 
     // One positive value plus a zero-count row does not beat a later multi-valued candidate.

@@ -1342,6 +1342,59 @@ fn tag_values<'a>(
     )
 }
 
+/// The advice for a filter on texts that are not among all the values the map lists for a field.
+/// The values that look like one of the texts come first, then the most frequent ones. `elsewhere`
+/// holds the other sources that list one of the texts.
+fn unlisted_value(
+    field: &str,
+    sought: &[String],
+    mut listed: Vec<&str>,
+    elsewhere: &BTreeSet<String>,
+) -> String {
+    const SHOWN: usize = 12;
+    let like = |value: &str| {
+        sought.iter().any(|text| {
+            let (value, text) = (value.to_lowercase(), text.trim_matches('*').to_lowercase());
+            value.contains(&text)
+                || value
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|word| name_distance(word, &text, false).is_some())
+        })
+    };
+    let mut seen = HashSet::new();
+    listed.retain(|value| seen.insert(*value));
+    listed.sort_by_key(|value| !like(value));
+    let texts: BTreeSet<_> = sought.iter().collect();
+    let texts = texts
+        .into_iter()
+        .map(|text| display_name(text).into_owned());
+    let advice = if elsewhere.is_empty() {
+        "Use the listed value that you mean".into()
+    } else {
+        format!(
+            "Another source lists it: {}. Select the source that you mean, use a listed value",
+            few(elsewhere)
+        )
+    };
+    format!(
+        "The map did not list {field}={} in its measured window. It lists {} for {field}. {advice}, or keep yours if it is rare or new.",
+        first_items(texts, 5),
+        first_items(
+            listed.into_iter().map(|v| display_name(v).into_owned()),
+            SHOWN
+        ),
+    )
+}
+
+/// Whether a filter text, which can hold `*`, matches a value.
+fn filter_text_matches(pattern: &str, value: &str) -> bool {
+    if pattern.contains('*') && !pattern.contains('?') {
+        crate::catalog::field_pattern_matches(pattern, value)
+    } else {
+        pattern == value
+    }
+}
+
 impl SourceTest {
     fn matches(&self, source: &environment::LegacySource) -> Match {
         match self {
@@ -1383,17 +1436,10 @@ impl SourceTest {
                 }
                 let found = known.any(|value| {
                     values.iter().any(|pattern| {
-                        let matches = |pattern: &str, value: &str| {
-                            if pattern.contains('*') && !pattern.contains('?') {
-                                crate::catalog::field_pattern_matches(pattern, value)
-                            } else {
-                                pattern == value
-                            }
-                        };
                         if *ignore_case {
-                            matches(&pattern.to_lowercase(), &value.to_lowercase())
+                            filter_text_matches(&pattern.to_lowercase(), &value.to_lowercase())
                         } else {
-                            matches(pattern, value)
+                            filter_text_matches(pattern, value)
                         }
                     })
                 });
@@ -1653,6 +1699,8 @@ struct Requirement {
     field: String,
     written_name: Option<String>,
     case_literals: Vec<String>,
+    /// The compared texts of which an event must have one.
+    sought: Vec<String>,
     derived: bool,
     conditional: bool,
     origin: Origin,
@@ -1746,13 +1794,15 @@ enum SourceMembership {
 
 /// The reads in their order, where those that differ only in the compared literals become one.
 fn distinct_reads(reads: Vec<Requirement>) -> Vec<Requirement> {
-    let mut distinct = Vec::<(Requirement, Vec<String>)>::new();
+    let mut distinct = Vec::<(Requirement, [Vec<String>; 2])>::new();
     let mut by_field = HashMap::<String, Vec<usize>>::new();
     for mut read in reads {
-        let mut literals = std::mem::take(&mut read.case_literals);
+        let literals = [&mut read.case_literals, &mut read.sought].map(std::mem::take);
         let same_field = by_field.entry(read.field.clone()).or_default();
         if let Some(&index) = same_field.iter().find(|&&index| distinct[index].0 == read) {
-            distinct[index].1.append(&mut literals);
+            for (all, mut more) in distinct[index].1.iter_mut().zip(literals) {
+                all.append(&mut more);
+            }
         } else {
             same_field.push(distinct.len());
             distinct.push((read, literals));
@@ -1760,8 +1810,9 @@ fn distinct_reads(reads: Vec<Requirement>) -> Vec<Requirement> {
     }
     distinct
         .into_iter()
-        .map(|(read, case_literals)| Requirement {
+        .map(|(read, [case_literals, sought])| Requirement {
             case_literals,
+            sought,
             ..read
         })
         .collect()
@@ -2555,7 +2606,7 @@ fn local_field(state: &Flow, field: &str) -> String {
         .unwrap_or_else(|| field.into())
 }
 fn add(state: &Flow, field: &str, out: &mut GroundingScan<'_>) {
-    add_read(state, field, Vec::new(), out);
+    add_read(state, field, Vec::new(), false, out);
 }
 
 fn add_foreign_column(state: &Flow, field: &str, side: &str, out: &mut GroundingScan<'_>) {
@@ -2572,18 +2623,27 @@ fn add_foreign_column(state: &Flow, field: &str, side: &str, out: &mut Grounding
     }
 }
 
-fn add_read(state: &Flow, field: &str, case_literals: Vec<String>, out: &mut GroundingScan<'_>) {
+/// `sought` tells whether an event must have one of the compared texts.
+fn add_read(
+    state: &Flow,
+    field: &str,
+    case_literals: Vec<String>,
+    sought: bool,
+    out: &mut GroundingScan<'_>,
+) {
     out.requirements.push(ScannedRead {
-        requirement: named_read(state, field, case_literals, out, false),
+        requirement: named_read(state, field, case_literals, sought, out, false),
         comparison: None,
     });
 }
 
-/// A read together with the name under which an earlier step writes the field.
+/// A read together with the texts it looks for and the name under which an earlier step writes
+/// the field.
 fn named_read(
     state: &Flow,
     field: &str,
     case_literals: Vec<String>,
+    sought: bool,
     out: &GroundingScan<'_>,
     in_filter: bool,
 ) -> Requirement {
@@ -2594,6 +2654,9 @@ fn named_read(
         out.stage_range,
         Some(in_filter),
     );
+    if sought {
+        read.sought.clone_from(&read.case_literals);
+    }
     if out.star_probes.is_some()
         && read.is_direct_deployment_input()
         && !read.uncertain_source
@@ -2651,6 +2714,7 @@ fn read_requirement(
             field: mapped.clone(),
             written_name: None,
             case_literals,
+            sought: Vec::new(),
             derived: if suffix.is_empty() {
                 state.array_produces(array)
                     || flat_write
@@ -2742,6 +2806,7 @@ fn read_requirement(
         field: field.into(),
         written_name: None,
         case_literals,
+        sought: Vec::new(),
         derived,
         conditional,
         origin: state.origin,
@@ -2798,6 +2863,7 @@ fn add_array(state: &Flow, array: &str, out: &mut GroundingScan<'_>) {
         strict_sources: state.strict_sources.clone(),
         in_selector: state.in_selector.clone(),
         case_literals: Vec::new(),
+        sought: Vec::new(),
         derived,
         conditional,
         origin: state.origin,
@@ -2847,6 +2913,7 @@ fn unknown_requirement(
         field: field.into(),
         written_name: None,
         case_literals: Vec::new(),
+        sought: Vec::new(),
         derived: false,
         conditional: false,
         origin: state.origin,
@@ -3645,7 +3712,7 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
                                 _ => None,
                             }));
                         }
-                        add_read(state, &field, literals, out);
+                        add_read(state, &field, literals, !negated, out);
                         if name == "field"
                             && value
                                 .items()
@@ -3966,8 +4033,9 @@ fn scan_filter_branch(
             } else {
                 state
             };
+            let sought = negated == (op == "!=");
             out.requirements.push(ScannedRead {
-                requirement: named_read(state, field, literals, out, true),
+                requirement: named_read(state, field, literals, sought, out, true),
                 comparison,
             });
         }
@@ -4850,7 +4918,7 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                             branch
                                 .restrict_sources(SourceTest::from_filter(&filter, &state, false));
                             if tag && let Pattern::Text(value) = pattern {
-                                add_read(&branch, field, vec![value.clone()], out);
+                                add_read(&branch, field, vec![value.clone()], true, out);
                             }
                             constrain(&mut branch, &[Step::Filter(filter)], out.ignore_event);
                         }
@@ -5770,7 +5838,7 @@ fn record_kind_gaps(
                 ids.insert(source.id.clone());
             }
             for kind in &relationship.record_kinds {
-                if kind.field == "#Vendor" {
+                if kind.field == "#Vendor" || kind.values_only {
                     continue;
                 }
                 let (values, ids, truncated) = kinds.entry(kind.field.clone()).or_default();
@@ -6280,6 +6348,14 @@ fn ground(
                 !literal.contains('*') && literal.bytes().any(|b| b.is_ascii_alphabetic())
             })
     };
+    let seeks_text = |r: &Requirement| {
+        r.in_selector.get().is_none()
+            && r.is_direct_deployment_input()
+            && !r.uncertain_source
+            && !r.field.starts_with(['#', '@'])
+            && !r.sought.is_empty()
+            && r.sought.iter().all(|text| !text.contains(['?', '\\']))
+    };
     let check_case = primary.is_some() && reads.iter().any(case_comparison);
     let case_paths: HashSet<String> = if check_case {
         reads
@@ -6680,6 +6756,7 @@ fn ground(
     let mut last_seen_fields = BTreeMap::<LastSeen<'_>, BTreeSet<String>>::new();
     let mut case_mismatches = BTreeSet::new();
     let mut values_not_compared = BTreeSet::new();
+    let mut unlisted_values = BTreeMap::new();
     let selector_notices: BTreeSet<_> = unreviewed
         .iter()
         .filter(|(_, source)| {
@@ -7049,16 +7126,59 @@ fn ground(
             Vec::new()
         };
         let read = map_path(&r.field, r.field.starts_with('#'));
-        if check_case && case_comparison(&r) {
-            let sources = candidates.iter().filter(|s| {
-                s.selectors
-                    .as_ref()
-                    .is_none_or(|selectors| !event_family_mismatch(selectors, &r))
-            });
+        let of_event = |s: &&&environment::LegacySource| {
+            s.selectors
+                .as_ref()
+                .is_none_or(|selectors| !event_family_mismatch(selectors, &r))
+        };
+        let mut unlisted = false;
+        if seeks_text(&r) {
+            let (mut listed, mut closed) = (Vec::new(), true);
+            for source in candidates.iter().filter(of_event) {
+                let (values, complete) = tag_values(source, &r.field);
+                listed.extend(values.map(String::as_str));
+                closed &= complete
+                    || !records.get(source.id.as_str()).is_some_and(|fields| {
+                        matches!(
+                            map_field(fields, &read, &r.field),
+                            MapField::Listed | MapField::Covered(_)
+                        )
+                    });
+            }
+            let sent = |value: &str| r.sought.iter().any(|text| filter_text_matches(text, value));
+            let elsewhere = labels(mapped.iter().copied().filter(|source| {
+                !candidates.iter().any(|candidate| candidate.id == source.id)
+                    && tag_values(source, &r.field).0.any(|value| sent(value))
+            }));
+            // A number is a known code more often than a guess, unless another source sends it.
+            unlisted = closed
+                && !listed.is_empty()
+                && !listed.iter().any(|value| sent(value))
+                && (!elsewhere.is_empty()
+                    || r.sought
+                        .iter()
+                        .all(|text| text.contains(char::is_alphabetic)));
+            if unlisted {
+                record_stage(
+                    &mut unlisted_values,
+                    unlisted_value(&r.field, &r.sought, listed, &elsewhere),
+                    r.stage_range,
+                );
+            }
+        }
+        if check_case && !unlisted && case_comparison(&r) {
+            let sources = candidates.iter().filter(of_event);
             let values = sources
                 .clone()
-                .filter_map(|s| samples.get(s.id.as_str())?.get(read.as_str()))
-                .flatten()
+                .flat_map(|s| {
+                    let sampled = samples
+                        .get(s.id.as_str())
+                        .and_then(|fields| fields.get(read.as_str()));
+                    sampled
+                        .into_iter()
+                        .flatten()
+                        .chain(tag_values(s, &r.field).0)
+                })
                 .collect::<Vec<_>>();
             if values.is_empty()
                 && sources
@@ -8515,6 +8635,11 @@ fn ground(
     warnings.extend(literal);
     warnings.extend(mapped_colons);
     warnings.extend(read_warnings);
+    warnings.extend(
+        unlisted_values
+            .into_iter()
+            .map(|(message, location)| warning_at("CQL_UNLISTED_VALUE", message, location)),
+    );
     warnings.extend(case_mismatches.into_iter().map(|field| {
         Diagnostic::warning(
             "CQL_VALUE_CASE",

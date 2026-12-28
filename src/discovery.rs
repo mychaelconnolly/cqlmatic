@@ -32,6 +32,9 @@ const STRATIFIED_KIND_CANDIDATES: [&str; 6] = [
     "#event.module",
     "#event.dataset",
 ];
+/// Fields in which the parsing standards say with a few words what an event is. Their values are
+/// listed for the checks. They are no kinds of records unless the request names them.
+const LISTED_VALUE_FIELDS: [&str; 3] = ["event.action", "event.code", "event.type[0]"];
 /// Tag namespaces every field run counts in its tag batch, before any tagged kind candidate.
 const TAG_CANDIDATES: [&str; 9] = [
     "#event_simpleName",
@@ -1500,6 +1503,11 @@ fn record_kind_candidates(r: &DiscoverRequest, graph: Graph) -> Vec<&str> {
             .iter()
             .map(String::as_str)
             .chain(STRATIFIED_KIND_CANDIDATES)
+            .chain(
+                LISTED_VALUE_FIELDS
+                    .into_iter()
+                    .filter(|_| graph == Graph::Current),
+            )
             .filter(|field| seen.insert(*field))
             .collect();
     }
@@ -1508,6 +1516,16 @@ fn record_kind_candidates(r: &DiscoverRequest, graph: Graph) -> Vec<&str> {
         .chain(r.kind_fields.iter().map(String::as_str))
         .filter(|field| seen.insert(*field))
         .collect()
+}
+/// Whether the run lists the values of a field only for the checks.
+fn values_only(r: &DiscoverRequest, field: &str) -> bool {
+    LISTED_VALUE_FIELDS.contains(&field) && !r.kind_fields.iter().any(|name| name == field)
+}
+/// The candidates whose rare values get a field listing of their own.
+fn rare_kind_candidates(r: &DiscoverRequest, graph: Graph) -> Vec<&str> {
+    let mut candidates = record_kind_candidates(r, graph);
+    candidates.retain(|field| !values_only(r, field));
+    candidates
 }
 /// The tag batch: every tag candidate, then each further tagged kind candidate, counted over the
 /// sample window, or over the full window when the field listing covers it.
@@ -1704,8 +1722,9 @@ fn kind_facets(
 enum ValueSource {
     /// A `value-facet` search of its own.
     Search(Probe),
-    /// Complete kind evidence, trimmed to its 25 most frequent positive values: the rows, and
-    /// the probe whose answer proves them.
+    /// Values that another probe of the run counted: the rows, and the probe whose answer proves
+    /// them. Complete kind evidence for a requested field, trimmed to its 25 most frequent positive
+    /// values, or the whole list of a field that every run lists.
     Kind {
         field: String,
         values: Vec<(String, u64)>,
@@ -1775,6 +1794,22 @@ fn value_sources(
             )?),
         });
     }
+    for field in LISTED_VALUE_FIELDS {
+        if graph != Graph::Current
+            || !kinds.contains(&field)
+            || r.value_fields.iter().any(|name| name == field)
+        {
+            continue;
+        }
+        let proof = kind_probe(r, s, graph, field)?;
+        if let Some(rows) = answered.get(&id(&proof)) {
+            sources.push(ValueSource::Kind {
+                field: field.into(),
+                values: kind_facet(rows, field, Some(kind_limit(graph, field)))?.values,
+                proof,
+            });
+        }
+    }
     Ok(sources)
 }
 /// The value searches a source still takes once its kind facets have answered.
@@ -1813,8 +1848,12 @@ struct KindFacet {
     truncated: bool,
 }
 impl KindFacet {
-    fn metadata(&self) -> Value {
-        json!({"field":self.field,"values":self.values.iter().map(|(value,_)|value).collect::<Vec<_>>(),"truncated":self.truncated})
+    fn metadata(&self, r: &DiscoverRequest) -> Value {
+        let mut kind = json!({"field":self.field,"values":self.values.iter().map(|(value,_)|value).collect::<Vec<_>>(),"truncated":self.truncated});
+        if values_only(r, &self.field) {
+            kind["values_only"] = json!(true);
+        }
+        kind
     }
 }
 fn lower_filter(predicate: Predicate, error: &str) -> Result<String, Diagnostic> {
@@ -1853,6 +1892,7 @@ fn kind_facet(rows: &[Value], field: &str, limit: Option<usize>) -> Result<KindF
     }
     let mut values = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut unusable = false;
     let count_field = facet_count_field(field);
     for row in rows {
         let count = number(row.get(count_field))?;
@@ -1860,8 +1900,14 @@ fn kind_facet(rows: &[Value], field: &str, limit: Option<usize>) -> Result<KindF
             .get(field)
             .and_then(Value::as_str)
             .ok_or_else(|| fail("Facet row requires a string discriminator value."))?;
-        literal_filter(field, value)
-            .map_err(|_| fail("Facet value cannot be expressed as a CQL literal."))?;
+        if literal_filter(field, value).is_err() {
+            // A list for the checks goes on without such a value, like a list that is cut off.
+            if LISTED_VALUE_FIELDS.contains(&field) {
+                unusable = true;
+                continue;
+            }
+            return Err(fail("Facet value cannot be expressed as a CQL literal."));
+        }
         if !seen.insert(value) {
             return Err(fail("Facet contains duplicate discriminator values."));
         }
@@ -1870,7 +1916,7 @@ fn kind_facet(rows: &[Value], field: &str, limit: Option<usize>) -> Result<KindF
     Ok(KindFacet {
         field: field.into(),
         values,
-        truncated: limit.is_some_and(|limit| rows.len() == limit),
+        truncated: unusable || limit.is_some_and(|limit| rows.len() == limit),
     })
 }
 fn population_counts(
@@ -2499,7 +2545,7 @@ fn stratified_source(
         };
         let positive_values =
             |facet: &KindFacet| facet.values.iter().filter(|(_, count)| *count > 0).count();
-        let candidates = record_kind_candidates(r, graph);
+        let candidates = rare_kind_candidates(r, graph);
         let chosen = candidates
             .iter()
             .filter_map(|field| facets.get(*field))
@@ -2602,7 +2648,7 @@ fn stratified_source(
                 || r.max_population_fields_per_source.is_some()
                 || r.kind_fields.iter().any(|name| name == field);
             if kind && !facet.values.is_empty() {
-                measured.record_kinds.push(facet.metadata());
+                measured.record_kinds.push(facet.metadata(r));
             }
         }
     }
@@ -2910,7 +2956,7 @@ fn live_source_searches(
         None => {
             let most = if stratified {
                 let cap = capped.unwrap_or(MAX_FIELDS_PER_SOURCE);
-                let rare = if record_kind_candidates(r, graph)
+                let rare = if rare_kind_candidates(r, graph)
                     .into_iter()
                     .any(|field| !(singleton && field == "#type"))
                 {
@@ -3127,13 +3173,16 @@ fn live_source_searches(
                 })
                 .count();
             let has_other_rare = stratified
-                && record_kind_candidates(r, graph).into_iter().any(|field| {
+                && rare_kind_candidates(r, graph).into_iter().any(|field| {
                     !(singleton && field == "#type")
                         && legal(field)
                         && !sel_plain.iter().any(|name| name.as_str() == field)
                 });
+            let sel_rare = sel_plain
+                .iter()
+                .any(|field| facets.contains(&field.as_str()) && !values_only(r, field));
             let rare_for = |listed_pf: usize| {
-                if stratified && (has_other_rare || listed_pf > 0) {
+                if stratified && (has_other_rare || sel_rare && listed_pf > 0) {
                     RARE_KIND_LIMIT
                 } else {
                     0
@@ -3859,7 +3908,7 @@ impl<B: SearchBackend> Run<'_, B> {
             full_window,
         )? {
             if !listing_incomplete || !facet.values.is_empty() {
-                measured.record_kinds.push(facet.metadata());
+                measured.record_kinds.push(facet.metadata(self.request));
             }
         }
         Ok(measured)
@@ -4098,7 +4147,7 @@ impl<B: SearchBackend> Run<'_, B> {
                     && let Some(facet) =
                         grouped_tag(&self.report.captures[volume].receipt.events, field)?
                 {
-                    record_kinds.push(facet.metadata());
+                    record_kinds.push(facet.metadata(self.request));
                 }
             }
             if self.graph == Graph::Current {
@@ -4980,6 +5029,20 @@ mod tests {
         assert!(base_measurement("volume", &[json!({"total":"3"})]).is_err());
         assert!(base_measurement("dataset-facet", &[json!({"events":"3"})]).is_err());
     }
+    #[test]
+    fn a_value_list_goes_on_without_a_value_that_cql_cannot_name() {
+        let rows = |field: &str| {
+            [
+                json!({field: "LOGIN", "events": 2}),
+                json!({field: "a\0b", "events": 1}),
+            ]
+        };
+        let list = kind_facet(&rows("event.action"), "event.action", Some(50)).unwrap();
+        assert_eq!(list.values, [("LOGIN".to_owned(), 2)]);
+        assert!(list.truncated);
+        assert!(kind_facet(&rows("event.kind"), "event.kind", Some(50)).is_err());
+    }
+
     #[test]
     fn value_facet_validation_and_events_field_alias() {
         assert_eq!(

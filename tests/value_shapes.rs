@@ -58,7 +58,10 @@ impl Source {
         match p.kind.as_str() {
             "volume" => vec![json!({"events":self.volume})],
             "volume-dataset" => vec![json!({"total":self.volume})],
-            "record-kind-facet" => vec![],
+            "record-kind-facet" => match p.field.as_deref() {
+                Some("event.action") => vec![json!({"event.action":"vpn.connect","events":50})],
+                _ => vec![],
+            },
             "fieldset" | "kind-fieldset" => {
                 self.fields.iter().map(|f| json!({"field":f})).collect()
             }

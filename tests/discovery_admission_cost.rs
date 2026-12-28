@@ -644,7 +644,7 @@ fn earlier_plan_checkpoints_outside_admission_stay_inspectable() {
 
     // A repository source: the sampleless plan keeps Quick's (4, 4, 21), 0.1.15 with its value
     // sample keeps (4, 4, 22), 0.1.16 and 0.1.20 list datasets with the volume, (3, 3, 21), and
-    // the current plan can take a second value sample.
+    // the current plan can take a second value sample and three value lists.
     let dir = Temp::new();
     confirm(
         &dir,
@@ -657,7 +657,7 @@ fn earlier_plan_checkpoints_outside_admission_stay_inspectable() {
         let cost = mcp::cost(&mcp::inspect_state(path).unwrap(), 0).searches;
         (cost.expected_low, cost.minimum_all_live, cost.expected_high)
     };
-    assert_eq!(figures(&path), (Some(3), Some(3), Some(22)));
+    assert_eq!(figures(&path), (Some(3), Some(3), Some(25)));
     as_plan_request(&dir, 0, "bounded-discovery-v6", |_| {});
     assert_eq!(figures(&path), (Some(3), Some(3), Some(21)));
     as_plan_request(&dir, 0, "bounded-discovery-v5", |_| {});
@@ -978,6 +978,8 @@ fn plain(prefix: &str, n: usize) -> Vec<String> {
 }
 /// A listing of exactly 10,000 rows counts as cut off.
 const CUT_OFF: usize = 10_000;
+/// The plain fields whose values a run lists for the checks where a listing names them.
+const VALUE_LISTS: [&str; 3] = ["event.action", "event.code", "event.type[0]"];
 
 // ---------------------------------------------------------------------------------------------
 // Exact facet reuse
@@ -1512,33 +1514,33 @@ fn value_fields_reuse_complete_kind_evidence_over_the_same_window() {
 
     // No path has a search for the values that the first search answers: the datasets always, and
     // the type of a literal type selector at the cheapest.
-    assert_eq!(estimate(&short_quick), (3, 3, 10));
+    assert_eq!(estimate(&short_quick), (3, 3, 13));
     let mut busy_short = busiest(plain("p", 30), false, &[]);
     busy_short.full = busy_short.sample.clone();
     busy_short.w = busy_short.a.clone();
     assert_eq!(
         searches(&short_quick, &World::of(&[("synthetic", busy_short)])),
-        10
+        13
     );
     let bare = Source::live(&["#Vendor"]).w(&[("#Vendor", 10)]);
     assert_eq!(
         searches(&short_quick, &World::of(&[("synthetic", bare)])),
         3
     );
-    assert_eq!(estimate(&longer_quick), (3, 3, 22));
+    assert_eq!(estimate(&longer_quick), (3, 3, 25));
     assert_eq!(
         estimate(&within_the_sample(request(
             &["synthetic"],
             json!({"value_fields":["#event.dataset"]})
         ))),
-        (3, 3, 209)
+        (3, 3, 212)
     );
     // Most: a listing that stopped at its limit does not name the requested tag, which then takes
     // a population search over the full window beside those of the listed fields.
     let r = request(&["synthetic"], json!({"value_fields":["#event.dataset"]}));
-    assert_eq!(estimate(&r), (3, 3, 221));
-    let cut_off = busiest(plain("p", CUT_OFF - 1), false, &[]);
-    assert_eq!(searches(&r, &World::of(&[("synthetic", cut_off)])), 221);
+    assert_eq!(estimate(&r), (3, 3, 224));
+    let cut_off = busiest(plain("p", CUT_OFF - 4), false, &[]);
+    assert_eq!(searches(&r, &World::of(&[("synthetic", cut_off)])), 224);
     assert_eq!(estimate(&pinned).0, 3);
     let mut both = quick(&[], json!({"value_fields":["#type","#event.dataset"]}));
     both.sources = pinned.sources.clone();
@@ -1782,7 +1784,7 @@ fn expected_cost(cost: &Value, used: u64, limit: u64) {
     assert_eq!(searches["used"], used, "{cost}");
     assert_eq!(searches["expected_low"], 4, "{cost}");
     assert_eq!(searches["minimum_all_live"], 6, "{cost}");
-    assert_eq!(searches["expected_high"], 44, "{cost}");
+    assert_eq!(searches["expected_high"], 50, "{cost}");
     assert_eq!(searches["limit"], limit, "{cost}");
     assert_eq!(searches["below_expected_high"], true, "{cost}");
 }
@@ -1824,11 +1826,11 @@ fn drive(dir: &Temp, quiet: &[&str], limit: u64, brief: bool) -> (Value, u64) {
 fn two_live_or_quiet() {
     let sources = [json!({"repo":"alpha_repo"}), json!({"repo":"bravo_repo"})];
     let planned = quick(&["alpha_repo", "bravo_repo"], json!({"max_queries":6}));
-    assert_eq!(estimate(&planned), (4, 6, 44));
+    assert_eq!(estimate(&planned), (4, 6, 50));
     let shown = discovery::initial_plan(&planned).unwrap();
     assert_eq!(
         shown["searches"],
-        json!({"expected_low":4,"minimum_all_live":6,"expected_high":44,"limit":6,"below_expected_high":true})
+        json!({"expected_low":4,"minimum_all_live":6,"expected_high":50,"limit":6,"below_expected_high":true})
     );
 
     // A limit of 5 cannot complete both sources live.
@@ -1950,14 +1952,16 @@ fn next_probe_maps_a_source_with_thousands_of_names() {
 // Reachable cost matrix
 // ---------------------------------------------------------------------------------------------
 
-/// The listing and counts of a source on its most expensive path: every facet measured, the
+/// The listing and counts of a source on its most expensive path: every facet and value list, the
 /// first discriminator multi-valued with ten rare kinds, and `fields` plain fields.
 fn busiest(fields: Vec<String>, fallback: bool, kinds: &[&str]) -> Source {
     let mut listed = fields;
     listed.push("event.kind".into());
+    listed.extend(strings(&VALUE_LISTS));
     listed.extend(kinds.iter().map(|kind| kind.to_string()));
     let mut tags: Vec<(&str, u64)> = TAGS.iter().map(|tag| (*tag, 50)).collect();
     tags.push(("event.kind", 50));
+    tags.extend(VALUE_LISTS.map(|field| (field, 50)));
     tags.extend(kinds.iter().map(|kind| (*kind, 50)));
     let rare: Vec<String> = (0..12).map(|index| format!("k{index:02}")).collect();
     let rare: Vec<(&str, u64)> = rare.iter().map(|kind| (kind.as_str(), 10)).collect();
@@ -1969,6 +1973,9 @@ fn busiest(fields: Vec<String>, fallback: bool, kinds: &[&str]) -> Source {
         .facet("#type", &[("synthetic", 50)])
         .facet("#event.kind", &[("synthetic", 50)])
         .facet("event.kind", &[("synthetic", 50)])
+        .facet("event.action", &[("synthetic", 50)])
+        .facet("event.code", &[("synthetic", 50)])
+        .facet("event.type[0]", &[("synthetic", 50)])
         .facet("#event.module", &[("synthetic", 50)]);
     if fallback {
         source.full = listed;
@@ -1981,9 +1988,9 @@ fn busiest(fields: Vec<String>, fallback: bool, kinds: &[&str]) -> Source {
 
 #[test]
 fn reachable_cost_matrix() {
-    // Quick, the full window longer than the sample window: cheapest 3, most 22.
+    // Quick, the full window longer than the sample window: cheapest 3, most 25.
     let r = quick(&["synthetic"], json!({}));
-    assert_eq!(estimate(&r), (3, 3, 22));
+    assert_eq!(estimate(&r), (3, 3, 25));
     let cheapest = World::of(&[(
         "synthetic",
         Source::live(&["#Vendor"]).a(&[("#Vendor", 10)]),
@@ -1999,53 +2006,53 @@ fn reachable_cost_matrix() {
         source
     };
     let probes = witness(&r, &World::of(&[("synthetic", split)])).0;
-    assert_eq!(probes.len(), 22, "{:?}", kinds(&probes));
+    assert_eq!(probes.len(), 25, "{:?}", kinds(&probes));
     assert_eq!(count(&probes, "value-sample"), 2);
     assert_eq!(count(&probes, "population"), 2);
-    assert_eq!(count(&probes, "record-kind-facet"), 5);
+    assert_eq!(count(&probes, "record-kind-facet"), 8);
     assert_eq!(count(&probes, "kind-fieldset"), 10);
     let sparse = busiest(plain("p", 25), true, &[]);
     let probes = witness(&r, &World::of(&[("synthetic", sparse)])).0;
-    assert_eq!(probes.len(), 11, "{:?}", kinds(&probes));
+    assert_eq!(probes.len(), 14, "{:?}", kinds(&probes));
     assert_eq!(count(&probes, "fieldset"), 2);
     assert_eq!(count(&probes, "population"), 1);
-    assert_eq!(count(&probes, "record-kind-facet"), 5);
+    assert_eq!(count(&probes, "record-kind-facet"), 8);
     assert_eq!(count(&probes, "kind-fieldset"), 0);
     // Quick, equal windows: no fallback, no rare-kind listing and one population window.
     let r = within_the_sample(quick(&["synthetic"], json!({})));
-    assert_eq!(estimate(&r), (3, 3, 10));
+    assert_eq!(estimate(&r), (3, 3, 13));
     let mut equal = busiest(plain("p", 30), false, &[]);
     equal.full = equal.sample.clone();
     equal.w = equal.a.clone();
     let probes = witness(&r, &World::of(&[("synthetic", equal)])).0;
-    assert_eq!(probes.len(), 10, "{:?}", kinds(&probes));
-    assert_eq!(count(&probes, "record-kind-facet"), 5);
+    assert_eq!(probes.len(), 13, "{:?}", kinds(&probes));
+    assert_eq!(count(&probes, "record-kind-facet"), 8);
     assert_eq!(count(&probes, "kind-fieldset"), 0);
     assert_eq!(searches(&r, &cheapest), 3);
 
     // Full, automatic fields: 4,000 fields, some of them from ten rare-kind listings, and two
     // value samples. After a fallback there are no rare listings and one value sample.
     let r = request(&["synthetic"], json!({}));
-    assert_eq!(estimate(&r), (3, 3, 221));
-    let mut most = busiest(plain("p", 3994), false, &[]);
+    assert_eq!(estimate(&r), (3, 3, 224));
+    let mut most = busiest(plain("p", 3991), false, &[]);
     most.rare = plain("r", 5);
     let probes = witness(&r, &World::of(&[("synthetic", most)])).0;
-    assert_eq!(probes.len(), 221);
+    assert_eq!(probes.len(), 224);
     assert_eq!(count(&probes, "kind-fieldset"), 10);
     assert_eq!(count(&probes, "value-sample"), 2);
-    let full = busiest(plain("p", 3999), true, &[]);
+    let full = busiest(plain("p", 3996), true, &[]);
     let probes = witness(&r, &World::of(&[("synthetic", full.clone())])).0;
-    assert_eq!(probes.len(), 210);
+    assert_eq!(probes.len(), 213);
     assert_eq!(count(&probes, "kind-fieldset"), 0);
     assert_eq!(searches(&r, &cheapest), 3);
 
     // Full, explicit plain fields: 1, 20, 21, 40 and 41 fields, with ten rare-kind listings.
     for (n, low, high) in [
-        (1, 5, 20),
-        (20, 5, 22),
-        (21, 6, 22),
-        (40, 6, 23),
-        (41, 7, 23),
+        (1, 5, 23),
+        (20, 5, 25),
+        (21, 6, 25),
+        (40, 6, 26),
+        (41, 7, 26),
     ] {
         let fields = plain("p", n);
         let r = request(
@@ -2084,7 +2091,7 @@ fn reachable_cost_matrix() {
         &["alpha", "bravo"],
         json!({"kind_fields":["custom.kind"],"value_fields":["value.field"]}),
     );
-    assert_eq!(estimate(&r), (5, 8, 48));
+    assert_eq!(estimate(&r), (5, 8, 54));
     let world = World::of(&[
         ("alpha", Source::quiet()),
         ("bravo", Source::live(&["#Vendor"]).a(&[("#Vendor", 10)])),
@@ -2094,7 +2101,7 @@ fn reachable_cost_matrix() {
         busiest(plain("p", 19), false, &["custom.kind"]).facet("custom.kind", &[("one", 5)]);
     busy.rare = plain("r", 5);
     let world = World::of(&[("alpha", busy.clone()), ("bravo", busy)]);
-    assert_eq!(searches(&r, &world), 48);
+    assert_eq!(searches(&r, &world), 54);
 
     // (a) Full with an explicit selection succeeds when it omits observed kind and value fields.
     let r = request(
@@ -2117,6 +2124,7 @@ fn reachable_cost_matrix() {
     // (b) Quick with an explicit selection that omits every requested stratified kind: beside a
     // complete listing no facet and no rare listing can occur in a completed run. A listing that
     // stopped at its limit proves no kind absent, so each takes a facet, which finds no events.
+    // The value lists need no place in the selection.
     let stratified = [
         "#event_simpleName",
         "#type",
@@ -2134,21 +2142,21 @@ fn reachable_cost_matrix() {
         r
     };
     let r = omitting(within_the_sample(quick(&["synthetic"], json!({}))));
-    assert_eq!(estimate(&r), (5, 5, 10));
+    assert_eq!(estimate(&r), (5, 5, 13));
     let mut cut_off = Source::live(&[]).w(&[("user", 10)]);
-    cut_off.sample = plain("p", CUT_OFF);
+    cut_off.sample = [plain("p", CUT_OFF - 3), strings(&VALUE_LISTS)].concat();
     let cut_off = World::of(&[("synthetic", cut_off)]);
     let probes = witness(&r, &cut_off).0;
-    assert_eq!(probes.len(), 10, "{:?}", kinds(&probes));
-    assert_eq!(count(&probes, "record-kind-facet"), 5);
+    assert_eq!(probes.len(), 13, "{:?}", kinds(&probes));
+    assert_eq!(count(&probes, "record-kind-facet"), 8);
     let user = Source::live(&["user"])
         .a(&[("user", 10)])
         .w(&[("user", 10)]);
     let probes = witness(&r, &World::of(&[("synthetic", user.clone())])).0;
     assert_eq!(probes.len(), 5);
     let r = omitting(quick(&["synthetic"], json!({})));
-    assert_eq!(estimate(&r), (5, 5, 10));
-    assert_eq!(searches(&r, &cut_off), 10);
+    assert_eq!(estimate(&r), (5, 5, 13));
+    assert_eq!(searches(&r, &cut_off), 13);
     // The selected name is sampled even where the recent listing did not name it.
     let unlisted = Source::live(&["other"]).w(&[("user", 10)]);
     assert_eq!(searches(&r, &World::of(&[("synthetic", unlisted)])), 5);
@@ -2215,10 +2223,10 @@ fn reachable_cost_matrix() {
     // an explicit selection fail.
     let custom = plain("kind.", 21);
     let r = quick(&["synthetic"], json!({"kind_fields":custom}));
-    assert_eq!(estimate(&r).2, 41);
+    assert_eq!(estimate(&r).2, 44);
     // With 20 every field is of one window. Beside 19 a field of a rare kind takes the last place,
     // one facet less, and a population search and a value sample of its own.
-    for (kinds, most) in [(20, 40), (19, 41)] {
+    for (kinds, most) in [(20, 43), (19, 44)] {
         let mut listed = busiest(vec![], false, &[]);
         listed.rare = plain("r", 5);
         listed.sample.extend(custom[..kinds].iter().cloned());
@@ -2236,20 +2244,20 @@ fn reachable_cost_matrix() {
     let listed = Source::live(&["kind.0001", "user"]);
     assert!(plan(&omitted, &World::of(&[("synthetic", listed)])).is_err());
 
-    // Above the 1,000-search ceiling: five Full sources can take 1,105 searches and 100 Quick
-    // sources 2,200. The highest total within the limit completes; the most exhausts it.
+    // Above the 1,000-search ceiling: five Full sources can take 1,120 searches and 100 Quick
+    // sources 2,500. The highest total within the limit completes; the most exhausts it.
     let names: Vec<String> = (0..5).map(|index| format!("full-{index}")).collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let r = request(&refs, json!({}));
-    assert_eq!(estimate(&r), (4 + 3, 15, 1105));
+    assert_eq!(estimate(&r), (4 + 3, 15, 1120));
     let shown = discovery::initial_plan(&r).unwrap();
-    assert_eq!(shown["searches"]["expected_high"], 1105);
+    assert_eq!(shown["searches"]["expected_high"], 1120);
     assert_eq!(shown["searches"]["below_expected_high"], true);
     let mut sources: Vec<(&str, Source)> =
         refs[..4].iter().map(|name| (*name, full.clone())).collect();
-    // 4 × 210 plus 160: two base searches, the fallback, the tag batch, five facets, 150
-    // population chunks and the value sample.
-    sources.push((refs[4], busiest(plain("p", 2999), true, &[])));
+    // 4 × 213 plus 148: two base searches, the fallback, the tag batch, five facets, three value
+    // lists, 135 population chunks and the value sample.
+    sources.push((refs[4], busiest(plain("p", 2696), true, &[])));
     let at_ceiling = World::of(&sources);
     let probes = witness(&r, &at_ceiling).0;
     assert_eq!(probes.len(), 1000);
@@ -2260,7 +2268,7 @@ fn reachable_cost_matrix() {
             .collect::<Vec<_>>(),
     );
     let planned = plan(&r, &most).unwrap();
-    assert_eq!(planned.len(), 1050);
+    assert_eq!(planned.len(), 1065);
     let (emitted, result, _) = native(&r, &most, &planned);
     assert_eq!(emitted.len(), 1000);
     assert!(
@@ -2273,23 +2281,23 @@ fn reachable_cost_matrix() {
     let names: Vec<String> = (0..100).map(|index| format!("quick-{index:03}")).collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let r = quick(&refs, json!({}));
-    assert_eq!(estimate(&r), (99 + 3, 300, 2200));
+    assert_eq!(estimate(&r), (99 + 3, 300, 2500));
     let busy = {
         let mut source = busiest(plain("p", 19), false, &[]);
         source.rare = plain("r", 5);
         source
     };
-    // 42 × 22 plus 9 × 3 on the cheapest path plus 49 quiet sources.
-    let mut sources: Vec<(&str, Source)> = refs[..42]
+    // 37 × 25 plus 6 × 3 on the cheapest path plus 57 quiet sources.
+    let mut sources: Vec<(&str, Source)> = refs[..37]
         .iter()
         .map(|name| (*name, busy.clone()))
         .collect();
     sources.extend(
-        refs[42..51]
+        refs[37..43]
             .iter()
             .map(|name| (*name, Source::live(&["#Vendor"]).a(&[("#Vendor", 10)]))),
     );
-    sources.extend(refs[51..].iter().map(|name| (*name, Source::quiet())));
+    sources.extend(refs[43..].iter().map(|name| (*name, Source::quiet())));
     assert_eq!(witness(&r, &World::of(&sources)).0.len(), 1000);
     let most = World::of(
         &refs
@@ -2298,7 +2306,7 @@ fn reachable_cost_matrix() {
             .collect::<Vec<_>>(),
     );
     let planned = plan(&r, &most).unwrap();
-    assert_eq!(planned.len(), 2200);
+    assert_eq!(planned.len(), 2500);
     let (emitted, result, _) = native(&r, &most, &planned);
     assert_eq!(emitted.len(), 1000);
     assert!(result.is_err());
@@ -2325,7 +2333,7 @@ fn positive_omitted_requested_tag_refuses_immediately_after_tag_batch() {
     action["population_fields"] = json!([{"source":{"repo":"demo"},"fields":["user"]}]);
     let prepared = call(&dir, action);
     assert_eq!(
-        prepared["action"]["relay"]["cost"]["searches"]["expected_high"], 10,
+        prepared["action"]["relay"]["cost"]["searches"]["expected_high"], 13,
         "{prepared}"
     );
 
@@ -2426,7 +2434,8 @@ fn positive_omitted_requested_tag_refuses_immediately_after_tag_batch() {
 fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
     // Full with explicit 22 fields (event.kind, custom.kind, 18 plain, #Vendor, #ecs.version):
     // 12 after a fallback, 13 with one or both kinds and a rare kind listed, 14 beside a listing
-    // that stopped at its limit, and 24 with ten rare kinds and a field of earlier events only.
+    // that stopped at its limit, and 27 with ten rare kinds, the value lists and a field of
+    // earlier events only.
     let mut selected = vec!["event.kind".to_string(), "custom.kind".to_string()];
     selected.extend(plain("ord.", 18));
     selected.push("#Vendor".into());
@@ -2437,11 +2446,11 @@ fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
     );
     r.population_fields =
         serde_json::from_value(json!([{"source":{"repo":"demo"},"fields":selected}])).unwrap();
-    assert_eq!(estimate(&r), (5, 5, 24));
+    assert_eq!(estimate(&r), (5, 5, 27));
     let shown = discovery::initial_plan(&r).unwrap();
-    assert_eq!(shown["searches"]["expected_high"], 24);
+    assert_eq!(shown["searches"]["expected_high"], 27);
     assert_eq!(shown["searches"]["below_expected_high"], true);
-    r.max_queries = 24;
+    r.max_queries = 27;
     let shown = discovery::initial_plan(&r).unwrap();
     assert_eq!(shown["searches"]["below_expected_high"], false);
 
@@ -2509,11 +2518,13 @@ fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
     assert_eq!(searches(&r, &world), 14);
 
     // Path 5: the same source has ten rare kinds, each with a listing of its own, and a field that
-    // only earlier events have, with a value sample of its own (3 + 6 + 10 + 3 + 2 = 24).
+    // only earlier events have, with a value sample of its own. Its listing also names the fields
+    // of the value lists (3 + 6 + 3 + 10 + 3 + 2 = 27).
     let rare: Vec<String> = (0..10).map(|index| format!("rare-{index}")).collect();
     let rare: Vec<(&str, u64)> = rare.iter().map(|kind| (kind.as_str(), 10)).collect();
-    let cut_off = cut_off.facet("#type", &rare).w(&[("ord.0001", 10)]);
-    assert_eq!(searches(&r, &World::of(&[("demo", cut_off)])), 24);
+    let mut cut_off = cut_off.facet("#type", &rare).w(&[("ord.0001", 10)]);
+    cut_off.sample.splice(..3, strings(&VALUE_LISTS));
+    assert_eq!(searches(&r, &World::of(&[("demo", cut_off)])), 27);
 
     // Capped automatic over a 15-minute window with `cap` custom tagged kinds:
     // mandatory same-window tags occupy slots and reuse the tag batch. Every tag positive fills
@@ -2521,12 +2532,12 @@ fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
     // takes its slot, at the same old cost plus the sample. The listing covers the whole
     // window, so a multi-valued kind takes no rare-kind listing.
     for (cap, expected_max) in [
-        (1usize, 10u32),
-        (2, 11),
-        (19, 29),
-        (20, 30),
-        (21, 31),
-        (40, 51),
+        (1usize, 13u32),
+        (2, 14),
+        (19, 32),
+        (20, 33),
+        (21, 34),
+        (40, 54),
     ] {
         let custom_tags: Vec<String> = (1..=cap).map(|i| format!("#custom.tag{i:02}")).collect();
         let r = within_the_sample(request(
@@ -2534,13 +2545,16 @@ fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
             json!({"max_population_fields_per_source":cap,"kind_fields":custom_tags}),
         ));
         assert_eq!(estimate(&r).2, expected_max, "cap={cap}");
-        let mut src = Source::live(&["event.kind"]);
+        let mut src = Source::live(&["event.kind", "event.action", "event.code", "event.type[0]"]);
         for tag in [
             "#type",
             "#event.module",
             "#event.kind",
             "#event_simpleName",
             "event.kind",
+            "event.action",
+            "event.code",
+            "event.type[0]",
         ] {
             src.w.insert(tag.into(), 100);
         }
@@ -2555,7 +2569,10 @@ fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
             .facet("#event.module", &[("m1", 10)])
             .facet("#event.kind", &[("k1", 10)])
             .facet("#event_simpleName", &[("s1", 10)])
-            .facet("event.kind", &[("e1", 10)]);
+            .facet("event.kind", &[("e1", 10)])
+            .facet("event.action", &[("a1", 10)])
+            .facet("event.code", &[("o1", 10)])
+            .facet("event.type[0]", &[("t1", 10)]);
         src.rare = vec!["extra.plain".into()];
         let (probes, _, _) = witness(&r, &World::of(&[("demo", src.clone())]));
         assert_eq!(probes.len(), expected_max as usize - 1, "cap={cap}");
@@ -2567,21 +2584,24 @@ fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
         assert_eq!(count(&probes, "value-sample"), 1, "cap={cap}");
     }
 
-    // Over a split window, unlisted mandatory tags go to full-window population and reach 62 at
-    // cap=40; with one tag absent the listed plain field takes its slot and its sample: 63.
+    // Over a split window, unlisted mandatory tags go to full-window population and reach 65 at
+    // cap=40; with one tag absent a listed plain field takes its slot and its sample: 66.
     let custom_tags: Vec<String> = (1..=40).map(|i| format!("#custom.tag{i:02}")).collect();
     let split_40 = request(
         &["demo"],
         json!({"max_population_fields_per_source":40,"kind_fields":custom_tags}),
     );
-    assert_eq!(estimate(&split_40).2, 63);
-    let mut src = Source::live(&["event.kind"]);
+    assert_eq!(estimate(&split_40).2, 66);
+    let mut src = Source::live(&["event.kind", "event.action", "event.code", "event.type[0]"]);
     for tag in [
         "#type",
         "#event.module",
         "#event.kind",
         "#event_simpleName",
         "event.kind",
+        "event.action",
+        "event.code",
+        "event.type[0]",
     ] {
         src.a.insert(tag.into(), 100);
         src.w.insert(tag.into(), 100);
@@ -2598,24 +2618,34 @@ fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
         .facet("#event.module", &[("m1", 10)])
         .facet("#event.kind", &[("k1", 10)])
         .facet("#event_simpleName", &[("s1", 10)])
-        .facet("event.kind", &[("e1", 10)]);
+        .facet("event.kind", &[("e1", 10)])
+        .facet("event.action", &[("a1", 10)])
+        .facet("event.code", &[("o1", 10)])
+        .facet("event.type[0]", &[("t1", 10)]);
     assert_eq!(
         searches(&split_40, &World::of(&[("demo", src.clone())])),
-        62
+        65
     );
     let last = custom_tags.last().unwrap().clone();
     src.a.insert(last.clone(), 0);
     src.w.insert(last, 0);
     let (probes, _, _) = witness(&split_40, &World::of(&[("demo", src)]));
-    assert_eq!(probes.len(), 63);
+    assert_eq!(probes.len(), 66);
     let sample = probes.iter().find(|p| p.kind == "value-sample").unwrap();
-    assert_eq!(sample.fields, ["event.kind"]);
+    assert_eq!(sample.fields, ["event.action"]);
 
-    // Quick with one additional plain kind activates at 23 and matches expected_high = 23: its
-    // recent listing names both plain kinds and a rare kind lists fields of its own.
+    // Quick with one additional plain kind activates at 26 and matches expected_high = 26: its
+    // recent listing names both plain kinds and the fields of the value lists, and a rare kind
+    // lists fields of its own.
     let r = quick(&["demo"], json!({"kind_fields":["custom.kind"]}));
-    assert_eq!(estimate(&r).2, 23);
-    let mut src = Source::live(&["event.kind", "custom.kind"]);
+    assert_eq!(estimate(&r).2, 26);
+    let mut src = Source::live(&[
+        "event.kind",
+        "custom.kind",
+        "event.action",
+        "event.code",
+        "event.type[0]",
+    ]);
     src.rare = plain("r", 5);
     for tag in [
         "#type",
@@ -2624,6 +2654,9 @@ fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
         "#event_simpleName",
         "event.kind",
         "custom.kind",
+        "event.action",
+        "event.code",
+        "event.type[0]",
     ] {
         src.a.insert(tag.into(), 100);
     }
@@ -2633,8 +2666,11 @@ fn coupled_maxima_and_extra_plain_kind_are_exact_and_witnessed() {
         .facet("#event.kind", &[("k1", 10)])
         .facet("#event_simpleName", &[("s1", 10)])
         .facet("event.kind", &[("e1", 10)])
-        .facet("custom.kind", &[("c1", 10)]);
-    assert_eq!(searches(&r, &World::of(&[("demo", src)])), 23);
+        .facet("custom.kind", &[("c1", 10)])
+        .facet("event.action", &[("a1", 10)])
+        .facet("event.code", &[("o1", 10)])
+        .facet("event.type[0]", &[("t1", 10)]);
+    assert_eq!(searches(&r, &World::of(&[("demo", src)])), 26);
 }
 
 #[test]

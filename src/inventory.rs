@@ -8397,7 +8397,7 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
             steps.extend(unlisted);
             if quick && open.interpretation_review > 0 {
                 steps.push(format!(
-                    "Describe each selected source that has no description, with review-source (review in the menu). Look at its records first: one authorized search per source, which counts the values of the field that tells its kinds of records apart. {REVIEW_TEXTS} A batch can hold the reviews and the reconcile."
+                    "Describe each selected source that has no description, with review-source (review in the menu). The map lists the values of its tags, event.action, event.code and event.type[0]. If another field tells its kinds of records apart, count the values of that field with one authorized search. {REVIEW_TEXTS} A batch can hold the reviews and the reconcile."
                 ));
             }
             reconcile(&mut steps);
