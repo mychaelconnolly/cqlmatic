@@ -17,6 +17,9 @@ use crate::{
     mcp, sha256_hex,
 };
 
+/// The hosted tool leaves out why a search was refused or failed. Falcon's log keeps the reason.
+const REASON_LOOKUP: &str = " Falcon logs the reason. With permission to read audit logs, search `audit_view` around that time with `#repo=\"humio-activity\" error!=\"none\" queryInput=\"*PART OF THE QUERY*\" | tail(1) | table([message, exceptionMessage, error])`.";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -332,13 +335,14 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
     let normalized = match mcp::normalize(&raw) {
         Ok(normalized) => normalized,
         Err(diagnostic) => {
+            let ending = mcp::assess_error_ending(&raw);
             let timeout = (
                 "RESULT_TIMEOUT",
                 "The MCP search tool timed out. Narrow the search or time range and run it again.",
             );
             let (code, message) = match diagnostic.code.as_str() {
                 "MCP_DEADLINE" => timeout,
-                "MCP_TOOL_ERROR" => match mcp::assess_error_ending(&raw) {
+                "MCP_TOOL_ERROR" => match ending {
                     Some("timed-out") => timeout,
                     Some("not-started") => (
                         "RESULT_ERROR",
@@ -359,10 +363,11 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
                     "The saved MCP result has an unsupported shape or exceeds the size limit.",
                 ),
             };
-            result.add(
-                AssessOutcome::Inconclusive,
-                Diagnostic::warning(code, message),
-            );
+            let mut finding = Diagnostic::warning(code, message);
+            if code == "RESULT_ERROR" && ending.is_some() {
+                finding.message.push_str(REASON_LOOKUP);
+            }
+            result.add(AssessOutcome::Inconclusive, finding);
             return result;
         }
     };
