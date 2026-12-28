@@ -222,6 +222,16 @@ fn a_pipe_in_a_command_or_in_flags_is_information() {
             "CommandLine=/curl|bash/",
         ),
         (r#"description="*curl*|*bash*""#, "description=/curl|bash/"),
+        // An anchor or an inline flag shows a regex, whatever the field holds.
+        (r#"tcpFlags="^SYN|ACK$""#, "tcpFlags=/^SYN|ACK$/"),
+        (
+            r#"in(tcpFlags, values=["(?i)SYN|ACK"])"#,
+            "tcpFlags=/SYN|ACK/i",
+        ),
+        (
+            r#"CommandLine=".*curl.*|.*bash.*""#,
+            "CommandLine=/.*curl.*|.*bash.*/",
+        ),
     ] {
         warns(original, "CQL_PATTERN_AS_TEXT", &format!("write {fixed}."));
     }

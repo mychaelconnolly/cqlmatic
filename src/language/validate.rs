@@ -7425,12 +7425,8 @@ impl Checker<'_> {
     }
 
     /// A key such as `alice|srv1` that an earlier step joined with `format("%s|%s", …)`.
-    /// An anchor or an inline flag at the start shows a regex, whoever wrote the pipe.
     fn pipe_from_query(&self, name: &str, value: &str) -> bool {
-        value.contains('|')
-            && !["^", "(?", ".*"]
-                .iter()
-                .any(|start| value.starts_with(start))
+        quoted_patterns::plain_pipe(value)
             && self.local_binding(name).is_none()
             && self.silent.may_hold_pipe(name)
     }

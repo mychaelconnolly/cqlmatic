@@ -152,10 +152,19 @@ impl Intent<'_> {
     }
 }
 
+/// Whether the pipe can belong to the text. An anchor, an inline flag or `.*` at the start shows
+/// a regex, whatever the field holds.
+pub(in crate::language) fn plain_pipe(text: &str) -> bool {
+    text.contains('|')
+        && !["^", "(?", ".*"]
+            .iter()
+            .any(|start| text.starts_with(start))
+}
+
 /// Whether the field can hold the pipe itself, as in `SYN|ACK` or `curl … | bash`.
 pub(in crate::language) fn holds_pipe(name: Option<&str>, text: &str) -> bool {
     let wildcards = text.contains("*|") || text.contains("|*");
-    text.contains('|')
+    plain_pipe(text)
         && name.is_some_and(|name| {
             validate::separated_field_words(name)
                 .split_whitespace()
