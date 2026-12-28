@@ -28,12 +28,15 @@ const MONTHS: &[&str] = &[
 enum Output {
     Text(&'static str),
     Name(&'static str, &'static [&'static str]),
+    Lower,
+    Upper,
+    DecoratedNumber,
     Subnet,
     Position,
     Distance(i64),
     Hex,
     EpochSeconds,
-    GroupedNumber,
+    GroupedNumber { single_conversion: bool },
 }
 
 /// Facts about the values last written in this pipeline, before the current step runs.
@@ -467,6 +470,8 @@ fn call_fact(resolved: &catalog::ResolvedCall<'_>) -> Option<Output> {
         "time:dayOfWeekName" | "time:monthName" | "formatDuration" => Output::Text(name),
         "formatTime" if nonnumeric_time_format(text("format")?) => Output::Text(name),
         "format" => format_output(text("format")?)?,
+        "lower" => Output::Lower,
+        "upper" => Output::Upper,
         "unit:convert" if args.get("keepUnit").and_then(|v| v.boolean()) == Some(true) => {
             Output::Text(name)
         }
@@ -503,6 +508,8 @@ fn format_output(mut format: &str) -> Option<Output> {
     }
     let mut literals = String::new();
     let mut grouped = false;
+    let mut conversions = 0;
+    let mut suffixed_number = false;
     while let Some((literal, directive)) = format.split_once('%') {
         literals.push_str(literal);
         let end = directive.find(|c: char| c.is_ascii_alphabetic() || c == '%')?;
@@ -512,23 +519,39 @@ fn format_output(mut format: &str) -> Option<Output> {
             "%" => literals.push('%'),
             "n" => literals.push('\n'),
             "t" | "T" => {
+                conversions += 1;
                 format = rest.get(1..)?;
                 continue;
             }
-            "d" | "f" | "e" | "E" | "g" | "G" => grouped |= options.contains(','),
-            _ => {}
+            "d" | "i" | "f" | "F" | "e" | "E" | "g" | "G" => {
+                conversions += 1;
+                grouped |= options.contains(',');
+                let options = options.split_once('$').map_or(options, |(_, rest)| rest);
+                let width = options.trim_start_matches(['<', '-', '+', ' ', '#', '0', ',']);
+                let flags = &options[..options.len() - width.len()];
+                let zero_padded =
+                    flags.contains('0') && width.starts_with(|ch: char| ch.is_ascii_digit());
+                suffixed_number |= !zero_padded && !rest.trim().is_empty();
+            }
+            _ => conversions += 1,
         }
         format = rest;
     }
     literals.push_str(format);
-    if literals
+    let nonnumeric_literals = literals
         .trim()
         .chars()
-        .any(|c| !c.is_ascii_digit() && !matches!(c, '+' | '-' | '.' | 'e' | 'E'))
-    {
-        Some(Output::Text("format"))
+        .any(|c| !c.is_ascii_digit() && !matches!(c, '+' | '-' | '.' | 'e' | 'E'));
+    if nonnumeric_literals {
+        Some(if (suffixed_number || grouped) && conversions == 1 {
+            Output::DecoratedNumber
+        } else {
+            Output::Text("format")
+        })
     } else {
-        grouped.then_some(Output::GroupedNumber)
+        grouped.then_some(Output::GroupedNumber {
+            single_conversion: conversions == 1,
+        })
     }
 }
 
@@ -538,13 +561,19 @@ impl Checker<'_> {
         call: &Call,
         spec: &catalog::Function,
         args: &BTreeMap<String, &Value>,
+        scalar: bool,
     ) {
         let value = |name| args.get(name).copied();
         let input = || value("field").and_then(catalog::static_field_name);
         match spec.name {
             "parseInt"
                 if !args.contains_key("radix")
-                    && !input().is_some_and(|name| self.silent.at(name) == Some(&Output::Hex)) =>
+                    && !input().is_some_and(|name| {
+                        self.silent.at(name) == Some(&Output::Hex)
+                            || separated_field_words(name)
+                                .split_whitespace()
+                                .any(|word| matches!(word, "hex" | "hexadecimal"))
+                    }) =>
             {
                 self.emit("CQL_PARSEINT_RADIX", "parseInt() reads hexadecimal unless radix is set, so 443 becomes 1091. Write radix=10 for decimal numbers or radix=16 for hexadecimal.", Some(call), true);
             }
@@ -582,7 +611,8 @@ impl Checker<'_> {
                 let shown = value("percentage").expect("percentage is present").render();
                 self.info("CQL_SAMPLE_PERCENT", format!("sample({shown}) keeps about {percentage} percent of the events. For half of them write sample(50)."), Some(call));
             }
-            "in" if value("ignoreCase").is_none_or(|v| v.boolean() == Some(false))
+            "in" if scalar
+                && value("ignoreCase").is_none_or(|v| v.boolean() == Some(false))
                 && let Some(input) = input()
                 && let Some(values) = value("values").filter(|v| !has_parameter(v)) =>
             {
@@ -606,13 +636,44 @@ impl Checker<'_> {
                 } else {
                     "sortby"
                 };
-                if let Some(name) = value(keys)
+                let types = value("type").and_then(Value::string_array);
+                for (index, name) in value(keys)
                     .and_then(catalog::static_field_list)
                     .into_iter()
                     .flatten()
-                    .find(|name| self.formatted_field(name) == Some("formatDuration"))
+                    .enumerate()
                 {
-                    self.emit("CQL_TEXT_AGGREGATE", format!("formatDuration() turned {} into text such as 1m10s. {}() cannot sort those strings by duration. Sort the numeric duration before formatting it.", field(name), spec.name), Some(call), true);
+                    let kind = types
+                        .as_ref()
+                        .and_then(|types| types.get(if types.len() == 1 { 0 } else { index }));
+                    let message = match self.silent.at(name) {
+                        Some(Output::Text("formatDuration")) => format!(
+                            "formatDuration() turned {} into text such as 1m10s. {}() cannot sort those strings by duration. Sort the numeric duration before formatting it.",
+                            field(name),
+                            spec.name
+                        ),
+                        Some(
+                            output @ (Output::GroupedNumber {
+                                single_conversion: true,
+                            }
+                            | Output::DecoratedNumber),
+                        ) if kind.is_none_or(|kind| kind != "string")
+                            && value("type").is_none_or(|value| !has_parameter(value)) =>
+                        {
+                            let example = if matches!(output, Output::GroupedNumber { .. }) {
+                                "such as 1,234, so 999 sorts above 1,000,000 in descending order"
+                            } else {
+                                "with extra characters, so a value starting with 9 sorts above one starting with 10 in descending order"
+                            };
+                            format!(
+                                "format() turned {} into text {example} in {}(). Sort by the number first and format it afterwards.",
+                                field(name),
+                                spec.name
+                            )
+                        }
+                        _ => continue,
+                    };
+                    self.emit("CQL_TEXT_AGGREGATE", message, Some(call), true);
                 }
             }
             name if name.starts_with("time:") && spec.argument_kind("field") == Some("f") => {
@@ -645,14 +706,14 @@ impl Checker<'_> {
         }
         match self.silent.at(field)? {
             Output::Text(writer) | Output::Name(writer, _) => Some(writer),
-            Output::GroupedNumber => Some("format"),
+            Output::GroupedNumber { .. } | Output::DecoratedNumber => Some("format"),
             _ => None,
         }
     }
 
     fn numeric_read(&mut self, writer: &str, input: &str, consumer: &str, call: Option<&Call>) {
         let name = field(input);
-        if self.silent.at(input) == Some(&Output::GroupedNumber) {
+        if matches!(self.silent.at(input), Some(Output::GroupedNumber { .. })) {
             let (code, remedy) = if consumer.is_empty() {
                 (
                     "CQL_TEXT_ARITHMETIC",
@@ -717,16 +778,33 @@ impl Checker<'_> {
             return;
         }
         if let Value::String(text) = value
-            && op == "=="
+            && matches!(op, "==" | "!=")
         {
-            self.silent_texts(field, &[text]);
+            let written = match self.silent.at(field) {
+                Some(Output::Lower) => Some(WrittenTexts::Lower),
+                Some(Output::Upper) => Some(WrittenTexts::Upper),
+                _ => None,
+            };
+            if let Some(written) = written {
+                if exact_filter_value(text)
+                    && let Some((code, message)) = written.advice(vec![text])
+                {
+                    self.emit(code, message, None, true);
+                }
+            } else {
+                self.silent_texts(field, &[text]);
+            }
         }
         if let Some(number) = numeric_literal(value) {
             self.silent_number(field, op, number);
         }
     }
 
-    pub(super) fn silent_filter(&mut self, filter: &Filter) {
+    pub(super) fn silent_filter_numbers(
+        &mut self,
+        filter: &Filter,
+        present: &impl Fn(&str) -> bool,
+    ) {
         match filter {
             Filter::Compare {
                 field,
@@ -737,15 +815,22 @@ impl Checker<'_> {
                 if let Ok(number) = text.parse::<f64>()
                     && number.is_finite()
                 {
-                    self.silent_number(field, op, number);
-                }
-                if op == "=" {
-                    self.silent_texts(field, &[text]);
+                    if op == "!="
+                        && number == -1.0
+                        && !present(field)
+                        && self.silent.at(field) == Some(&Output::Position)
+                        && self.local_binding(field).is_none()
+                    {
+                        let shown = super::field(field);
+                        self.emit("CQL_TEXT_NEVER_WRITTEN", format!("text:positionOf() leaves {shown} out when there is no match, and {shown}!=-1 keeps those events too. Write {shown}=*."), None, true);
+                    } else {
+                        self.silent_number(field, op, number);
+                    }
                 }
             }
             Filter::And(filters) | Filter::Or(filters) if !filter_sets_fields(filter) => {
                 for filter in filters {
-                    self.silent_filter(filter);
+                    self.silent_filter_numbers(filter, present);
                 }
             }
             _ => {}
@@ -804,6 +889,18 @@ impl Checker<'_> {
             }
             Some(Output::Position) if op == ">" && value == 0.0 => {
                 self.info("CQL_POSITION_START", format!("text:positionOf() starts at zero, so {shown}>0 skips matches at the start. Use {shown}>=0 or {shown}=* to include them."), None);
+            }
+            Some(Output::Distance(cap))
+                if *cap >= 0
+                    && (matches!(op, ">" | ">=" | "=" | "==") && value > *cap as f64
+                        || op == ">" && value == *cap as f64) =>
+            {
+                let remedy = if value < 100.0 || value == 100.0 && op != ">" {
+                    "Set a larger maxDistance to match distances in this range."
+                } else {
+                    "Lower the comparison threshold. The largest maxDistance is 100."
+                };
+                self.emit("CQL_DISTANCE_CAP", format!("Distances above maxDistance are returned as {cap}, so {shown}{op}{value} never matches. {remedy}"), None, true);
             }
             Some(Output::Distance(cap))
                 if *cap >= 0

@@ -1674,3 +1674,157 @@ fn generation_checks_the_same_function_result() {
         generate(json!([field, {"name": "radix", "value": {"kind": "literal", "value": 10}}]));
     assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
 }
+
+#[test]
+fn sorting_decorated_numbers_warns_per_numeric_key() {
+    for query in [
+        r#"n := format("%,.0f", field=n) | sort(n, order=desc,limit=10)"#,
+        r#"n := format("%.1f s", field=n) | sort(n,type=number,limit=10)"#,
+        r#"n := format("%.1f%%", field=n) | sort([tag,n],type=[string,number],limit=10)"#,
+        r#"format("%,.0f", field=n,as=shown) | table([label,shown],sortby=[label,shown],type=[string,number])"#,
+        r#"n := format("%.1f s", field=n) | table([n],sortby=n)"#,
+    ] {
+        silent_warning(query, "CQL_TEXT_AGGREGATE", "Sort by the number first");
+    }
+    silent_ready(&[
+        r#"sort(n,limit=10) | n := format("%,.0f",field=n)"#,
+        r#"shown := format("%.1f s",field=n) | sort(n,limit=10)"#,
+        r#"n := format("%,.0f",field=n) | sort(n,type=string,limit=10)"#,
+        r#"n := format("%.1f s",field=n) | sort([tag,n],type=[number,string],limit=10)"#,
+        r#"n := format("%.2f",field=n) | sort(n,limit=10)"#,
+        r#"n := format("%d",field=n) | sort(n,limit=10)"#,
+        r#"n := format("%06d",field=n) | sort(n,limit=10)"#,
+        r#"n := format("n%06.0f",field=n) | sort(n,limit=10)"#,
+        r#"n := format("%s s",field=n) | sort(n,limit=10)"#,
+        r#"n := format("%1$,.0f %1$s",field=n) | sort(n,limit=10)"#,
+        r#"n := format("%.0f s",field=n) | n := original | sort(n,limit=10)"#,
+    ]);
+}
+
+#[test]
+fn silent_text_exclusions_use_the_written_form() {
+    for (query, hint) in [
+        (r#"time:dayOfWeekName(as=day) | day != "Sat""#, "Saturday"),
+        (
+            r#"time:dayOfWeekName(as=day) | not day = "Sat""#,
+            "Saturday",
+        ),
+        (
+            r#"time:dayOfWeekName(as=day) | !in(day,values=["Sat","Sun"])"#,
+            "Saturday",
+        ),
+        (
+            r#"day := time:dayOfWeekName() | test(day != "Sat")"#,
+            "Saturday",
+        ),
+        (r#"time:monthName(as=month) | month != "Jan""#, "January"),
+        (
+            r#"subnet(address,bits=24,as=n) | n != "203.0.113.0/24""#,
+            "203.0.113.0",
+        ),
+        (
+            r#"time:dayOfWeekName(as=day) | day!="Sat" day!="Sun""#,
+            "Saturday",
+        ),
+    ] {
+        silent_warning(query, "CQL_TEXT_NEVER_WRITTEN", hint);
+    }
+    silent_ready(&[
+        r#"time:dayOfWeekName(as=day) | day != "Saturday""#,
+        r#"time:dayOfWeekName(as=day) | not day = "Saturday""#,
+        r#"time:dayOfWeekName(as=day) | !in(day,values=["Saturday","Sunday"])"#,
+        r#"time:dayOfWeekName(as=day) | test(day != "Saturday")"#,
+        r#"time:dayOfWeekName(as=day) | !in(day,values=["SATURDAY"],ignoreCase=true)"#,
+        r#"time:monthName(as=month) | month != "January""#,
+        r#"subnet(address,bits=24,as=n) | n != "203.0.113.0""#,
+    ]);
+}
+
+#[test]
+fn position_filter_inequality_keeps_missing_rows() {
+    silent_warning(
+        r#"text:positionOf(label,character="x",as=p) | p != -1"#,
+        "CQL_TEXT_NEVER_WRITTEN",
+        "Write p=*",
+    );
+    silent_ready(&[
+        r#"text:positionOf(label,character="x",as=p) | test(p != -1)"#,
+        r#"text:positionOf(label,character="x",as=p) | p > -1"#,
+        r#"text:positionOf(label,character="x",as=p) | p >= 0"#,
+        r#"text:positionOf(label,character="x",as=p) | p = *"#,
+        r#"text:positionOf(label,character="x",as=p) | p = * | p != -1"#,
+        r#"text:positionOf(label,character="x",as=p) | p = * p != -1"#,
+    ]);
+}
+
+#[test]
+fn comparisons_above_the_edit_distance_cap_warn() {
+    let prefix = r#"d := text:editDistance(label,reference="oak",maxDistance=3)"#;
+    for comparison in ["d>3", "d>=4", "d=5", "test(4 <= d)", "test(d == 5)"] {
+        silent_warning(
+            &format!("{prefix} | {comparison}"),
+            "CQL_DISTANCE_CAP",
+            "never matches",
+        );
+    }
+    for comparison in ["d>=3", "d=3", "d!=3", "d<3", "test(d >= 3)"] {
+        silent_ready(&[&format!("{prefix} | {comparison}")]);
+    }
+    silent_ready(&[r#"d := text:editDistance(label,reference="oak",maxDistance=5) | d>3"#]);
+}
+
+#[test]
+fn expression_comparisons_use_the_written_letter_case() {
+    for (query, hint) in [
+        (r#"u := lower(label) | test(u == "ADMIN")"#, "admin"),
+        (r#"u := upper(label) | test(u != "admin")"#, "ADMIN"),
+        (
+            r#"u := lower(label) | flag := if(u != "ADMIN",then=1,else=0)"#,
+            "admin",
+        ),
+        (
+            r#"u := lower(label) | case { test("ADMIN" == u); * }"#,
+            "admin",
+        ),
+        (
+            r#"u := upper(label) | label match { * => test(u == "admin") }"#,
+            "ADMIN",
+        ),
+        (
+            r#"eval(u=lower(label), flag=if(u == "ADMIN",then=1,else=0))"#,
+            "admin",
+        ),
+    ] {
+        silent_warning(query, "CQL_TEXT_NEVER_WRITTEN", hint);
+    }
+    silent_ready(&[
+        r#"u := lower(label) | test(u == "admin")"#,
+        r#"u := upper(label) | test(u != "ADMIN")"#,
+        r#"u := lower(label) | flag := if(u != "admin",then=1,else=0)"#,
+        r#"u := lower(label) | case { test("admin" == u); * }"#,
+        r#"u := upper(label) | label match { * => test(u == "ADMIN") }"#,
+        r#"eval(u=lower(label), flag=if(u == "admin",then=1,else=0))"#,
+        r#"u := lower(label) | u := user | test(u == "ADMIN")"#,
+    ]);
+}
+
+#[test]
+fn radix_accepts_hexadecimal_field_name_words() {
+    silent_ready(&[
+        "parseInt(hex_value,as=code)",
+        "parseInt(errorHex)",
+        "parseInt(errorHEX)",
+        "parseInt(HEXValue)",
+        "parseInt(hexadecimalValue)",
+        "parseInt(payload.HEX_CODE)",
+        "parseInt(port,radix=10)",
+    ]);
+    for query in [
+        "parseInt(port)",
+        "parseInt(hexagon)",
+        "parseInt(hextet)",
+        "parseInt(chex)",
+    ] {
+        silent_warning(query, "CQL_PARSEINT_RADIX", "radix=10");
+    }
+}

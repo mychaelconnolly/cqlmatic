@@ -1869,21 +1869,11 @@ impl Checker<'_> {
             }
             self.texts_never_written(&p.steps[..index], step);
             match step {
-                Step::Filter(filter) => self.silent_filter(filter),
-                Step::Match { field, arms } => {
-                    let texts = arms
-                        .iter()
-                        .filter_map(|(pattern, _)| match pattern {
-                            Pattern::Text(text) => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>();
-                    self.silent_texts(field, &texts);
-                }
-                _ => {}
-            }
-            match step {
                 Step::Filter(f) => {
+                    let tested_present = fields_proven_present(f);
+                    self.silent_filter_numbers(f, &|name| {
+                        present.contains(name) || tested_present.contains(name)
+                    });
                     let previous = std::mem::take(&mut self.fields);
                     self.filter(f, tables, true, false, None, false);
                     self.show_step_command(first_diagnostic);
@@ -1910,7 +1900,7 @@ impl Checker<'_> {
                         self.check_or_free_text(f);
                     }
                     self.check_empty_negations(f, &present, &filter_facts);
-                    present.extend(fields_proven_present(f));
+                    present.extend(tested_present);
                     absent = proven_absent(f);
                     narrowed |= narrowing_filter(f);
                     self.projected_reads(
@@ -4607,7 +4597,7 @@ impl Checker<'_> {
                 .then_some((name.as_str(), *value))
         });
         if resolved.diagnostics.is_empty() && !negated {
-            self.silent_call(c, spec, &resolved.arguments);
+            self.silent_call(c, spec, &resolved.arguments, scalar);
         }
         for mut diagnostic in resolved.diagnostics {
             match diagnostic.code.as_str() {
@@ -6885,6 +6875,12 @@ impl Checker<'_> {
         let mut compared = BTreeMap::new();
         compared_texts(step, &mut compared);
         for (field, texts) in compared {
+            // The branch itself checks new output facts with its own incoming state.
+            if !matches!(step, Step::Case(_))
+                && !matches!(step, Step::Filter(filter) if filter_sets_fields(filter))
+            {
+                self.silent_texts(field, &texts);
+            }
             let Some(written) = WrittenTexts::before(before, field) else {
                 continue;
             };
@@ -8787,7 +8783,9 @@ fn compared_texts<'a>(step: &'a Step, found: &mut BTreeMap<&'a str, Vec<&'a str>
         };
         if let Some(field) = args.get("field").and_then(|value| value.text())
             && let Some(values) = args.get("values").filter(|values| !has_parameter(values))
-            && args.get("ignoreCase").and_then(|value| value.boolean()) != Some(true)
+            && args
+                .get("ignoreCase")
+                .is_none_or(|value| value.boolean() == Some(false))
         {
             for text in values.items().iter().filter_map(|value| value.text()) {
                 found.entry(field).or_default().push(text);
@@ -8800,7 +8798,7 @@ fn compared_texts<'a>(step: &'a Step, found: &mut BTreeMap<&'a str, Vec<&'a str>
                 field,
                 op,
                 value: Pattern::Text(text),
-                ..
+                parameterized: false,
             } if matches!(op.as_str(), "=" | "!=") => found.entry(field).or_default().push(text),
             Filter::And(filters) | Filter::Or(filters) => {
                 filters.iter().for_each(|filter| filtered(filter, found));
@@ -13049,10 +13047,7 @@ fn network_of_addresses(text: &str) -> bool {
     })
 }
 
-/// Whether the last word of a field name says that the field holds one address, as in `src_ip`,
-/// `RemoteAddressIP4` and `sourceIPAddress`, and no word says that it holds a network, as in `cidrIp`.
-fn names_an_address(name: &str) -> bool {
-    let name = name.replace("IPv", "Ipv");
+fn separated_field_words(name: &str) -> String {
     let mut spaced = String::with_capacity(name.len() + 8);
     let mut previous = ' ';
     let mut chars = name.chars().peekable();
@@ -13070,6 +13065,14 @@ fn names_an_address(name: &str) -> bool {
         });
         previous = c;
     }
+    spaced
+}
+
+/// Whether the last word of a field name says that the field holds one address, as in `src_ip`,
+/// `RemoteAddressIP4` and `sourceIPAddress`, and no word says that it holds a network, as in `cidrIp`.
+fn names_an_address(name: &str) -> bool {
+    let name = name.replace("IPv", "Ipv");
+    let spaced = separated_field_words(&name);
     let words: Vec<_> = spaced.split_whitespace().collect();
     let holds_network = |word: &&str| {
         matches!(
