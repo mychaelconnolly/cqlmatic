@@ -327,8 +327,25 @@ fn stdout_json(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"))
 }
 
+/// A described map is saved in a new folder, at the time of its reconcile.
+fn without_place(pack: &mut Value) -> bool {
+    let described = pack.is_object() && pack["discovery_run"].is_null();
+    if described {
+        pack["path"].take();
+        pack["imported_at"].take();
+    }
+    described
+}
+
 fn without_updated_at(mut state: Value) -> Value {
     state.as_object_mut().unwrap().remove("updated_at");
+    without_place(&mut state["active_pack"]);
+    let packs = state["packs"].as_array_mut().unwrap();
+    let described = packs.iter_mut().map(without_place).filter(|&d| d).count();
+    // The fingerprint covers the place too.
+    if described > 0 && !state["reconciled_evidence_sha256"].is_null() {
+        state["reconciled_evidence_sha256"] = json!("current");
+    }
     state
 }
 
@@ -367,6 +384,7 @@ fn status(state: &Path) -> Value {
             .unwrap()
             .replace(timestamp.as_str().unwrap(), "<commit time>"),
     );
+    without_place(&mut value["active_pack"]);
     value
 }
 

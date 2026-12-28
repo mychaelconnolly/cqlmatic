@@ -470,6 +470,8 @@ fn default_native_proof_limit() -> usize {
 }
 
 pub const MAX_BATCH_ACTIONS: usize = 32;
+/// The longest `purpose` and the longest `data_model` of a new source review.
+pub const MAX_DESCRIPTION_CHARS: usize = 240;
 
 /// Refuses `reconcile` at any position but the last of a batch.
 #[cfg(test)]
@@ -1240,6 +1242,47 @@ pub struct SourceReview {
     pub data_model: String,
     pub reviewed_at: String,
     pub evidence: String,
+}
+
+impl SourceReview {
+    /// Every list of the map's sources shows `purpose` and `data_model`, so a new review keeps
+    /// them short.
+    pub fn new(
+        purpose: String,
+        data_model: String,
+        reviewed_at: String,
+        evidence: String,
+    ) -> Result<Self, Diagnostic> {
+        for (name, value) in [("purpose", &purpose), ("data_model", &data_model)] {
+            let length = value.trim().chars().count();
+            if length > MAX_DESCRIPTION_CHARS {
+                return Err(fail(&format!(
+                    "{name} has {length} characters. Use at most {MAX_DESCRIPTION_CHARS}, and put longer notes into evidence."
+                )));
+            }
+        }
+        let review = Self {
+            purpose,
+            data_model,
+            reviewed_at,
+            evidence,
+        };
+        validate_source_review(&review)?;
+        Ok(review)
+    }
+
+    /// What the map says about the source. A review of an earlier release can be longer.
+    pub fn description(&self) -> String {
+        [&self.purpose, &self.data_model]
+            .map(|text| {
+                let text = text.trim();
+                match text.char_indices().nth(MAX_DESCRIPTION_CHARS) {
+                    Some((end, _)) => format!("{}…", &text[..end]),
+                    None => text.to_owned(),
+                }
+            })
+            .join(" ")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2677,6 +2720,9 @@ pub fn summary(status: &InventoryStatus) -> Value {
             }
             if let Some(last) = &source.last_event {
                 row["last_event"] = json!(last);
+            }
+            if let Some(review) = &source.review {
+                row["description"] = json!(review.description());
             }
             if let Some(residual) = &source.field_coverage.residual_action {
                 row["residual_action"] = json!(residual);
@@ -5403,6 +5449,14 @@ impl InventoryState {
         sources
     }
 
+    /// What the inventory says about each reviewed source, by source ID.
+    pub fn descriptions(&self) -> BTreeMap<&str, String> {
+        self.sources
+            .iter()
+            .filter_map(|source| Some((source.id.as_str(), source.review.as_ref()?.description())))
+            .collect()
+    }
+
     pub fn scout_awaiting_capture(&self) -> bool {
         self.scout_plan
             .as_ref()
@@ -7339,7 +7393,9 @@ fn validate_scout_plan(plan: &ScoutPlan) -> Result<(), Diagnostic> {
         .max_seconds
         .is_some_and(|seconds| !(1..=600).contains(&seconds))
     {
-        return Err(fail("Scout host budgets must be 1..600 seconds."));
+        return Err(fail(
+            "The census takes max_seconds from 1 to 600. The time for the whole discovery run is set in prepare-discovery.",
+        ));
     }
     if !["search-all", plan.environment.view.as_str()].contains(&plan.arguments.repository.as_str())
         || !SCOUT_QUERIES.contains(&plan.arguments.query_string.as_str())
@@ -7862,8 +7918,10 @@ fn assess_inner_indexed(
         Progress::Pending
     };
     let expected_sources: Vec<_> = sources.iter().filter(|s| s.expected).collect();
+    // A Quick source is done once it is measured. The map is done once it also describes it.
+    let done = |s: &SourceStatus| s.status == Progress::Done && s.interpretation == Progress::Done;
     let scoped_complete = !expected_sources.is_empty()
-        && expected_sources.iter().all(|s| s.status == Progress::Done)
+        && expected_sources.iter().all(|s| done(s))
         && reconciliation == Progress::Done;
     let known_quiet_source_count = expected_sources
         .iter()
@@ -7873,7 +7931,7 @@ fn assess_inner_indexed(
     let scoped_complete_except_quiet = known_quiet_source_count > 0
         && reconciliation == Progress::Done
         && expected_sources.iter().all(|s| {
-            s.status == Progress::Done
+            done(s)
                 || s.measurement_excused
                     && (quick
                         || s.interpretation == Progress::Done
@@ -7914,8 +7972,9 @@ fn assess_inner_indexed(
         .iter()
         .filter(|w| w.notified_revision < w.revision)
         .count();
-    let open =
-        |is_open: fn(&SourceStatus) -> bool| expected_sources.iter().filter(|s| is_open(s)).count();
+    let open = |is_open: &dyn Fn(&SourceStatus) -> bool| {
+        expected_sources.iter().filter(|s| is_open(s)).count()
+    };
     let completion_detail = CompletionDetail {
         evidence_reviewed_at: state
             .reconciled_at
@@ -7923,11 +7982,13 @@ fn assess_inner_indexed(
             .filter(|_| reconciliation == Progress::Done),
         reconciliation_meaning: "reconciliation done means a review of the current evidence fingerprint is recorded. It is not a completion claim; read full_map_complete, selected_scope_complete or quick_scope_complete for completion.".into(),
         expected_sources_open: OpenSourceCounts {
-            interpretation_review: open(|s| s.interpretation != Progress::Done),
-            parser_review_or_binding: open(|s| {
+            interpretation_review: open(&|s| {
+                s.interpretation != Progress::Done && !(quick && s.measurement_excused)
+            }),
+            parser_review_or_binding: open(&|s| {
                 !matches!(s.parser, Progress::Done | Progress::NotApplicable)
             }),
-            measurements: open(|s| s.measurements != Progress::Done && !s.measurement_excused),
+            measurements: open(&|s| s.measurements != Progress::Done && !s.measurement_excused),
         },
         parser_catalog_captured: catalog_complete,
         scout_awaiting_capture: state.scout_awaiting_capture(),
@@ -8165,6 +8226,7 @@ fn full_census(state: &InventoryState) -> (Vec<&ScoutEvidence>, bool) {
     (census, qualifies)
 }
 
+const REVIEW_TEXTS: &str = "purpose says in one sentence what writes the source and what it records. data_model names the field that tells its kinds of records apart and lists its values with their meaning, the most useful first and as many as fit in 240 characters, such as: event.code identifies 4624 (logon), 4625 (failed logon), 4688 (process start).";
 const UNLISTED_SOURCE: &str = "Pending work names a source that this inventory does not list. If the source exists, add it to expected_sources with confirm-target. If it does not, for example because of a wrong spelling in a query, remove its entry with exclude-inventory-work. pending_inventory in the JSON status holds its id and revision.";
 
 pub fn lost_pack_step(index: usize) -> String {
@@ -8296,7 +8358,7 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
             })
         };
         let review = format!(
-            "{full}Expected sources still need interpretation review. Record each with review-source (review in the menu) before measuring fields."
+            "{full}Expected sources still need interpretation review. Record each with review-source (review in the menu) before measuring fields. {REVIEW_TEXTS}"
         );
         let parser = format!(
             "{full}Use parser-not-applicable for a supported native source. For others, import any missing parser evidence and use bind-parser with the required line reviews."
@@ -8333,11 +8395,13 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
             }
             steps.extend(measure_after_review());
             steps.extend(unlisted);
+            if quick && open.interpretation_review > 0 {
+                steps.push(format!(
+                    "Describe each selected source that has no description, with review-source (review in the menu). Look at its records first: one authorized search per source, which counts the values of the field that tells its kinds of records apart. {REVIEW_TEXTS} A batch can hold the reviews and the reconcile."
+                ));
+            }
             reconcile(&mut steps);
             // Broader work that the confirmed mode and scope do not require.
-            if quick && open.interpretation_review > 0 {
-                steps.push(review);
-            }
             if !detail.parser_catalog_captured {
                 steps.push(catalog);
             }
@@ -8945,8 +9009,10 @@ fn assess_source(
     let mut next_actions = Vec::new();
     if interpretation != Progress::Done {
         next_actions.push(if state.discovery_mode == DiscoveryMode::Quick {
-            "Full discovery: review source purpose and data-model interpretation using explicit evidence.".into()
-        } else { "Review source purpose and data-model interpretation using explicit evidence.".into() });
+            "Describe this source with review-source.".into()
+        } else {
+            "Review source purpose and data-model interpretation using explicit evidence.".into()
+        });
     }
     if !matches!(parser_status, Progress::Done | Progress::NotApplicable) {
         next_actions.push(if state.discovery_mode == DiscoveryMode::Quick {

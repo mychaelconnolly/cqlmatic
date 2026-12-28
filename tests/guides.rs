@@ -218,6 +218,7 @@ fn the_requests_that_renew_a_map_and_add_a_source_work_in_the_order_of_the_guide
             "reconcile",
             "confirm-target",
             "prepare-discovery",
+            "batch",
         ]
     );
     let environment = &requests[0]["action"]["environment"];
@@ -243,6 +244,11 @@ fn the_requests_that_renew_a_map_and_add_a_source_work_in_the_order_of_the_guide
         "max_queries":10,"max_seconds":600}),
     );
     assert_eq!(map.relay(), ["web"]);
+    let source_id = map.status()["sources"][0]["source_id"].clone();
+    map.act(
+        json!({"kind":"review-source","source_id":source_id,"purpose":"Requests to the site.",
+        "data_model":"One kind of record.","reviewed_at":"2026-01-02T01:00:00Z","evidence":"Synthetic"}),
+    );
     map.act(json!({"kind":"reconcile","reviewed_at":"2026-01-02T01:00:00Z"}));
     assert_eq!(map.status()["quick_scope_complete"], true);
 
@@ -283,7 +289,10 @@ fn the_requests_that_renew_a_map_and_add_a_source_work_in_the_order_of_the_guide
     measure["action"]["source_ids"] = json!([source(&status, &added).unwrap()["source_id"]]);
     map.send(&measure);
     assert_eq!(map.relay(), ["vpn"]);
-    map.send(&requests[3]);
+    let mut describe = requests[6].clone();
+    assert_eq!(describe["action"]["actions"][0]["source_id"], "SOURCE_ID");
+    describe["action"]["actions"][0]["source_id"] = measure["action"]["source_ids"][0].clone();
+    map.send(&describe);
     assert_eq!(map.status()["quick_scope_complete"], true);
 }
 

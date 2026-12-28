@@ -1039,6 +1039,13 @@ fn quiet_then_live() {
     );
     prepare(&dir, 200, &[], &[id("bravo")]);
     drive(&dir, &World::new(&[("bravo", 4)]), None);
+    for source in ["alpha", "bravo"] {
+        call(
+            &dir,
+            json!({"kind":"review-source","source_id":id(source),"purpose":"Synthetic events.",
+                "data_model":"One kind of record.","reviewed_at":END,"evidence":"Synthetic"}),
+        );
+    }
     call(&dir, json!({"kind":"reconcile","reviewed_at":END}));
     assert_eq!(work(&dir, "bravo")["resolution"]["kind"], "inventoried");
     let report = status(&dir);

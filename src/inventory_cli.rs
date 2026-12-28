@@ -5249,6 +5249,7 @@ fn apply_locked_with_capture(
         }
         let mut selector_review = None;
         let mut imported_packs = None;
+        let saved_maps = state.packs.len();
         let mut extra = if let Some(prepared) = prepared {
             prepare_discovery(path, &mut state, prepared, writer)?
         } else if let InventoryAction::ImportPack {
@@ -5287,6 +5288,9 @@ fn apply_locked_with_capture(
         if importing_pack && (extra["pack_updated"] == true || extra["native_proof_added"] == true)
         {
             upgrade_state(&mut state);
+        }
+        if reconcile_at.is_some() && state.packs.len() != saved_maps {
+            notices.push(new_map_notice());
         }
         if let Some(index) = selected_run {
             extra["run_index"] = json!(index);
@@ -5642,13 +5646,12 @@ fn apply_batch_item(
             evidence,
         } => {
             let source = state.source_mut(&source_id)?;
-            source.review = Some(SourceReview {
+            source.review = Some(SourceReview::new(
                 purpose,
                 data_model,
                 reviewed_at,
                 evidence,
-            });
-            validate_source_review(source.review.as_ref().expect("review just assigned"))?;
+            )?);
             Ok(())
         }
         BatchAction::BindParser {
@@ -5794,7 +5797,7 @@ fn apply_batch_locked_with_limit(
     let mut saved_parsers = saved.validate_and_cache_parsers()?;
     // These actions change no retained pack, discovery run or pending work item, so the
     // packs are read and validated once for the whole batch, and the completed-run evidence
-    // once after every item has applied.
+    // once after every item has applied. Only a reconcile can add a pack: the described map.
     let verified_packs = packs_verified(&saved)?;
     let resolve_work = actions
         .iter()
@@ -5858,8 +5861,12 @@ fn apply_batch_locked_with_limit(
     };
     let settled = (|| -> Result<(InventoryStatus, Option<Vec<u8>>), Diagnostic> {
         state.validate_using_parser_cache(&mut candidate_parsers)?;
-        let indexed = IndexedPacks::build(&state, &verified_packs)?;
-        let active_pack = active_pack_from_verified(&state, &verified_packs);
+        let described = (state.packs.len() != saved.packs.len())
+            .then(|| packs_verified(&state))
+            .transpose()?;
+        let packs = described.as_ref().unwrap_or(&verified_packs);
+        let indexed = IndexedPacks::build(&state, packs)?;
+        let active_pack = active_pack_from_verified(&state, packs);
         let mut known_digest = None;
         let mut report = if has_pending_work {
             let initial = inventory::assess_at_verified_with_active_pack(
@@ -5959,10 +5966,17 @@ fn apply_batch_locked_with_limit(
         ),
         Err(diagnostic) => return rolled_back(None, Some(diagnostic)),
     };
+    let mut notices = Vec::new();
     if evidence_limited {
         action["inventory_work_evidence_limited"] = json!(true);
-        action["notices"] = json!([{"code":"INVENTORY_WORK_EVIDENCE_LIMITED","severity":"info",
-            "message":"Some older discovery evidence was omitted from automatic pending-work resolution because its verification budget was reached. Unproven work remains pending. Send reconcile to check it again."}]);
+        notices.push(json!({"code":"INVENTORY_WORK_EVIDENCE_LIMITED","severity":"info",
+            "message":"Some older discovery evidence was omitted from automatic pending-work resolution because its verification budget was reached. Unproven work remains pending. Send reconcile to check it again."}));
+    }
+    if state.packs.len() != saved.packs.len() {
+        notices.push(new_map_notice());
+    }
+    if !notices.is_empty() {
+        action["notices"] = json!(notices);
     }
     Ok((report, action, state))
 }
@@ -6034,11 +6048,29 @@ fn batch_brief(action: &Value) -> Value {
         };
         brief["diagnostic"] = json!({"code":code,"message":message});
     }
+    let mut notices = Vec::new();
     if action["inventory_work_evidence_limited"] == true {
         brief["inventory_work_evidence_limited"] = json!(true);
-        brief["notices"] = json!([{"code":"INVENTORY_WORK_EVIDENCE_LIMITED","severity":"info"}]);
+        notices.push(json!({"code":"INVENTORY_WORK_EVIDENCE_LIMITED","severity":"info"}));
+    }
+    notices.extend(names_new_map(action));
+    if !notices.is_empty() {
+        brief["notices"] = json!(notices);
     }
     brief
+}
+
+/// A reconcile that adds descriptions writes a new map file and makes it the active one.
+fn new_map_notice() -> Value {
+    json!({"code":"INVENTORY_NEW_MAP_FILE","severity":"info",
+        "message":"The source descriptions are in a new map file, which is now the active map. Use that file from now on, also when you give the map to others. Its path is active_pack.path in status --json --summary."})
+}
+
+/// The fixed notice above, when the full reply has it.
+fn names_new_map(action: &Value) -> Option<Value> {
+    let notice = new_map_notice();
+    let sent = action["notices"].as_array()?;
+    sent.contains(&notice).then_some(notice)
 }
 
 #[derive(Clone, Copy)]
@@ -6594,6 +6626,7 @@ fn action_brief(action: &Value) -> Value {
         notices
             .push(json!({"code":DISCOVERY_ALLOWANCE_EXPIRED,"severity":"info","run_index":index}));
     }
+    notices.extend(names_new_map(action));
     if !notices.is_empty() {
         compact["notices"] = json!(notices);
     }
@@ -8219,7 +8252,7 @@ fn apply(
             Ok(
                 match state.prepare_scout_request(environment, start, end, max_seconds, rerun)? {
                     PrepareScoutOutcome::Prepared(plan) => {
-                        json!({"mode":"agent-relayed-mcp","tool":"falcon_search_ngsiem","arguments":plan.arguments,"query_sha256":plan.query_sha256,"search_budget":{"max_queries":1,"max_seconds":plan.max_seconds,"enforced_by":"mcp-host"},"authorization_required":true,"executes_searches":false,"next_action":"Obtain caller authorization for this exact target and UTC window. Configure the MCP host to enforce one query and an authorized finite time budget, using the displayed max_seconds when present, before running the exact arguments; CQLmatic cannot enforce host elapsed time. Save the entire unedited result and submit import-scout with its path; `arguments` may be omitted, and when given must equal these."})
+                        json!({"mode":"agent-relayed-mcp","tool":"falcon_search_ngsiem","arguments":plan.arguments,"query_sha256":plan.query_sha256,"search_budget":{"max_queries":1,"max_seconds":plan.max_seconds,"enforced_by":"mcp-host"},"authorization_required":true,"executes_searches":false,"next_action":"This census counts every repository of the view in arguments.repository, not only the ones the user named. Obtain caller authorization for that view and this exact UTC window. Configure the MCP host to enforce one query and an authorized finite time budget, using the displayed max_seconds when present, before running the exact arguments; CQLmatic cannot enforce host elapsed time. Save the entire unedited result and submit import-scout with its path; `arguments` may be omitted, and when given must equal these."})
                     }
                     PrepareScoutOutcome::Retained(capture) => {
                         json!({"mode":RETAINED_SCOUT_MODE,"retained":true,"arguments":capture.plan.arguments,"query_sha256":capture.plan.query_sha256,"captured":{"retrieved_at":capture.retrieved_at,"rows":capture.row_count,"at_row_ceiling":capture.row_count >= 10_000,"raw_sha256":capture.raw_sha256},"authorization_required":false,"executes_searches":false,"next_action":RETAINED_SCOUT_NEXT})
@@ -8298,12 +8331,12 @@ fn apply(
             reviewed_at,
             evidence,
         } => {
-            state.source_mut(&source_id)?.review = Some(SourceReview {
+            state.source_mut(&source_id)?.review = Some(SourceReview::new(
                 purpose,
                 data_model,
                 reviewed_at,
                 evidence,
-            });
+            )?);
             Ok(Value::Null)
         }
         InventoryAction::ImportParsers {
@@ -8897,6 +8930,7 @@ fn apply(
         InventoryAction::ImportPack { .. } => unreachable!("handled under the inventory writer"),
         InventoryAction::Reconcile { reviewed_at } => {
             cqlmatic::environment::parse_time(&reviewed_at)?;
+            describe_active_map(path, state, owner, now)?;
             Ok(Value::Null)
         }
         InventoryAction::RecordFailure {
@@ -9281,22 +9315,15 @@ fn import_pack(
             return Ok((reply, history.inputs));
         }
     }
-    let directory = snapshot_directory(path, state, "import", state.packs.len() + 1)?;
-    let destination = directory.join("pack.json");
-    let bytes = cumulative_pack_bytes(&cumulative)?;
-    storage::Writer::acquire(&destination)?.create_new_bytes(&bytes, MAX_STATE_BYTES)?;
-    *review = selectors::carry(&destination, history.current(), &cumulative, &approvals)?;
-    let input_content_digest =
+    let mut reference = write_snapshot(path, state, &cumulative, now)?;
+    *review = selectors::carry(
+        Path::new(&reference.path),
+        history.current(),
+        &cumulative,
+        &approvals,
+    )?;
+    reference.input_content_digest =
         (cumulative.content_digest != pack.content_digest).then_some(pack.content_digest);
-    let reference = PackReference {
-        pruned_at: None,
-        cleanup_pending: false,
-        path: absolute_path(&destination)?,
-        content_digest: cumulative.content_digest.clone(),
-        input_content_digest,
-        imported_at: now.into(),
-        discovery_run: None,
-    };
     state.active_pack = Some(reference.clone());
     state.packs.push(reference);
     state.prune_covered_unverified_leads(Some(&cumulative));
@@ -9317,6 +9344,78 @@ fn import_pack(
     }
     history.inputs.push(cumulative);
     Ok((reply, history.inputs))
+}
+
+/// Writes the recorded source descriptions into the active map, as one new snapshot, so that a
+/// copy of the map file has them too.
+fn describe_active_map(
+    path: &Path,
+    state: &mut InventoryState,
+    inventory_writer: &storage::Writer,
+    now: &str,
+) -> Result<(), Diagnostic> {
+    if state.active_pack.is_none() {
+        return Ok(());
+    }
+    let mut history = cumulative_pack(state)?;
+    let Some(current) = history.current() else {
+        return Ok(());
+    };
+    let descriptions = state.descriptions();
+    let mut data = current.data.clone();
+    for source in &mut data.sources {
+        let text =
+            inventory::source_id(&source["selectors"]).and_then(|id| descriptions.get(id.as_str()));
+        if let Some(text) = text {
+            source["description"] = json!(text);
+        }
+    }
+    if data == current.data {
+        return Ok(());
+    }
+    let described = Pack::new(
+        current.environment.clone(),
+        current.created_at.clone(),
+        data,
+    )?;
+    // An unfinished run builds on the current map. The map needs another reconcile after that run,
+    // which then writes the descriptions.
+    let Ok((_, _guards)) = guard_import_runs(state, inventory_writer, &mut history, now, false)
+    else {
+        return Ok(());
+    };
+    let reference = write_snapshot(path, state, &described, now)?;
+    let destination = Path::new(&reference.path);
+    if let Some(review) =
+        selectors::carry(destination, history.current(), &described, &BTreeSet::new())?
+    {
+        review.save()?;
+    }
+    state.active_pack = Some(reference.clone());
+    state.packs.push(reference);
+    Ok(())
+}
+
+/// Saves a map beside the inventory. The caller makes it the active one.
+fn write_snapshot(
+    path: &Path,
+    state: &InventoryState,
+    pack: &Pack,
+    now: &str,
+) -> Result<PackReference, Diagnostic> {
+    let directory = snapshot_directory(path, state, "import", state.packs.len() + 1)?;
+    let destination = directory.join("pack.json");
+    let bytes = cumulative_pack_bytes(pack)?;
+    storage::Writer::acquire(&destination)?.create_new_bytes(&bytes, MAX_STATE_BYTES)?;
+    Ok(PackReference {
+        pruned_at: None,
+        cleanup_pending: false,
+        path: absolute_path(&destination)?,
+        content_digest: pack.content_digest.clone(),
+        input_content_digest: None,
+        imported_at: now.into(),
+        discovery_run: None,
+    })
 }
 
 fn absolute_path(path: &Path) -> Result<String, Diagnostic> {
@@ -9645,6 +9744,19 @@ fn prompt_checked<T>(
     }
 }
 
+fn description_prompt(label: &str) -> Result<String, Diagnostic> {
+    prompt_checked(label, |answer| {
+        let length = answer.chars().count();
+        if length > inventory::MAX_DESCRIPTION_CHARS {
+            return Err(fail(&format!(
+                "That is {length} characters. Use at most {}.",
+                inventory::MAX_DESCRIPTION_CHARS
+            )));
+        }
+        Ok(answer)
+    })
+}
+
 fn file_path(answer: &str) -> Result<String, Diagnostic> {
     crate::terminal::file_answer(answer)
         .map_err(|error| fail(&error.to_string()))?
@@ -9769,10 +9881,12 @@ fn source_list(
         return Err(fail("Choose your sources first."));
     }
     for (index, source) in sources.iter().enumerate() {
+        let open = source.expected && source.review.is_none();
         notice(&format!(
-            "  {}  {}",
+            "  {}  {}{}",
             index + 1,
-            source_label(&source.selectors)
+            source_label(&source.selectors),
+            if open { "   no description yet" } else { "" }
         ))?;
     }
     Ok(sources)
@@ -10052,6 +10166,12 @@ fn show_progress(report: &InventoryStatus) -> Result<(), Diagnostic> {
             ))?;
         }
         notice(&format!("Sources left to check: {}", open.measurements))?;
+        if report.discovery_mode == DiscoveryMode::Quick {
+            notice(&format!(
+                "Sources left to describe: {}",
+                open.interpretation_review
+            ))?;
+        }
         if let Some(next) = &detail.next_action {
             notice(&crate::human(next))?;
         }
@@ -11290,8 +11410,10 @@ fn interactive(
         "confirm" => confirm_action(&state)?,
         "review" => InventoryAction::ReviewSource {
             source_id: source_choice(&state)?,
-            purpose: prompt("What is this source for? Note any doubts")?,
-            data_model: prompt("What does the data mean?")?,
+            purpose: description_prompt("What does this source hold? One sentence")?,
+            data_model: description_prompt(
+                "Which field tells its kinds of records apart? List its values and their meaning",
+            )?,
             reviewed_at: discovery::timestamp(),
             evidence: prompt("What supports this view?")?,
         },

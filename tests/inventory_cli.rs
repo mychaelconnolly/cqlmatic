@@ -1364,6 +1364,22 @@ fn synthetic_inventory_pack(dir: &Path) -> PathBuf {
     path
 }
 
+/// The last steps of a Quick map. Without descriptions, it is not complete.
+fn describe_and_reconcile(dir: &Path) -> Value {
+    let reconcile = json!({"kind":"reconcile","reviewed_at":"2026-01-02T00:00:00Z"});
+    let status = call(dir, reconcile.clone())["status"].clone();
+    assert_eq!(status["quick_scope_complete"], false, "{status}");
+    for source in status["sources"].as_array().unwrap() {
+        call(
+            dir,
+            json!({"kind":"review-source","source_id":source["source_id"],
+                "purpose":"Synthetic events.","data_model":"One kind of record.",
+                "reviewed_at":"2026-01-02T00:00:00Z","evidence":"Synthetic"}),
+        );
+    }
+    call(dir, reconcile)
+}
+
 #[test]
 fn next_probe_completes_a_quick_run_in_one_call_per_search_plus_one() {
     let dir = Temp::new();
@@ -1403,10 +1419,7 @@ fn next_probe_completes_a_quick_run_in_one_call_per_search_plus_one() {
     assert_eq!(progress["action"]["state"], "complete", "{progress}");
     assert_eq!(progress["action"]["dispatched"], false);
     assert!(progress["action"].get("probe").is_none());
-    let reconciled = call(
-        &dir.0,
-        json!({"kind":"reconcile","reviewed_at":"2026-01-02T00:00:00Z"}),
-    );
+    let reconciled = describe_and_reconcile(&dir.0);
     assert_eq!(reconciled["status"]["quick_scope_complete"], true);
 }
 
@@ -5892,7 +5905,7 @@ fn an_invalid_scout_request_is_refused_even_when_its_census_is_saved() {
     bad_time["start"] = json!("2026-01-01T00:00:00");
     let saved = fs::read(&state).unwrap();
     for (invalid, reason) in [
-        (over_budget, "Scout host budgets must be 1..600 seconds."),
+        (over_budget, "The census takes max_seconds from 1 to 600."),
         (
             other_tenant,
             "Start a new state for a different environment.",
@@ -6139,7 +6152,7 @@ fn complete_offline_relay_inventory_derives_completion_and_detects_pack_changes(
     assert_eq!(resumed["status"]["full_map_complete"], true, "{resumed}");
     let state: Value =
         serde_json::from_slice(&fs::read(dir.0.join("workflow/state.json")).unwrap()).unwrap();
-    let pack = PathBuf::from(state["packs"][0]["path"].as_str().unwrap());
+    let pack = PathBuf::from(state["active_pack"]["path"].as_str().unwrap());
     let mut bytes = fs::read(&pack).unwrap();
     bytes.push(b'x');
     fs::write(&pack, bytes).unwrap();
@@ -6553,10 +6566,7 @@ fn quick_type_only_sources_use_the_chosen_view_and_complete_only_the_selected_de
     assert_eq!(progress["action"]["relay"]["probes"][0]["kind"], "volume");
     let completed = relay(&dir.0, progress, &[], &[], None);
     assert_eq!(completed["status"]["quick_scope_complete"], false);
-    let reconciled = call(
-        &dir.0,
-        json!({"kind":"reconcile","reviewed_at":"2026-01-02T00:00:00Z"}),
-    );
+    let reconciled = describe_and_reconcile(&dir.0);
     assert_eq!(
         reconciled["status"]["quick_scope_complete"], true,
         "{reconciled}"
