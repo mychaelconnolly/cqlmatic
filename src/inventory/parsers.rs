@@ -876,7 +876,11 @@ fn filter_calls_are_known_safe(filter: &Filter) -> bool {
 
 fn expression_preserves_fields(value: &Value) -> bool {
     match value {
-        Value::Word(_) | Value::String(_) | Value::Number(_) | Value::Bool(_) => true,
+        Value::Word(_)
+        | Value::String(_)
+        | Value::ArrayPath { .. }
+        | Value::Number(_)
+        | Value::Bool(_) => true,
         Value::Parameter(_) | Value::Query { .. } => false,
         Value::Array(items) => items.iter().all(expression_preserves_fields),
         Value::Unary { value, .. } => expression_preserves_fields(value),

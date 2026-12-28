@@ -261,7 +261,7 @@ Use `--json --brief` on both status and inventory action calls. `--summary` stil
 
 | Code | Meaning and action |
 | --- | --- |
-| `CQL_EMPTY_STAGE` | Remove the leading or trailing pipe highlighted in the main query, or the leading pipe highlighted in a subquery. Empty stages that the platform rejects report a syntax error. |
+| `CQL_EMPTY_STAGE` | An edge pipe in a complete query may be removed. If the pipe is by itself, write a stage or use `*` to match all events. Empty stages that the platform rejects report a syntax error. |
 | `CQL_RESERVED_WORD` | Use a supported lower-case or upper-case operator spelling, or quote the reserved word to search for text. For a list of values, use `in()` as a function: `in(user, values=["a", "b"])`. |
 | `CQL_REGEX_FLAGS` | Use literal flags `g`, `m`, `i`, `d`, or `F`. A value that begins with `/` is a regex, so put a path in double quotes, as in `path="/usr/bin/bash"`. Use `g` only in a positive field comparison outside OR and NOT. In `regex()`, use `repeat=true` for repeated matches. |
 | `CQL_QUOTE` | Use straight double quotes as string delimiters. Quotes inside strings, regex literals and comments are ordinary content. |

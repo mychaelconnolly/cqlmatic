@@ -707,6 +707,19 @@ impl Function {
             self.effect
         }
     }
+    pub(crate) fn array_path_argument(&self, name: &str) -> bool {
+        matches!(self.argument_kind(name), Some("y" | "z"))
+            || name == "array" && matches!(self.name, "array:contains" | "array:length")
+            || name == "asArray"
+                && matches!(
+                    self.name,
+                    "array:sort"
+                        | "array:dedup"
+                        | "array:rename"
+                        | "matchAsArray"
+                        | "bitfield:extractFlagsAsArray"
+                )
+    }
     pub fn scalar_computation(&self) -> bool {
         self.effect == Effect::Filter && !matches!(self.name, "join" | "selfJoinFilter")
             || self.tracked_scalar_computation()
@@ -1469,6 +1482,7 @@ pub fn all_columns(value: &Value) -> bool {
 pub(crate) fn static_field_name(value: &Value) -> Option<&str> {
     match value {
         Value::Word(s) | Value::String(s) => Some(s.as_str()),
+        Value::ArrayPath { name, .. } => Some(name),
         _ => None,
     }
 }
@@ -1829,9 +1843,11 @@ fn drop_pattern_matches(pattern: &str, field: &str) -> Option<bool> {
 
 pub fn fields(value: &Value) -> BTreeSet<String> {
     match value {
-        Value::String(s) | Value::Word(s) => BTreeSet::from([s.clone()]),
         Value::Array(xs) => xs.iter().flat_map(fields).collect(),
-        _ => BTreeSet::new(),
+        value => static_field_name(value)
+            .map(str::to_owned)
+            .into_iter()
+            .collect(),
     }
 }
 

@@ -857,11 +857,16 @@ fn answer_blocking_warnings(
         }
     }
     for diagnostic in diagnostics.iter_mut() {
-        if !is_unanswered_blocking(diagnostic) {
+        let optional_pipe =
+            diagnostic.code == "CQL_EMPTY_STAGE" && diagnostic.severity == Severity::Info;
+        if !optional_pipe && !is_unanswered_blocking(diagnostic) {
             continue;
         }
         if let Some(accept) = accepts.iter_mut().find(|a| a.code == diagnostic.code) {
             accept.used = true;
+            if optional_pipe {
+                continue;
+            }
             diagnostic.severity = Severity::Info;
             diagnostic.message = format!(
                 "{ACCEPTED_PREFIX}{}): {}",

@@ -2716,6 +2716,7 @@ impl Checker<'_> {
             Filter::Call(c) => {
                 if let Some(resolved) = catalog::resolve(c)
                     && resolved.function.resolved_effect(&resolved.arguments) != Effect::Filter
+                    && !(negated && resolved.function.name == "join")
                 {
                     if resolved.function.effect == Effect::Filter
                         || resolved.function.name == "matchAsArray"
@@ -3386,7 +3387,7 @@ impl Checker<'_> {
             }
             if let Some(value) = known_args.get("span")
                 && argument_type(value, "s")
-                && !value.text().is_some_and(fixed_time_span)
+                && !value.text().is_some_and(super::plan::duration)
             {
                 self.emit(
                     "CQL_ARGUMENT_VALUE",
@@ -3461,16 +3462,18 @@ impl Checker<'_> {
                 | "persistedAggregationTable"
                 | "readPersistedAggregation"
         ) {
-            for name in ["start", "end"] {
-                if let Some(message) = known_args
-                    .get(name)
-                    .and_then(|value| date_text(self.query, value))
-                    .and_then(endpoint_date_advice)
-                {
+            let runtime_forms = spec.name == "setTimeInterval";
+            let mut endpoints = [None, None];
+            for (name, parsed) in ["start", "end"].into_iter().zip(&mut endpoints) {
+                let Some(value) = known_args.get(name) else {
+                    continue;
+                };
+                *parsed = interval_value(value, runtime_forms);
+                if let Some(message) = date_text(self.query, value).and_then(endpoint_date_advice) {
                     self.unsupported("CQL_UNSUPPORTED_DURATION", message, Some(c), false);
                     continue;
                 }
-                if let Some(literal) = known_args.get(name).and_then(|value| value.text())
+                if let Some(literal) = value.text()
                     && let Some(milliseconds) = epoch_seconds(literal)
                 {
                     self.emit(
@@ -3481,7 +3484,7 @@ impl Checker<'_> {
                     );
                 }
                 if matches!(spec.name, "setTimeInterval" | "defineTable")
-                    && let Some(Value::String(text)) = known_args.get(name)
+                    && let Value::String(text) = value
                     && let Some(duration) = text.strip_prefix('-')
                     && duration.starts_with(char::is_whitespace)
                     && super::plan::duration(duration.trim_start())
@@ -3495,9 +3498,8 @@ impl Checker<'_> {
                     continue;
                 }
                 if spec.name != "join"
-                    && known_args
-                        .get(name)
-                        .and_then(|value| value.text())
+                    && value
+                        .text()
                         .is_some_and(|text| text.trim_start().starts_with('+'))
                 {
                     self.unsupported(
@@ -3508,42 +3510,40 @@ impl Checker<'_> {
                     );
                     continue;
                 }
-                if let Some(value) = known_args.get(name)
+                if parsed.is_none()
                     && argument_type(value, spec.argument_kind(name).expect("interval argument"))
-                    && interval_value(value).is_none()
                 {
+                    let runtime = if runtime_forms {
+                        ", an anchored time, a calendar time,"
+                    } else {
+                        ","
+                    };
                     self.unsupported(
                         "CQL_UNSUPPORTED_DURATION",
-                        format!("'{name}' is outside the supported now, positive fixed-duration, signed offset and epoch-millisecond forms."),
+                        format!("For '{name}', write now, a positive duration, a signed offset{runtime} or epoch milliseconds."),
                         Some(c),
                         false,
                     );
                 }
             }
-        }
-        if matches!(
-            spec.name,
-            "setTimeInterval"
-                | "join"
-                | "defineTable"
-                | "remoteTable"
-                | "persistedAggregationTable"
-                | "readPersistedAggregation"
-        ) && let Some(start) = known_args
-            .get("start")
-            .and_then(|value| interval_value(value))
-        {
-            let end = known_args
-                .get("end")
-                .and_then(|value| interval_value(value))
-                .or_else(|| {
-                    (spec.name == "setTimeInterval" && !args.contains_key("end"))
-                        .then_some(IntervalValue::Relative(0))
-                });
+            let [start, end] = endpoints;
+            let end = end.or_else(|| {
+                (spec.name == "setTimeInterval" && !args.contains_key("end"))
+                    .then_some(IntervalValue::Relative(0))
+            });
+            if matches!(start, Some(IntervalValue::Runtime))
+                || matches!(end, Some(IntervalValue::Runtime))
+            {
+                self.info(
+                    "CQL_TIME_WINDOW_RUNTIME",
+                    "Window not known until execution. Verify the resolved interval on the target.",
+                    Some(c),
+                );
+            }
             if matches!(
                 (start, end),
-                (IntervalValue::Relative(start), Some(IntervalValue::Relative(end)))
-                    | (IntervalValue::Absolute(start), Some(IntervalValue::Absolute(end)))
+                (Some(IntervalValue::Relative(start)), Some(IntervalValue::Relative(end)))
+                    | (Some(IntervalValue::Absolute(start)), Some(IntervalValue::Absolute(end)))
                     if start > end
             ) {
                 self.emit(
@@ -3556,7 +3556,7 @@ impl Checker<'_> {
         }
         if spec.name == "slidingTimeWindow"
             && let Some(value) = known_args.get("span")
-            && !value.text().is_some_and(fixed_time_span)
+            && !value.text().is_some_and(super::plan::duration)
             && !long_literal(value).is_some_and(|n| n > 0)
         {
             self.unsupported(
@@ -3913,7 +3913,7 @@ impl Checker<'_> {
             if spec.name != "persistedAggregationTable"
                 && matches!(args.get("include"), Some(Value::Array(xs)) if xs.iter().any(catalog::all_columns))
             {
-                self.unsupported("CQL_UNSUPPORTED_ALL_COLUMNS", "Use the scalar * selector for all table columns; wildcard entries inside a list are unsupported.", Some(c), false);
+                self.unsupported("CQL_UNSUPPORTED_ALL_COLUMNS", "Use * by itself to export all columns, or list named columns. A wildcard cannot be combined with named columns.", Some(c), false);
             }
             self.definitions += 1;
             if self.definitions > 10 {
@@ -4020,7 +4020,7 @@ impl Checker<'_> {
                 self.info("CQL_ENRICHMENT_CAPABILITY", "External enrichment data, updates and target availability are unverified. Outputs can be absent or retain incoming values; acceptance is not match or data-quality proof.", Some(c));
             }
         }
-        if matches!(spec.name, "join" | "match") && !(spec.name == "match" && (negated || scalar)) {
+        if matches!(spec.name, "join" | "match") && !negated && !(spec.name == "match" && scalar) {
             let columns = args
                 .get("file")
                 .and_then(|v| v.text())
@@ -4069,7 +4069,7 @@ impl Checker<'_> {
                             false,
                         );
                     } else if let Some(text) = value.text()
-                        && !(fixed_time_span(text) || key == "span" && text == "auto")
+                        && !(super::plan::duration(text) || key == "span" && text == "auto")
                     {
                         self.unsupported("CQL_UNSUPPORTED_BUCKET_SPAN", "Use a positive duration, such as 1h or 1mon. For span, you can also use auto.", Some(c), false);
                     }
@@ -4347,13 +4347,18 @@ impl Checker<'_> {
                 );
                 continue;
             }
-            if kind == "y" && value.text().is_some_and(|s| s.contains('`')) {
-                self.unsupported(
-                    "CQL_UNSUPPORTED_ARRAY_NAME",
-                    "Quoted special array members are outside the supported syntax subset.",
-                    Some(c),
-                    false,
+            let array_prefix = spec.name == "concatArray" && name == "field";
+            if spec.array_path_argument(name)
+                && !array_prefix
+                && let Value::String(text) | Value::Word(text) = value
+                && !text.strip_suffix("[]").unwrap_or(text).contains("[]")
+                && !super::ast::bare_array_path(text)
+            {
+                let message = super::ast::quote_array_members(text).map_or_else(
+                    || format!("Use a quoted array path for '{name}', such as \"items[0].labels[]\". Put backticks around special members."),
+                    |path| format!("Put backticks around special array members. Write {name}={}.", quote(&path)),
                 );
+                self.emit("CQL_ARGUMENT_TYPE", message, Some(c), false);
                 continue;
             }
             let boolean_string =
@@ -4363,7 +4368,10 @@ impl Checker<'_> {
             // A lookup needs a name for a single key.
             let unnamed_key = matches!(spec.name, "match" | "matchAsArray")
                 && matches!(value.items(), [key] if key.text() == Some(""));
-            let expected_type = argument_type(value, kind);
+            let expected_type = argument_type(value, kind)
+                || array_prefix
+                    && catalog::static_field_name(value)
+                        .is_some_and(|name| super::plan::checked_field(name).is_ok());
             let concat_blank = spec.name == "concat"
                 && name == "field"
                 && matches!(value, Value::Array(items) if items.iter().all(|item| {
@@ -4388,7 +4396,7 @@ impl Checker<'_> {
                 || !unnamed_key && self.fits_with_empty_names(value, kind)
                 || spec.name == "window"
                     && name == "span"
-                    && value.text().is_some_and(fixed_time_span))
+                    && value.text().is_some_and(super::plan::duration))
             {
                 if kind == "d" && value.text().is_some() {
                     self.unsupported("CQL_UNSUPPORTED_DURATION", "Only positive whole-number fixed durations are supported; other relative-time spellings and explicit zero are unsupported.", Some(c), false);
@@ -4965,8 +4973,10 @@ impl Checker<'_> {
             | "bitfield:extractFlagsAsArray" => "asArray",
             _ => return,
         };
-        if let Some(value) = args.get(name).and_then(|v| catalog::static_field_name(v))
-            && !value.ends_with("[]")
+        if let Some(spelling) = args.get(name).and_then(|value| match value {
+            Value::ArrayPath { spelling, .. } => Some(spelling.as_str()),
+            other => catalog::static_field_name(other),
+        }) && !spelling.ends_with("[]")
         {
             self.emit(
                 "CQL_ARGUMENT_TYPE",
@@ -7308,7 +7318,7 @@ fn time_anchor(value: &Value) -> Option<(&str, i128)> {
         if offset.is_empty() {
             0
         } else {
-            super::plan::signed_duration(offset)?
+            super::plan::correlation_offset(offset)?
         },
     ))
 }
@@ -8097,9 +8107,51 @@ fn rollup_timezone_is_nonzero(value: &str) -> bool {
 enum IntervalValue {
     Absolute(i128),
     Relative(i128),
+    Runtime,
 }
 
-fn interval_value(value: &Value) -> Option<IntervalValue> {
+pub(super) fn anchored_time_point(text: &str) -> bool {
+    let Some((base, anchor)) = text.split_once('@') else {
+        return false;
+    };
+    let base = base.trim_end();
+    if base != "now" && super::plan::duration_millis(base).is_none() {
+        return false;
+    }
+    let anchor = anchor.trim_start();
+    let (unit, mut offsets) = anchor.split_at(anchor.find(['+', '-']).unwrap_or(anchor.len()));
+    if super::plan::duration_multiplier(unit.trim_end_matches(|c: char| c.is_ascii_digit()))
+        .is_none()
+    {
+        return false;
+    }
+    while !offsets.is_empty() {
+        let part = offsets.trim_start_matches(['+', '-']);
+        let unit = part.trim_start_matches(|c: char| c.is_ascii_digit());
+        let digits = &part[..part.len() - unit.len()];
+        let (unit, rest) = unit.split_at(
+            unit.find(|c: char| c.is_ascii_digit() || "+-".contains(c))
+                .unwrap_or(unit.len()),
+        );
+        let multiplier = if unit.is_empty() && rest.is_empty() {
+            Some(1)
+        } else {
+            super::plan::duration_multiplier(unit)
+        };
+        if digits
+            .parse::<u64>()
+            .ok()
+            .and_then(|number| number.checked_mul(multiplier?))
+            .is_none()
+        {
+            return false;
+        }
+        offsets = rest;
+    }
+    true
+}
+
+fn interval_value(value: &Value, runtime_forms: bool) -> Option<IntervalValue> {
     if let Some(epoch) = long_literal(value) {
         return Some(IntervalValue::Absolute(i128::from(epoch) * 1_000_000));
     }
@@ -8109,6 +8161,14 @@ fn interval_value(value: &Value) -> Option<IntervalValue> {
                 Some(IntervalValue::Relative(0))
             } else if let Ok(epoch) = text.parse::<i64>() {
                 Some(IntervalValue::Absolute(i128::from(epoch) * 1_000_000))
+            } else if runtime_forms
+                && (anchored_time_point(text)
+                    || text.strip_prefix("calendar: ").is_some_and(|calendar| {
+                        let calendar = calendar.trim_start();
+                        super::plan::duration(calendar) || anchored_time_point(calendar)
+                    }))
+            {
+                Some(IntervalValue::Runtime)
             } else if let Some(duration) =
                 super::plan::duration_millis(text).filter(|duration| *duration > 0)
             {
@@ -8137,9 +8197,9 @@ fn interval_value(value: &Value) -> Option<IntervalValue> {
 }
 
 fn fixed_query_window(args: &BTreeMap<String, &Value>, default_to_now: bool) -> Option<u128> {
-    let start = interval_value(args.get("start")?)?;
+    let start = interval_value(args.get("start")?, false)?;
     let end = match args.get("end") {
-        Some(value) => interval_value(value)?,
+        Some(value) => interval_value(value, false)?,
         None if default_to_now => IntervalValue::Relative(0),
         None => return None,
     };
@@ -8166,7 +8226,7 @@ pub(crate) fn search_window_ms(start: &str, end: Option<&str>) -> Option<u128> {
             .map(|value| value.unix_timestamp_nanos())
             .filter(|nanos| nanos % 1_000_000 == 0)
             .map(IntervalValue::Absolute)
-            .or_else(|| interval_value(&Value::String(text.into())))
+            .or_else(|| interval_value(&Value::String(text.into()), false))
     }
     interval_width_ms(bound(start)?, bound(end.unwrap_or("now"))?)
 }
@@ -8796,22 +8856,9 @@ fn timezone_name(zone: &str) -> bool {
 }
 
 fn valid_duration_literal(duration: &str) -> bool {
-    let unit = duration.trim_start_matches(|c: char| c.is_ascii_digit());
-    let multiplier = match unit.trim_start_matches(|c: char| c.is_ascii_whitespace()) {
-        "ms" | "millis" | "millisecond" | "milliseconds" => 1,
-        "s" | "sec" | "secs" | "second" | "seconds" => 1_000,
-        "m" | "min" | "minute" | "minutes" => 60_000,
-        "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000,
-        "d" | "day" | "days" => 86_400_000,
-        "w" | "week" | "weeks" => 7 * 86_400_000,
-        "mon" | "month" | "months" => 30 * 86_400_000,
-        "q" | "qtr" | "qtrs" | "quarter" | "quarters" => 90 * 86_400_000,
-        "y" | "yr" | "yrs" | "year" | "years" => 365 * 86_400_000,
-        _ => return false,
-    };
-    duration[..duration.len() - unit.len()]
-        .parse::<i64>()
-        .is_ok_and(|value| value.checked_mul(multiplier).is_some())
+    duration.trim_end() == duration
+        && super::plan::duration_millis(duration)
+            .is_some_and(|millis| i64::try_from(millis).is_ok())
 }
 
 pub(super) fn valid_cidr_subnet(subnet: &str) -> bool {
@@ -8855,6 +8902,13 @@ fn argument_type(v: &Value, kind: &str) -> bool {
     {
         return true;
     }
+    if let Value::ArrayPath { spelling, .. } = v {
+        return match kind {
+            "y" => spelling.ends_with("[]"),
+            "s" | "f" | "z" => true,
+            _ => false,
+        };
+    }
     match kind {
         "e" => !matches!(
             v,
@@ -8896,10 +8950,10 @@ fn argument_type(v: &Value, kind: &str) -> bool {
         "l" => argument_type(v, "i") || matches!(v,Value::Word(s)|Value::String(s)if s=="max"),
         "a" => matches!(v, Value::Array(_)),
         "y" => {
-            matches!(v,Value::String(s)|Value::Word(s) if s.strip_suffix("[]").is_some_and(super::ast::bare_field))
+            matches!(v,Value::String(s)|Value::Word(s) if s.ends_with("[]") && super::ast::bare_array_path(s))
         }
         "z" => {
-            matches!(v, Value::String(s) | Value::Word(s) if super::ast::bare_field(s.strip_suffix("[]").unwrap_or(s)))
+            matches!(v, Value::String(s) | Value::Word(s) if super::ast::bare_array_path(s))
         }
         "N" => v
             .items()
@@ -9031,27 +9085,10 @@ fn bare_format_field_count(mut format: &str) -> Option<usize> {
     Some(fields)
 }
 
-fn fixed_time_span(value: &str) -> bool {
-    bucket_span_millis(value).is_some()
-}
-
 fn bucket_span_millis(value: &str) -> Option<u128> {
-    if let Some(millis) = super::plan::duration_millis(value).filter(|millis| *millis > 0) {
-        return Some(u128::from(millis));
-    }
-    let value = value.trim();
-    let offset = value.find(|c: char| !c.is_ascii_digit())?;
-    let number = value[..offset]
-        .parse::<u64>()
-        .ok()
-        .filter(|number| *number > 0)?;
-    let days = match value[offset..].trim_start() {
-        "mon" | "month" | "months" => 30,
-        "q" | "qtr" | "quarter" | "quarters" => 90,
-        "y" | "yr" | "year" | "years" => 365,
-        _ => return None,
-    };
-    Some(u128::from(number) * days * 86_400_000)
+    super::plan::duration_millis(value)
+        .filter(|millis| *millis > 0)
+        .map(u128::from)
 }
 
 fn chart_duration(millis: u128) -> String {
@@ -9236,6 +9273,8 @@ fn subquery_one_row_per_key(pipeline: &Pipeline, keys: &BTreeSet<String>) -> boo
                 && groups.as_ref().is_some_and(|groups| {
                     let rest = keys - groups;
                     groups.is_subset(keys)
+                        && catalog::grouped_overwrites(call)
+                            .is_some_and(|outputs| outputs.is_disjoint(groups))
                         && match resolved.arguments.get("function") {
                             None => rest.is_empty(),
                             Some(f) => single_aggregate(f) && rest.is_subset(&included(f)),

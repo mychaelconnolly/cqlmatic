@@ -43,6 +43,75 @@ fn check(query: &str, strict: bool) -> Analysis {
     )
 }
 #[test]
+fn backtick_array_paths_use_the_physical_names_in_the_map() {
+    let base = pack();
+    let mut data = base.data;
+    for (index, path) in ["custom-tags[0]", "outer.custom-tags[0]"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut field = data.fields[0].clone();
+        field["id"] = format!("env:field:example:special-array-{index}").into();
+        field["path"] = path.into();
+        field["data_type"] = "unknown".into();
+        field["is_array"] = serde_json::Value::Null;
+        data.fields.push(field);
+    }
+    let pack = Pack::new(base.environment, "2030-01-01T00:00:00Z".into(), data).unwrap();
+    for (call, path, missing) in [
+        (
+            r#"array:contains("ARRAY",value=blue)"#,
+            "`custom-tags`[]",
+            "custom-tags[]",
+        ),
+        (r#"array:sort("ARRAY")"#, "`custom-tags`[]", "custom-tags[]"),
+        (
+            r#"array:regex("ARRAY",regex=blue)"#,
+            "outer.`custom-tags`[]",
+            "outer.custom-tags[]",
+        ),
+        (
+            r#"objectArray:exists("ARRAY",var=x,condition={true})"#,
+            "`custom-tags`[]",
+            "custom-tags[]",
+        ),
+    ] {
+        let analyze = |array, require_observed| {
+            app::check(
+                CheckRequest {
+                    schema_version: 1,
+                    id: None,
+                    query: format!("#repo=example | {}", call.replace("ARRAY", array)),
+                    context: Context {
+                        require_observed,
+                        ..Context::default()
+                    },
+                },
+                Some(&pack),
+            )
+        };
+        let valid = analyze(path, true);
+        assert_eq!(valid.outcome, Outcome::Ready, "{call}: {valid:?}");
+        assert!(
+            valid
+                .grounding
+                .basis
+                .keys()
+                .any(|key| key.ends_with(missing))
+        );
+        assert_eq!(analyze(path, false).outcome, Outcome::Ready, "{call}");
+        let invalid = analyze(missing, false);
+        assert_eq!(invalid.outcome, Outcome::Invalid, "{call}: {invalid:?}");
+        assert!(
+            invalid
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("backticks"))
+        );
+    }
+}
+
+#[test]
 fn inline_scopes_keep_source_members_shadowing_and_temporaries_distinct() {
     for q in [
         r#"#repo=example | objectArray:exists("items[]",var=user,condition={user.k=*}) | user=*"#,

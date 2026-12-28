@@ -4,6 +4,10 @@ use crate::contracts::Span;
 pub enum Value {
     Word(String),
     String(String),
+    ArrayPath {
+        name: String,
+        spelling: String,
+    },
     Number(String),
     Bool(bool),
     Array(Vec<Value>),
@@ -293,6 +297,91 @@ pub fn field(s: &str) -> String {
     }
 }
 
+fn array_identifier(name: &str) -> bool {
+    let mut bytes = name.strip_prefix(['@', '#']).unwrap_or(name).bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+pub(super) fn bare_array_path(path: &str) -> bool {
+    path.strip_suffix("[]")
+        .unwrap_or(path)
+        .split('.')
+        .all(|member| {
+            let (name, mut indices) = member.split_at(member.find('[').unwrap_or(member.len()));
+            if !array_identifier(name) {
+                return false;
+            }
+            while let Some(index) = indices.strip_prefix('[') {
+                let Some((digits, rest)) = index.split_once(']') else {
+                    return false;
+                };
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                indices = rest;
+            }
+            indices.is_empty()
+        })
+}
+
+pub(super) fn decoded_array_path(spelling: &str) -> Option<String> {
+    let mut name = String::new();
+    let mut shape = String::new();
+    let mut tail = spelling;
+    while let Some((prefix, quoted)) = tail.split_once('`') {
+        if !(shape.is_empty() && prefix.is_empty() || prefix.ends_with('.')) {
+            return None;
+        }
+        name.push_str(prefix);
+        shape.push_str(prefix);
+        let start = name.len();
+        let mut chars = quoted.char_indices().peekable();
+        let close = loop {
+            let (index, ch) = chars.next()?;
+            match ch {
+                '`' => break index,
+                '\\' if chars
+                    .peek()
+                    .is_some_and(|&(_, next)| matches!(next, '`' | '\\')) =>
+                {
+                    name.push(chars.next()?.1);
+                }
+                _ => name.push(ch),
+            }
+        };
+        tail = &quoted[close + 1..];
+        if name.len() == start || !(tail.is_empty() || tail.starts_with(['.', '['])) {
+            return None;
+        }
+        shape.push('x');
+    }
+    name.push_str(tail);
+    shape.push_str(tail);
+    bare_array_path(&shape).then_some(name)
+}
+
+pub(super) fn quote_array_members(path: &str) -> Option<String> {
+    if path.contains('`') || bare_array_path(path) {
+        return None;
+    }
+    let spelling = path
+        .split('.')
+        .map(|member| {
+            let (name, indices) = member.split_at(member.find('[').unwrap_or(member.len()));
+            if array_identifier(name) {
+                member.to_owned()
+            } else {
+                format!("`{}`{indices}", name.replace('\\', "\\\\"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".");
+    (decoded_array_path(&spelling).as_deref() == Some(path)).then_some(spelling)
+}
+
 impl Value {
     pub(crate) fn items(&self) -> &[Self] {
         match self {
@@ -341,6 +430,7 @@ impl Value {
     pub fn text(&self) -> Option<&str> {
         match self {
             Self::Word(s) | Self::String(s) | Self::Number(s) | Self::Parameter(s) => Some(s),
+            Self::ArrayPath { name, .. } => Some(name),
             _ => None,
         }
     }
@@ -348,6 +438,7 @@ impl Value {
         match self {
             Self::Word(s) | Self::Number(s) => s.clone(),
             Self::String(s) => quote(s),
+            Self::ArrayPath { spelling, .. } => quote(spelling),
             Self::Bool(b) => b.to_string(),
             Self::Parameter(s) => format!("?{}", parameter_name(s)),
             Self::Array(xs) => format!(

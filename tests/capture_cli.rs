@@ -4631,6 +4631,24 @@ fn guard_check_refuses_install_options_and_clients_without_the_guard() {
 }
 
 #[test]
+fn guard_passes_queries_with_optional_edge_pipes() {
+    let dir = Temp::new();
+    for client in ["claude-code", "codex"] {
+        for query in [
+            "// copied filter\n| #type=synthetic | count() |",
+            "// cqlmatic accept CQL_EMPTY_STAGE: keep the optional pipe\n| #type=synthetic | count()",
+        ] {
+            if let Some(answer) = dir.ask(client, false, "third-party", query) {
+                assert!(
+                    answer["hookSpecificOutput"]["permissionDecision"].is_null(),
+                    "{client}: {answer}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn guard_passes_on_silent_drop_advisories_without_blocking() {
     let dir = Temp::new();
     for client in ["claude-code", "codex"] {

@@ -144,10 +144,7 @@ fn field_exists_text_warning_requires_two_adjacent_bare_terms() {
             ("UserName exists", exists),
             ("#tag exists", exists),
             ("user_name exists", exists),
-            (
-                "| user.name exists",
-                &["CQL_EMPTY_STAGE", "CQL_FIELD_EXISTS_TEXT"],
-            ),
+            ("| user.name exists", exists),
             (
                 "source=demo | _user.account.name ExIsTs /* comment */",
                 exists,
@@ -468,6 +465,49 @@ fn colon_field_names_require_double_quotes() {
             .diagnostics
             .iter()
             .any(|d| d.code == "CQL_UNSUPPORTED_PARAMETER")
+    );
+}
+
+#[test]
+fn bound_function_negation_accepts_the_word_not() {
+    use cqlmatic::language::parser;
+    for (field, call) in [
+        ("color", "in(values=[blue])"),
+        ("label", "regex(\"round\")"),
+        ("address", "cidr(subnet=\"192.0.2.0/24\")"),
+    ] {
+        let canonical = parser::parse(&format!("{field} =~ !{call}"))
+            .unwrap()
+            .render();
+        for word in ["not", "NOT"] {
+            let query = format!("{field} =~ {word} {call}");
+            assert_eq!(check(&query).outcome, Outcome::Ready, "{query}");
+            assert_eq!(
+                parser::parse(&query).unwrap().render(),
+                canonical,
+                "{query}"
+            );
+        }
+        for word in ["Not", "NoT"] {
+            let query = format!("{field} =~ {word} {call}");
+            assert_eq!(check(&query).outcome, Outcome::Invalid, "{query}");
+        }
+    }
+    assert_eq!(check("label =~ NOT /round/").outcome, Outcome::Invalid);
+}
+
+#[test]
+fn a_bare_symbol_used_as_a_text_argument_gets_quote_advice() {
+    let result = check("splitString(field=description, by=¶)");
+    assert_eq!(result.outcome, Outcome::Unsupported, "{result:?}");
+    assert!(
+        result.diagnostics.iter().any(|d| {
+            d.code == "CQL_UNSUPPORTED_SYNTAX" && d.message.contains("in double quotes")
+        })
+    );
+    assert_eq!(
+        check(r#"splitString(field=description, by="¶")"#).outcome,
+        Outcome::Ready
     );
 }
 
@@ -847,6 +887,27 @@ fn output_array_names() {
 }
 
 #[test]
+fn the_array_suffix_must_be_outside_backticks() {
+    for template in [
+        r#"array:length("ARRAY")"#,
+        r#"array:contains("outer.ARRAY", value=blue)"#,
+        r#"array:sort("samples[]", asArray="ARRAY")"#,
+    ] {
+        let valid = template.replace("ARRAY", "`example-items`[]");
+        assert_eq!(check(&valid).outcome, Outcome::Ready, "{valid}");
+        let invalid = template.replace("ARRAY", "`example-items[]`");
+        let result = check(&invalid);
+        assert_eq!(result.outcome, Outcome::Invalid, "{invalid}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_ARGUMENT_TYPE")
+        );
+    }
+}
+
+#[test]
 fn canonical_strings_and_empty_stages() {
     use cqlmatic::language::parser;
     for (query, expected) in [
@@ -857,12 +918,24 @@ fn canonical_strings_and_empty_stages() {
         assert_eq!(parser::parse(query).unwrap().render(), expected);
         assert_eq!(check(expected).outcome, Outcome::Ready);
     }
-    assert!(
-        check("| x=1 |")
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "CQL_EMPTY_STAGE" && d.severity == Severity::Warning)
-    );
+    for query in [
+        "// header\n| color=blue | count() |",
+        "join({ | color=blue }, field=id)",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(result.exit_code(true), 0, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_EMPTY_STAGE" && d.severity == Severity::Info)
+        );
+    }
+    let accepted =
+        check("// cqlmatic accept CQL_EMPTY_STAGE: keep the optional pipe\n| color=blue");
+    assert_eq!(accepted.outcome, Outcome::Ready, "{accepted:?}");
+    assert_eq!(accepted.exit_code(true), 0, "{accepted:?}");
     rows(
         &[],
         &[
@@ -920,7 +993,7 @@ fn empty_stages_in_arms_and_at_the_end_of_subqueries_are_errors() {
         .filter(|d| d.code == "CQL_EMPTY_STAGE")
         .map(|d| d.span.as_deref().map(|s| (s.line, &query[s.start..s.end])))
         .collect();
-    assert_eq!(result.outcome, Outcome::NeedsFix, "{result:?}");
+    assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
     assert_eq!(spans, [Some((1, "|")), Some((2, "|"))]);
 }
 
@@ -1839,6 +1912,7 @@ fn unquoted_open_paren_in_filter_value_warns() {
     }
     for quiet in [
         "a=\"x(y)\"",
+        r#"color like "blue"(kind=example)"#,
         r#"p="C:\Program(x86)\app.exe""#,
         "a=/x\\(y\\)/",
         "a=1 (b=2 or c=3)",

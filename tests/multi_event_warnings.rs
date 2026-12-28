@@ -516,6 +516,45 @@ fn bucket_and_timechart_warn_when_series_limit_is_omitted() {
 }
 
 #[test]
+fn an_ordinary_filter_preserves_a_lookup_tables_one_row_per_key() {
+    let lookup = |after_group| {
+        format!(
+            "defineTable(name=summary, query={{groupBy([item], function=[count(as=rows), max(@timestamp, as=seen)], limit=max) | {after_group}}}, include=[*]) | match(table=summary, field=item) | test(seen < @timestamp)"
+        )
+    };
+    let filtered = ready(&lookup("rows>=3"));
+    assert_eq!(filtered.outcome, Outcome::Ready, "{filtered:?}");
+    assert!(messages(&filtered, "CQL_MATCH_NROWS").is_empty());
+
+    let rewritten = ready(&lookup("rows>=3 | item:=\"all\""));
+    assert_eq!(messages(&rewritten, "CQL_MATCH_NROWS").len(), 1);
+}
+
+#[test]
+fn a_grouped_lookup_can_rewrite_the_exported_key() {
+    for columns in [r#"["*"]"#, "[item, score]"] {
+        let summarize = format!(
+            "groupBy([item], function={{item := lower(item) | selectLast({columns})}}, limit=max) | score>0"
+        );
+        for (query, code) in [
+            (
+                format!("join({{{summarize}}}, field=item, include=score) | score>5"),
+                "CQL_JOIN_MAX",
+            ),
+            (
+                format!(
+                    "defineTable(name=summary, query={{{summarize}}}, include=[item, score]) | match(table=summary, field=item) | score>5"
+                ),
+                "CQL_MATCH_NROWS",
+            ),
+        ] {
+            let result = ready(&query);
+            assert_eq!(messages(&result, code).len(), 1, "{query}: {result:?}");
+        }
+    }
+}
+
+#[test]
 fn match_against_unaggregated_define_table_warns_before_ordered_comparison() {
     let raw_table = "defineTable(name=\"events_b\", query={kind=b | seen_at := @timestamp | event_id := @id}, include=[key, seen_at, event_id]) | kind=a";
     for (rest, compared, cap_hint, expected_severity) in [

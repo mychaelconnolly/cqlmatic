@@ -1365,14 +1365,21 @@ fn unqualified_time_spellings_follow_duration_coverage_rules() {
         "remoteTable(connection=c,name=t,query={count()},include=[_count],start=TIME)|readFile(t)",
         "readPersistedAggregation(\"hourly\",view=\"synthetic_repo\",start=TIME)",
     ];
+    for value in ["1y", "1mon", "1q", "1year", "24hrs", "10secs", "50millis"] {
+        for template in templates {
+            ready(&template.replace("TIME", value));
+        }
+        ready(&format!("bucket(span={value})"));
+        ready(&format!("timeChart(span={value})"));
+        ready(&format!("series(user,maxpause={value})"));
+        ready(&format!("session(maxpause={value})"));
+        ready(&format!(
+            "sort(@timestamp,limit=max)|slidingTimeWindow(function=count(),span={value})"
+        ));
+    }
     for value in [
-        "1y",
-        "1mon",
-        "1q",
-        "1year",
-        "24hrs",
         "30mins",
-        "10secs",
+        "1wk",
         "7D",
         "NOW",
         r#""2026-01-01T00:00:00""#,
@@ -1385,11 +1392,7 @@ fn unqualified_time_spellings_follow_duration_coverage_rules() {
         }
         let window =
             format!("sort(@timestamp,limit=max)|slidingTimeWindow(function=count(),span={value})");
-        if matches!(value, "1y" | "1mon" | "1q" | "1year") {
-            ready(&window);
-        } else {
-            unsupported(&window, "CQL_UNSUPPORTED_DURATION");
-        }
+        unsupported(&window, "CQL_UNSUPPORTED_DURATION");
     }
     for query in [
         "bucket(span=garbage)",
@@ -1399,6 +1402,81 @@ fn unqualified_time_spellings_follow_duration_coverage_rules() {
         assert_eq!(check(query).outcome, Outcome::Unsupported, "{query}");
     }
     ready("setTimeInterval(start=0,end=1)");
+}
+
+#[test]
+fn duration_accepts_inner_blanks_and_rejects_trailing_blanks() {
+    for query in [
+        r#"bucket(span="2 hrs")"#,
+        r#"session(maxpause="1 hr")"#,
+        r#"setTimeInterval(start="calendar: 1 month")"#,
+    ] {
+        ready(query);
+    }
+    for query in [
+        r#"bucket(span="2hrs ")"#,
+        r#"session(maxpause="1hrs ")"#,
+        r#"setTimeInterval(start="calendar: 1month ")"#,
+        r#"setTimeInterval(start="-1hour ")"#,
+    ] {
+        assert_eq!(check(query).outcome, Outcome::Unsupported, "{query}");
+    }
+    unsupported(
+        r#"setTimeInterval(start="calendar: -1month")"#,
+        "CQL_UNSUPPORTED_DURATION",
+    );
+}
+
+#[test]
+fn anchored_and_calendar_endpoints_leave_the_window_unknown() {
+    for query in [
+        r#"setTimeInterval(start="1d@d", end="now@d")"#,
+        "setTimeInterval(start=1d@d, end=now@d)",
+        r#"setTimeInterval(start="1d@d+2hrs", end=now@d)"#,
+        r#"setTimeInterval(start="calendar: 2months", end=now)"#,
+        r#"setTimeInterval(start="2d@d-30secs")"#,
+    ] {
+        ready(query);
+        assert!(
+            check(query).diagnostics.iter().any(|d| {
+                d.code == "CQL_TIME_WINDOW_RUNTIME" && d.message.contains("Window not known")
+            }),
+            "{query}"
+        );
+    }
+    assert_ne!(
+        check("setTimeInterval(start=1d@d+2hrs)").outcome,
+        Outcome::Ready
+    );
+    for start in [r#""calendar:1month""#, r#""1d@nope""#, r#""now@d+1mins""#] {
+        unsupported(
+            &format!("setTimeInterval(start={start})"),
+            "CQL_UNSUPPORTED_DURATION",
+        );
+    }
+    for query in [
+        "setTimeInterval(start=-1d@d, end=now@d)",
+        r#"setTimeInterval(start="-1d@d", end="now@d")"#,
+        r#"join({color=blue}, field=color, start="2d@d")"#,
+        r#"join({color=blue}, field=color, start="2d@d-30secs")"#,
+        r#"join({color=blue}, field=color, start="calendar: 1 month")"#,
+        r#"defineTable(name=t,query={count()},include=*,start="now@d") | readFile(t)"#,
+        r#"defineTable(name=t,query={count()},include=*,start="calendar: 1 month") | readFile(t)"#,
+    ] {
+        unsupported(query, "CQL_UNSUPPORTED_DURATION");
+    }
+    for span in [r#""now@d""#, r#""calendar: 1month""#] {
+        for name in ["bucket", "timeChart"] {
+            unsupported(
+                &format!("{name}(span={span})"),
+                "CQL_UNSUPPORTED_BUCKET_SPAN",
+            );
+        }
+    }
+    invalid(
+        "setTimeInterval(start=20secs, end=30000millis)",
+        "CQL_TIME_INTERVAL_ORDER",
+    );
 }
 
 #[test]

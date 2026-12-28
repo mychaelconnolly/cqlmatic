@@ -688,7 +688,8 @@ fn comparisons_accept_signed_and_fractional_decimal_spelling() {
 #[test]
 fn fixed_month_quarter_and_year_spans_are_allowed_for_time_buckets() {
     for unit in [
-        "mon", "month", "months", "q", "qtr", "quarter", "quarters", "y", "yr", "year", "years",
+        "mon", "month", "months", "q", "qtr", "qtrs", "quarter", "quarters", "y", "yr", "year",
+        "years",
     ] {
         ready(&format!("timeChart(span=1{unit})"));
         ready(&format!("bucket(minSpan=\"2 {unit}\")"));
