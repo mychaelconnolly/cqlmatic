@@ -17,6 +17,7 @@ pub enum Value {
         left: Box<Value>,
         op: String,
         right: Box<Value>,
+        range: Option<std::ops::Range<usize>>,
     },
     Unary {
         op: String,
@@ -340,7 +341,9 @@ impl Value {
                     .map(|a| format!(" {}: {}", a.name.as_deref().unwrap_or(""), a.value.render()))
                     .collect::<String>()
             ),
-            Self::Binary { left, op, right } => {
+            Self::Binary {
+                left, op, right, ..
+            } => {
                 format!("({} {op} {})", left.render(), right.render())
             }
             Self::Unary { op, value } => format!("{op}({})", value.render()),

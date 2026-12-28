@@ -654,31 +654,11 @@ impl Function {
         )
     }
     pub fn default_read_fields(&self, args: &BTreeMap<String, &Value>) -> &'static [&'static str] {
-        if self.name == "parseTimestamp" {
-            return if args.contains_key("timezone") || args.contains_key("timezoneField") {
-                &[]
-            } else {
-                &["@timezone"]
-            };
-        }
         if self.name == "geohash" {
             return match (args.contains_key("lat"), args.contains_key("lon")) {
                 (false, false) => &["ip.lat", "ip.lon"],
                 (false, true) => &["ip.lat"],
                 (true, false) => &["ip.lon"],
-                (true, true) => &[],
-            };
-        }
-        if self.name.starts_with("time:") {
-            return match (
-                args.contains_key("field"),
-                self.name == "time:dayOfMonth"
-                    || args.contains_key("timezoneField")
-                    || args.contains_key("timezone"),
-            ) {
-                (false, false) => &["@timestamp", "@timezone"],
-                (false, true) => &["@timestamp"],
-                (true, false) => &["@timezone"],
                 (true, true) => &[],
             };
         }
@@ -689,28 +669,22 @@ impl Function {
         {
             return &["<original-event-fields>"];
         }
-        if self.name == "findTimestamp" {
-            return match (
-                args.contains_key("field"),
-                args.contains_key("timezoneField") || args.contains_key("timezone"),
-            ) {
-                (false, false) => &["@rawstring", "@timezone"],
-                (false, true) => &["@rawstring"],
-                (true, false) => &["@timezone"],
-                (true, true) => &[],
-            };
-        }
         if matches!(self.name, "bucket" | "timeChart" | "session" | "series") {
             return &["@timestamp"];
         }
         if args.contains_key("field") {
             return &[];
         }
+        if self.name.starts_with("time:") {
+            return &["@timestamp"];
+        }
         match self.name {
             "regex" | "replace" | "parseJson" | "kvParse" | "splitString" | "parseCsv"
             | "parseFixedWidth" | "parseCEF" | "parseLEEF" | "parseXml" | "json:prettyPrint"
-            | "xml:prettyPrint" | "stripAnsiCodes" | "hashMatch" | "writeJson" => &["@rawstring"],
+            | "xml:prettyPrint" | "stripAnsiCodes" | "hashMatch" | "writeJson"
+            | "findTimestamp" => &["@rawstring"],
             "parseUrl" => &["url"],
+            "sort" => &["_count"],
             "sample" => &["@timestamp"],
             "formatTime" => &["@timestamp"],
             "asn" | "ipLocation" => &["ip"],
@@ -1378,6 +1352,11 @@ fn projection_names(pipeline: &Pipeline, names: &mut BTreeSet<String>) {
                 .iter()
                 .map(|s| s.to_string()),
         );
+        if spec.name == "getField"
+            && let Some(Value::String(field)) = resolved.arguments.get("source")
+        {
+            names.insert(field.clone());
+        }
         for (name, v) in &resolved.ordered {
             match spec.argument_role(name) {
                 ArgumentRole::InputField | ArgumentRole::ForeignField | ArgumentRole::Removal => {
@@ -1621,7 +1600,8 @@ pub fn aggregate_outputs(call: &Call) -> Option<(BTreeSet<String>, bool)> {
             retains = matches!(
                 resolved.function.name,
                 "accumulate" | "slidingWindow" | "slidingTimeWindow" | "appendAggregation"
-            ) || resolved.function.name == "partition" && child_retains;
+            ) || matches!(resolved.function.name, "partition" | "array:reduceAll")
+                && child_retains;
         }
         "array:intersection" | "array:union" | "array:reduceColumn" => {
             let default = match resolved.function.name {
