@@ -45,6 +45,30 @@ const COMPATIBLE_PACKS: &[(u32, &str, &str)] = &[
     (1, PROFILE, KNOWLEDGE_REVISION),
 ];
 
+pub(crate) fn validate_pack_header(
+    format_version: u32,
+    environment: &EnvironmentId,
+    profile_id: &str,
+    knowledge_revision: &str,
+    created_at: &str,
+) -> Result<(), Diagnostic> {
+    if format_version != 1 {
+        return Err(Diagnostic::error(
+            "PACK_VERSION",
+            "Unsupported pack format; no automatic migration was performed.",
+        ));
+    }
+    validate_identity(environment)?;
+    if !COMPATIBLE_PACKS.contains(&(format_version, profile_id, knowledge_revision)) {
+        return Err(Diagnostic::error(
+            "PACK_PROFILE",
+            "Pack uses an incompatible capability or knowledge revision.",
+        ));
+    }
+    parse_time(created_at)?;
+    Ok(())
+}
+
 /// Knowledge revisions admitted for newly synthesized format-1, current-profile snapshots.
 pub fn compatible_knowledge_revisions() -> impl Iterator<Item = &'static str> {
     COMPATIBLE_PACKS
@@ -165,25 +189,13 @@ impl<F: Serialize> Pack<F> {
             .map_err(|_| Diagnostic::error("PACK_SERIALIZATION", "Cannot serialize pack."))
     }
     fn validate_header(&self) -> Result<(), Diagnostic> {
-        if self.format_version != 1 {
-            return Err(Diagnostic::error(
-                "PACK_VERSION",
-                "Unsupported pack format; no automatic migration was performed.",
-            ));
-        }
-        validate_identity(&self.environment)?;
-        if !COMPATIBLE_PACKS.contains(&(
+        validate_pack_header(
             self.format_version,
-            self.profile_id.as_str(),
-            self.knowledge_revision.as_str(),
-        )) {
-            return Err(Diagnostic::error(
-                "PACK_PROFILE",
-                "Pack uses an incompatible capability or knowledge revision.",
-            ));
-        }
-        parse_time(&self.created_at)?;
-        Ok(())
+            &self.environment,
+            &self.profile_id,
+            &self.knowledge_revision,
+            &self.created_at,
+        )
     }
 
     fn with_fields<T>(self, fields: Vec<T>) -> Pack<T> {

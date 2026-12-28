@@ -744,33 +744,94 @@ fn verify_native_snapshots(state: &InventoryState) -> Result<(), Diagnostic> {
 
 fn load_packs<T>(
     state: &InventoryState,
-    read: impl Fn(&Path) -> Result<T, Diagnostic>,
+    mut read: impl FnMut(&PackReference, &Path) -> Result<Option<T>, Diagnostic>,
 ) -> Result<Vec<T>, Diagnostic> {
     verify_native_snapshots(state)?;
-    state
-        .packs
-        .iter()
-        .filter(|p| p.pruned_at.is_none())
-        .map(|p| {
-            let path = Path::new(&p.path);
-            if !crate::setup_cli::private_input_exists(path)? {
-                return Err(fail("Retained inventory snapshot does not exist."));
-            }
-            read(path)
-        })
-        .collect()
+    let mut packs = Vec::new();
+    for reference in state.packs.iter().filter(|p| p.pruned_at.is_none()) {
+        let path = Path::new(&reference.path);
+        if !crate::setup_cli::private_input_exists(path)? {
+            return Err(fail("Retained inventory snapshot does not exist."));
+        }
+        if let Some(pack) = read(reference, path)? {
+            packs.push(pack);
+        }
+    }
+    Ok(packs)
+}
+
+#[cfg(test)]
+thread_local! {
+    static RETAINED_PACK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn packs(state: &InventoryState) -> Result<Vec<Pack>, Diagnostic> {
-    load_packs(state, |path| {
-        let mut pack = storage::read_pack(path)?;
-        if state.active_pack.as_ref().is_some_and(|active| {
-            Path::new(&active.path) == path && active.content_digest == pack.content_digest
-        }) {
+    let needed_digests = needed_snapshot_digests(state);
+    load_packs(state, |reference, path| {
+        let needed = needed_digests
+            .as_ref()
+            .is_none_or(|digests| digests.contains(reference.content_digest.as_str()));
+        let bytes = storage::read_bytes(path, environment::MAX_PACK_BYTES)?;
+        if !needed
+            && state.target.as_ref().is_some_and(|target| {
+                storage::matches_retained_pack(
+                    &bytes,
+                    &reference.content_digest,
+                    &target.environment,
+                )
+            })
+        {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        RETAINED_PACK_READS.set(RETAINED_PACK_READS.get() + 1);
+        let mut pack = storage::decode_pack(&bytes)?;
+        if state
+            .target
+            .as_ref()
+            .is_some_and(|target| target.environment != pack.environment)
+        {
+            return Err(Diagnostic::error(
+                "INVENTORY_EVIDENCE",
+                "Referenced pack belongs to another target environment.",
+            ));
+        }
+        if reference.content_digest != pack.content_digest {
+            return Err(Diagnostic::error(
+                "INVENTORY_EVIDENCE",
+                "A referenced pack is missing or its digest changed; import the new snapshot explicitly.",
+            ));
+        }
+        if state
+            .active_pack
+            .as_ref()
+            .is_some_and(|active| Path::new(&active.path) == path)
+        {
             pack.bind_selector_review(selectors::confirmed(path, &pack.content_digest));
         }
-        Ok(pack)
+        Ok(needed.then_some(pack))
     })
+}
+
+fn needed_snapshot_digests(state: &InventoryState) -> Option<BTreeSet<&str>> {
+    let active = state.active_pack.as_ref()?;
+    let legacy_relays: BTreeSet<_> = state
+        .discovery_runs
+        .iter()
+        .filter(|run| {
+            run.status == "complete"
+                && run.mode == DiscoveryMode::Full
+                && run.measured_fields.is_empty()
+        })
+        .map(|run| run.state_path.as_str())
+        .collect();
+    let mut needed = BTreeSet::from([active.content_digest.as_str()]);
+    needed.extend(state.packs.iter().filter_map(|reference| {
+        legacy_relays
+            .contains(reference.discovery_run.as_deref()?)
+            .then_some(reference.content_digest.as_str())
+    }));
+    Some(needed)
 }
 
 fn protect_state(path: &Path) -> Result<(), Diagnostic> {
@@ -810,9 +871,10 @@ fn snapshot_directory(
     }
     Err(fail("Cannot allocate a new inventory snapshot directory."))
 }
-/// The selected pack and, only for a pointerless merged history, its ordered inputs.
+/// The loaded snapshots and the pack they currently provide for discovery and import.
 struct CumulativePack {
-    current: Option<Pack>,
+    current_index: Option<usize>,
+    folded: Option<Pack>,
     inputs: Vec<Pack>,
     staged_digests: BTreeMap<(String, &'static str), String>,
 }
@@ -881,33 +943,8 @@ pub(crate) fn ensure_reviewed_sources(
 }
 
 fn cumulative_pack(state: &InventoryState) -> Result<CumulativePack, Diagnostic> {
-    cumulative_loaded(state, packs(state)?)
-}
-
-fn cumulative_loaded(
-    state: &InventoryState,
-    mut inputs: Vec<Pack>,
-) -> Result<CumulativePack, Diagnostic> {
-    inventory::assess(state, &inputs)?;
-    let current = if let Some(active) = &state.active_pack {
-        inputs
-            .drain(..)
-            .find(|p| p.content_digest == active.content_digest)
-    } else if inputs.len() < 2 {
-        inputs.pop()
-    } else {
-        inputs.sort_by_key(|p| environment::parse_time(&p.created_at).ok());
-        Some(fold_snapshots(
-            &inputs,
-            env!("CARGO_PKG_VERSION"),
-            environment::KNOWLEDGE_REVISION,
-        )?)
-    };
-    Ok(CumulativePack {
-        current,
-        inputs,
-        staged_digests: BTreeMap::new(),
-    })
+    state.validate()?;
+    CumulativePack::from_packs(state, packs(state)?)
 }
 
 fn fold_snapshots(inputs: &[Pack], producer: &str, revision: &str) -> Result<Pack, Diagnostic> {
@@ -921,17 +958,63 @@ fn fold_snapshots(inputs: &[Pack], producer: &str, revision: &str) -> Result<Pac
 }
 
 impl CumulativePack {
+    fn from_packs(state: &InventoryState, mut inputs: Vec<Pack>) -> Result<Self, Diagnostic> {
+        let (current_index, folded) = if let Some(active) = &state.active_pack {
+            (
+                inputs
+                    .iter()
+                    .position(|p| p.content_digest == active.content_digest),
+                None,
+            )
+        } else if inputs.len() < 2 {
+            ((!inputs.is_empty()).then_some(0), None)
+        } else {
+            inputs.sort_by_key(|p| environment::parse_time(&p.created_at).ok());
+            (
+                None,
+                Some(fold_snapshots(
+                    &inputs,
+                    env!("CARGO_PKG_VERSION"),
+                    environment::KNOWLEDGE_REVISION,
+                )?),
+            )
+        };
+        Ok(Self {
+            current_index,
+            folded,
+            inputs,
+            staged_digests: BTreeMap::new(),
+        })
+    }
+
+    fn current(&self) -> Option<&Pack> {
+        self.current_index
+            .map(|index| &self.inputs[index])
+            .or(self.folded.as_ref())
+    }
+
+    fn take_current(&mut self) -> Option<Pack> {
+        self.current_index
+            .take()
+            .map(|index| self.inputs.remove(index))
+            .or_else(|| self.folded.take())
+    }
+
     fn matches_predecessor(
         &mut self,
         producer: &str,
         expected: Option<&str>,
     ) -> Result<bool, Diagnostic> {
-        let (Some(current), Some(expected)) = (&self.current, expected) else {
-            return Ok(self.current.is_none() && expected.is_none());
+        let current = self
+            .current_index
+            .map(|index| &self.inputs[index])
+            .or(self.folded.as_ref());
+        let (Some(current), Some(expected)) = (current, expected) else {
+            return Ok(current.is_none() && expected.is_none());
         };
         let current_writer = (env!("CARGO_PKG_VERSION"), environment::KNOWLEDGE_REVISION);
         let historical_writers = environment::compatible_knowledge_revisions()
-            .filter(|_| !self.inputs.is_empty())
+            .filter(|_| self.folded.is_some())
             .map(|revision| (producer, revision))
             .filter(|writer| *writer != current_writer);
         for writer in std::iter::once(current_writer).chain(historical_writers) {
@@ -1046,7 +1129,7 @@ fn promote_discovery(
     }
     if let Some(review) = selectors::carry(
         Path::new(&run.pack_path),
-        prior.current.as_ref(),
+        prior.current(),
         &pack,
         &BTreeSet::new(),
     )? {
@@ -1572,12 +1655,13 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
             ));
         }
         let (state, status, loaded) = read_status_packs(&path, false)?;
-        let active = cumulative_loaded(&state, loaded)?.current;
+        let history = CumulativePack::from_packs(&state, loaded)?;
+        let active = history.current();
         let (mut follow_up, residual) = residual::prepare(
             &path,
             &state,
             &status,
-            active.as_ref(),
+            active,
             source_id,
             start,
             end,
@@ -1590,7 +1674,7 @@ pub fn run(args: InventoryArgs) -> Result<i32, Diagnostic> {
             // Only the requested fields are needed. Repeating a wide listing can fail
             // before the first population query.
             request.partial_listing = true;
-            ensure_reviewed_sources(active.as_ref(), request)?;
+            ensure_reviewed_sources(active, request)?;
             discovery::validate_request(request)?;
             let now = discovery::timestamp();
             discovery::admit(request, None, &now)?;
@@ -4458,6 +4542,7 @@ fn apply_locked_with_capture(
             }
         }
         let mut selector_review = None;
+        let mut imported_packs = None;
         let mut extra = if let Some(prepared) = prepared {
             prepare_discovery(path, &mut state, prepared, writer)?
         } else if let InventoryAction::ImportPack {
@@ -4468,7 +4553,7 @@ fn apply_locked_with_capture(
             supersede_runs,
         } = action
         {
-            import_pack(
+            let (reply, loaded) = import_pack(
                 path,
                 writer,
                 &mut state,
@@ -4479,7 +4564,9 @@ fn apply_locked_with_capture(
                 supersede_runs,
                 &now,
                 &mut selector_review,
-            )?
+            )?;
+            imported_packs = Some(loaded);
+            reply
         } else {
             apply(
                 path,
@@ -4529,7 +4616,10 @@ fn apply_locked_with_capture(
             return Ok((None, extra, state));
         }
         state.validate()?;
-        let loaded = packs(&state)?;
+        let loaded = match imported_packs {
+            Some(packs) => packs,
+            None => packs(&state)?,
+        };
         let needs_work_pass = resolve_work
             && (reconcile_at.is_some()
                 || state
@@ -4537,7 +4627,7 @@ fn apply_locked_with_capture(
                     .iter()
                     .any(|w| w.resolution.is_none()));
         let (report, evidence_limited) = if need_report || needs_work_pass {
-            let mut report = inventory::assess_at_options(
+            let mut report = assess_loaded_packs(
                 &state,
                 &loaded,
                 &now,
@@ -4558,8 +4648,7 @@ fn apply_locked_with_capture(
                     state.reconciled_at = Some(reviewed_at);
                 }
                 if need_report || recorded.is_some() {
-                    report =
-                        inventory::assess_at_options(&state, &loaded, &now, include_quiet_census)?;
+                    report = assess_loaded_packs(&state, &loaded, &now, include_quiet_census)?;
                 }
             }
             if need_report || recorded.is_some() {
@@ -4578,7 +4667,6 @@ fn apply_locked_with_capture(
             }
             (need_report.then_some(report), evidence_limited)
         } else {
-            inventory::verify_packs(&state, &loaded)?;
             (None, false)
         };
         if evidence_limited {
@@ -4607,7 +4695,14 @@ fn apply_locked_with_capture(
                 "message":"Import saved. Selector review could not be recorded. Verify the receipt location and repeat the confirmation before using these selectors."});
         }
         if let Some(proof) = &native_import {
-            residual::after_import(path, &state, Path::new(proof), &mut extra);
+            let history = CumulativePack::from_packs(&state, loaded).ok();
+            residual::after_import(
+                path,
+                &state,
+                Path::new(proof),
+                history.as_ref().and_then(CumulativePack::current),
+                &mut extra,
+            );
         }
         Ok((report, extra, state))
     })()
@@ -4630,9 +4725,36 @@ fn live_status_options(
     now: &str,
     include_quiet_census: bool,
 ) -> Result<InventoryStatus, Diagnostic> {
-    let mut report = inventory::assess_at_options(state, packs, now, include_quiet_census)?;
+    let mut report = assess_loaded_packs(state, packs, now, include_quiet_census)?;
     inventory::advise(state, &mut report, retained_blocker(state, path, now));
     Ok(report)
+}
+
+fn assess_loaded_packs(
+    state: &InventoryState,
+    packs: &[Pack],
+    now: &str,
+    include_quiet_census: bool,
+) -> Result<InventoryStatus, Diagnostic> {
+    let loaded = packs
+        .iter()
+        .map(|pack| (&pack.content_digest, pack))
+        .collect::<BTreeMap<_, _>>();
+    let active = state
+        .active_pack
+        .as_ref()
+        .and_then(|reference| loaded.get(&reference.content_digest).copied());
+    let indexed = IndexedPacks::from_verified_map(state, &loaded);
+    let mut validated = state.validate_and_cache_parsers()?;
+    inventory::assess_at_verified_with_active_pack(
+        state,
+        &indexed,
+        active,
+        &mut validated,
+        now,
+        include_quiet_census,
+        None,
+    )
 }
 
 /// The retained discovery run that the search guard would refuse another search for.
@@ -4699,11 +4821,11 @@ fn batch_shape(actions: &[BatchAction]) -> Result<(), Diagnostic> {
 }
 
 fn packs_verified(state: &InventoryState) -> Result<Vec<VerifiedPack>, Diagnostic> {
-    load_packs(state, |path| {
+    load_packs(state, |_, path| {
         let data = storage::read_bytes(path, environment::MAX_PACK_BYTES)?;
         let pack: Pack = serde_json::from_slice(&data)
             .map_err(|e| Diagnostic::error("PACK_JSON", format!("Invalid pack JSON: {e}")))?;
-        VerifiedPack::new(pack)
+        VerifiedPack::new(pack).map(Some)
     })
 }
 
@@ -6248,7 +6370,7 @@ fn check_discovery_predecessor_for(
         return Ok(());
     }
     let mut prior = cumulative_pack(state)?;
-    ensure_reviewed_sources(prior.current.as_ref(), &relay.request)?;
+    ensure_reviewed_sources(prior.current(), &relay.request)?;
     if let Some(session) = &relay.session
         && let expected = session
             .verified_predecessor(&relay.pack)
@@ -6477,7 +6599,7 @@ fn preflight_prepare_discovery(
     )?;
     discovery::check_source_count(&request)?;
     check_retained_searches_with_prior(state, None, Some(&request), None, now, &mut prior)?;
-    let prior = retained_predecessors(state, &mut prior)?.current.take();
+    let prior = retained_predecessors(state, &mut prior)?.take_current();
     ensure_reviewed_sources(prior.as_ref(), &request)?;
     discovery::admit(
         &request,
@@ -8014,7 +8136,7 @@ fn import_pack(
     supersede_runs: bool,
     now: &str,
     review: &mut Option<selectors::Pending>,
-) -> Result<Value, Diagnostic> {
+) -> Result<(Value, Vec<Pack>), Diagnostic> {
     use environment::{ImportCounts, ImportUpdateResult};
 
     distinct_from_state(path, pack_file)?;
@@ -8061,10 +8183,9 @@ fn import_pack(
             fields_unchanged: pack.data.fields.len(),
             ..ImportCounts::default()
         };
-        return Ok(
-            json!({"history":"unknown","mode":mode,"already_imported":true,
-            "pack_updated":false,"counts":counts,"not_applied":[],"sources_registered":state.sources.len()}),
-        );
+        let reply = json!({"history":"unknown","mode":mode,"already_imported":true,
+            "pack_updated":false,"counts":counts,"not_applied":[],"sources_registered":state.sources.len()});
+        return Ok((reply, packs(state)?));
     }
     if environment::parse_time(&pack.created_at)? > environment::parse_time(now)? {
         return Err(fail(&format!(
@@ -8073,7 +8194,7 @@ fn import_pack(
         )));
     }
     let mut history = cumulative_pack(state)?;
-    let previous = &history.current;
+    let previous = history.current();
     let replay = previous
         .as_ref()
         .is_some_and(|p| p.content_digest == pack.content_digest);
@@ -8115,7 +8236,7 @@ fn import_pack(
                 None => pack.clone(),
             };
             ImportUpdateResult {
-                counts: ImportCounts::appended(previous.as_ref(), &cumulative, &pack),
+                counts: ImportCounts::appended(previous, &cumulative, &pack),
                 pack: cumulative,
                 not_applied: vec![],
             }
@@ -8123,7 +8244,7 @@ fn import_pack(
     };
     let cumulative = result.pack;
     state.register_pack_sources(&pack)?;
-    let changed = previous.as_ref().is_none_or(|p| cumulative.data != p.data);
+    let changed = previous.is_none_or(|p| cumulative.data != p.data);
     let existing = state
         .active_pack
         .as_ref()
@@ -8139,13 +8260,13 @@ fn import_pack(
     if let Some(file) = existing
         && !approvals.is_empty()
     {
-        *review = selectors::carry(file, previous.as_ref(), &cumulative, &approvals)?;
+        *review = selectors::carry(file, previous, &cumulative, &approvals)?;
     }
     if !changed && proof.is_none() {
         if append {
             reply["already_imported"] = json!(true);
         }
-        return Ok(reply);
+        return Ok((reply, history.inputs));
     }
 
     let (superseded, guards) = guard_import_runs(
@@ -8160,19 +8281,14 @@ fn import_pack(
             .create_new_frozen_bytes(&bytes, MAX_STATE_BYTES)?;
         state.native_runs.push(run);
         if !changed {
-            return Ok(reply);
+            return Ok((reply, history.inputs));
         }
     }
     let directory = snapshot_directory(path, state, "import", state.packs.len() + 1)?;
     let destination = directory.join("pack.json");
     let bytes = cumulative_pack_bytes(&cumulative)?;
     storage::Writer::acquire(&destination)?.create_new_bytes(&bytes, MAX_STATE_BYTES)?;
-    *review = selectors::carry(
-        &destination,
-        history.current.as_ref(),
-        &cumulative,
-        &approvals,
-    )?;
+    *review = selectors::carry(&destination, history.current(), &cumulative, &approvals)?;
     let input_content_digest =
         (cumulative.content_digest != pack.content_digest).then_some(pack.content_digest);
     let reference = PackReference {
@@ -8197,7 +8313,13 @@ fn import_pack(
             "A pack alone has no verified discovery history. For native credit, run env discover --execute with --state and pass that checkpoint as native_proof_file in import-pack mode update."
         );
     }
-    Ok(reply)
+    if let Some(digests) = needed_snapshot_digests(state) {
+        history
+            .inputs
+            .retain(|pack| digests.contains(pack.content_digest.as_str()));
+    }
+    history.inputs.push(cumulative);
+    Ok((reply, history.inputs))
 }
 
 fn absolute_path(path: &Path) -> Result<String, Diagnostic> {
@@ -10202,6 +10324,217 @@ mod tests {
             input_content_digest: None,
             discovery_run: None,
         }
+    }
+
+    #[test]
+    fn import_reads_the_active_snapshot_once() {
+        let root =
+            std::env::temp_dir().join(format!("cqlmatic-import-reads-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let inventory = RevisionRun {
+            path: root.join("inventory.json"),
+            retained: vec![],
+            pending: Value::Null,
+        };
+        let environment: cqlmatic::contracts::EnvironmentId =
+            serde_json::from_str(include_str!("../examples/environment.json")).unwrap();
+        let old_path = root.join("old.json");
+        let new_path = root.join("new.json");
+        let make_pack = |name: &str| {
+            let data = environment::PackData {
+                sources: vec![json!({"id":format!("env:repo:{name}"),"kind":"source",
+                    "name":name,"inventory_status":"observed-only","selectors":{"type":name},
+                    "description":"Unicode é, whitespace, \\ and \"quoted text\"",
+                    "provenance_ids":["prov:synthetic"]})],
+                provenance: vec![
+                    json!({"id":"prov:synthetic","source_type":"mcp-observation",
+                    "canonical_source":"Synthetic pack","retrieved_at":"2026-01-01T00:00:00Z",
+                    "redaction_status":"none","coverage_status":"observed-only"}),
+                ],
+                ..Default::default()
+            };
+            Pack::new(environment.clone(), "2026-01-01T00:00:00Z".into(), data).unwrap()
+        };
+        inventory.action(json!({"kind":"confirm-target","environment":environment,
+            "scope":"selected-sources","context":"Synthetic inventory",
+            "expected_sources":[{"type":"first"},{"type":"second"}]}));
+        fixture_write(&old_path, &make_pack("first"));
+        fixture_write(&new_path, &make_pack("second"));
+        inventory.action(json!({"kind":"import-pack","pack_file":old_path}));
+
+        RETAINED_PACK_READS.set(0);
+        let reply = inventory.action(json!({"kind":"import-pack","pack_file":new_path}));
+        assert_eq!(reply["counts"]["sources_added"], 1);
+        assert_eq!(RETAINED_PACK_READS.get(), 1);
+
+        let third_path = root.join("third.json");
+        fixture_write(&third_path, &make_pack("third"));
+        RETAINED_PACK_READS.set(0);
+        let reply = inventory.action(json!({"kind":"import-pack","pack_file":third_path}));
+        assert_eq!(reply["counts"]["sources_added"], 1);
+        assert_eq!(RETAINED_PACK_READS.get(), 1);
+    }
+
+    #[test]
+    #[ignore = "Set CQLMATIC_V0119_NATIVE_HISTORY_DIR to genuine 0.1.19 native outputs"]
+    fn genuine_version_0119_import_reuses_retained_pack_and_proof_after_upgrade() {
+        let fixture = PathBuf::from(std::env::var_os("CQLMATIC_V0119_NATIVE_HISTORY_DIR").unwrap());
+        let retained_pack = storage::read_pack(&fixture.join("oneshot-pack.json")).unwrap();
+        let proof =
+            storage::read_bytes(&fixture.join("oneshot-receipt.json"), MAX_STATE_BYTES).unwrap();
+        assert_import_reuses_history(
+            upgrade_inventory("genuine"),
+            retained_pack,
+            proof,
+            fixture.join("pack.json"),
+            fixture.join("state.json"),
+        );
+    }
+
+    #[test]
+    fn import_reuses_retained_pack_and_proof_after_upgrade() {
+        struct Volume;
+        impl network::SearchBackend for Volume {
+            fn start(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Instant,
+            ) -> Result<String, Diagnostic> {
+                Ok("synthetic-job".into())
+            }
+
+            fn poll(&mut self, _: &str, _: &str, _: Instant) -> Result<Value, Diagnostic> {
+                Ok(json!({"done":true,"cancelled":false,"metaData":{},"events":[{"events":"10"}]}))
+            }
+
+            fn stop(&mut self, _: &str, _: &str, _: Instant) -> Result<(), Diagnostic> {
+                Ok(())
+            }
+        }
+
+        let inventory = upgrade_inventory("synthetic");
+        let root = inventory.path.parent().unwrap();
+        let request = serde_json::from_value(json!({
+            "schema_version":1,"environment":{"cloud":"us1","tenant":"0".repeat(32),"view":"search-all"},
+            "start":"2026-01-01T00:00:00Z","end":"2026-01-02T00:00:00Z",
+            "sources":[{"repo":"synthetic","type":"events"}],"depth":"sources-only",
+            "max_queries":2,"max_seconds":120
+        })).unwrap();
+        let (pack, mut report) = mcp::execute_native_one_shot(&request, &mut Volume);
+        let pack = pack.unwrap();
+        report.active_pack_updated = true;
+        mcp::bind_native_one_shot(&mut report, None, Some(&pack)).unwrap();
+        let pack_file = root.join("input-pack.json");
+        let proof_file = root.join("input-proof.json");
+        fixture_write(&pack_file, &pack);
+        fixture_write(&proof_file, &report);
+        let mut retained = serde_json::to_value(&report).unwrap();
+        let mut receipt = retained
+            .as_object_mut()
+            .unwrap()
+            .remove("native_proof")
+            .unwrap();
+        receipt["producer_version"] = json!("0.1.19");
+        receipt["discovery_algorithm"] = json!("bounded-discovery-v6");
+        receipt.as_object_mut().unwrap().remove("run_id");
+        let binding = serde_json::to_vec(&(&retained, &receipt)).unwrap();
+        receipt["run_id"] = json!(cqlmatic::sha256_hex(&binding));
+        retained["native_proof"] = receipt;
+        assert_import_reuses_history(
+            inventory,
+            pack,
+            serde_json::to_vec(&retained).unwrap(),
+            pack_file,
+            proof_file,
+        );
+    }
+
+    fn upgrade_inventory(label: &str) -> RevisionRun {
+        let root = std::env::temp_dir().join(format!(
+            "cqlmatic-import-upgrade-{label}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        RevisionRun {
+            path: root.join("inventory.json"),
+            retained: vec![],
+            pending: Value::Null,
+        }
+    }
+
+    fn assert_import_reuses_history(
+        inventory: RevisionRun,
+        retained_pack: Pack,
+        proof: Vec<u8>,
+        pack_file: PathBuf,
+        proof_file: PathBuf,
+    ) {
+        let root = inventory.path.parent().unwrap();
+        let (request, report, fresh, run_id) = mcp::verify_native_snapshot(&proof).unwrap();
+        let proof_path = root.join("retained-proof.json");
+        std::fs::write(&proof_path, &proof).unwrap();
+        inventory.action(json!({"kind":"confirm-target","environment":request.environment,
+            "scope":"selected-sources","context":"Synthetic upgrade input","expected_sources":request.sources}));
+
+        let mut state = load(&inventory.path).unwrap();
+        let mut archived = retained_pack.clone();
+        archived.producer_version = "0.1.19".into();
+        archived.knowledge_revision = environment::compatible_knowledge_revisions()
+            .find(|revision| *revision != environment::KNOWLEDGE_REVISION)
+            .unwrap()
+            .into();
+        archived.content_digest = archived.digest().unwrap();
+        let active = retain_snapshot(&root.join("active.json"), &retained_pack);
+        state.packs = vec![
+            retain_snapshot(&root.join("archived.json"), &archived),
+            active.clone(),
+        ];
+        state.active_pack = Some(active);
+        state.register_pack_sources(&retained_pack).unwrap();
+        let run = NativeRun::adopt(
+            run_id,
+            absolute_path(&proof_path).unwrap(),
+            cqlmatic::sha256_hex(&proof),
+            0,
+            &request,
+            &report,
+            &fresh,
+            &retained_pack,
+        )
+        .unwrap();
+        assert!(!run.sources.is_empty());
+        state.native_runs.push(run);
+        state.schema_version = STATE_VERSION - 1;
+        fixture_write(&inventory.path, &state);
+
+        let action = json!({"kind":"import-pack","mode":"update",
+            "pack_file":pack_file,"native_proof_file":proof_file});
+        RETAINED_PACK_READS.set(0);
+        native::RETAINED_NATIVE_REPLAYS.set(0);
+        let reply = inventory.action(action.clone());
+        assert!(reply.get("native_adoption").is_some(), "{reply}");
+        let counts = (
+            RETAINED_PACK_READS.get(),
+            native::RETAINED_NATIVE_REPLAYS.get(),
+        );
+        let before = storage::read_bytes(&inventory.path, MAX_STATE_BYTES).unwrap();
+        let mut changed_proof = proof;
+        changed_proof.push(b'\n');
+        std::fs::write(&proof_path, changed_proof).unwrap();
+        let error =
+            apply_and_store(&inventory.path, serde_json::from_value(action).unwrap()).unwrap_err();
+        assert_eq!(
+            error.message,
+            "The retained native measurement snapshot has changed."
+        );
+        assert_eq!(
+            storage::read_bytes(&inventory.path, MAX_STATE_BYTES).unwrap(),
+            before
+        );
+        assert_eq!(counts, (1, 0));
     }
 
     fn prepare_two_sources() -> Value {

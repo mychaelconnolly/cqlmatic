@@ -898,8 +898,8 @@ mod session;
 pub(crate) use native_proof::verify_retained_native_census_identity;
 pub use native_proof::{
     NativeProof, bind_native_one_shot, execute_native_one_shot, native_proof_run_id,
-    verify_native_census, verify_native_census_identity, verify_native_proof,
-    verify_native_snapshot,
+    retained_native_snapshot_identity, verify_native_census, verify_native_census_identity,
+    verify_native_proof, verify_native_snapshot,
 };
 pub use native_recovery::{
     NativeLookupRecord, NativeLookupSummary, NativeLookupWindow, NativeSettlementBinding,
@@ -1674,6 +1674,63 @@ fn inspect_checkpoint(
     Ok(state)
 }
 
+pub(crate) fn known_historical_producer(producer: &str) -> bool {
+    matches!(
+        producer,
+        "0.1.0"
+            | "0.1.1"
+            | "0.1.2"
+            | "0.1.3"
+            | "0.1.4"
+            | "0.1.5"
+            | "0.1.6"
+            | "0.1.7"
+            | "0.1.8"
+            | "0.1.9"
+            | "0.1.10"
+            | "0.1.11"
+            | "0.1.12"
+            | "0.1.13"
+            | "0.1.14"
+            | "0.1.15"
+            | "0.1.16"
+            | "0.1.17"
+            | "0.1.18"
+            | "0.1.19"
+            | "0.1.20"
+    )
+}
+
+fn compatible_resumable_producer(producer: &str) -> bool {
+    known_historical_producer(producer)
+        && !matches!(
+            producer,
+            "0.1.0" | "0.1.1" | "0.1.2" | "0.1.3" | "0.1.4" | "0.1.5"
+        )
+}
+
+/// Each plan has its producers: earlier releases wrote the earlier plan, 0.1.14 the sampleless
+/// one, 0.1.15 the separate-volume one, 0.1.16 the previous one, 0.1.17 through 0.1.20 the
+/// short-listing one, and this build the current one.
+fn checkpoint_plan_accepts_producer(algorithm: &str, writer: &str, reader: &str) -> bool {
+    match algorithm {
+        DISCOVERY_ALGORITHM => writer == reader,
+        SHORT_LISTING_DISCOVERY_ALGORITHM => SHORT_LISTING_PRODUCERS.contains(&writer),
+        PREVIOUS_DISCOVERY_ALGORITHM => writer == PREVIOUS_PRODUCER,
+        SEPARATE_VOLUME_DISCOVERY_ALGORITHM => writer == SEPARATE_VOLUME_PRODUCER,
+        SAMPLELESS_DISCOVERY_ALGORITHM => writer == SAMPLELESS_PRODUCER,
+        // 0.1.14 through 0.1.20 never wrote the earlier plan; this build's own history may
+        // carry it.
+        _ => {
+            writer == reader
+                || !matches!(
+                    writer,
+                    SAMPLELESS_PRODUCER | SEPARATE_VOLUME_PRODUCER | PREVIOUS_PRODUCER
+                ) && !SHORT_LISTING_PRODUCERS.contains(&writer)
+        }
+    }
+}
+
 fn inspect_checkpoint_bytes(
     bytes: &[u8],
     producer: &str,
@@ -1715,78 +1772,20 @@ fn inspect_checkpoint_bytes(
     // Producer compatibility permits inspection, never cross-version lifecycle changes.
     let compatible_history = match state.schema_version {
         STATE_SCHEMA_VERSION => {
-            state.session.is_none()
-                && matches!(
-                    state.producer_version.as_str(),
-                    "0.1.0"
-                        | "0.1.1"
-                        | "0.1.2"
-                        | "0.1.3"
-                        | "0.1.4"
-                        | "0.1.5"
-                        | "0.1.6"
-                        | "0.1.7"
-                        | "0.1.8"
-                        | "0.1.9"
-                        | "0.1.10"
-                        | "0.1.11"
-                        | "0.1.12"
-                        | "0.1.13"
-                        | "0.1.14"
-                        | "0.1.15"
-                        | "0.1.16"
-                        | "0.1.17"
-                        | "0.1.18"
-                        | "0.1.19"
-                        | "0.1.20"
-                )
+            state.session.is_none() && known_historical_producer(&state.producer_version)
         }
-        3 => matches!(
-            state.producer_version.as_str(),
-            "0.1.6"
-                | "0.1.7"
-                | "0.1.8"
-                | "0.1.9"
-                | "0.1.10"
-                | "0.1.11"
-                | "0.1.12"
-                | "0.1.13"
-                | "0.1.14"
-                | "0.1.15"
-                | "0.1.16"
-                | "0.1.17"
-                | "0.1.18"
-                | "0.1.19"
-                | "0.1.20"
-        ),
+        3 => compatible_resumable_producer(&state.producer_version),
         _ => false,
-    };
-    // Each plan has its producers: earlier releases wrote the earlier plan, 0.1.14 the
-    // sampleless one, 0.1.15 the separate-volume one, 0.1.16 the previous one, 0.1.17 through
-    // 0.1.20 the short-listing one, and this build the current one.
-    let plan_producer = match state.discovery_algorithm.as_str() {
-        DISCOVERY_ALGORITHM => state.producer_version == producer,
-        SHORT_LISTING_DISCOVERY_ALGORITHM => {
-            SHORT_LISTING_PRODUCERS.contains(&state.producer_version.as_str())
-        }
-        PREVIOUS_DISCOVERY_ALGORITHM => state.producer_version == PREVIOUS_PRODUCER,
-        SEPARATE_VOLUME_DISCOVERY_ALGORITHM => state.producer_version == SEPARATE_VOLUME_PRODUCER,
-        SAMPLELESS_DISCOVERY_ALGORITHM => state.producer_version == SAMPLELESS_PRODUCER,
-        // 0.1.14 through 0.1.20 never wrote the earlier plan; this build's own history may
-        // carry it.
-        _ => {
-            state.producer_version == producer
-                || !matches!(
-                    state.producer_version.as_str(),
-                    SAMPLELESS_PRODUCER | SEPARATE_VOLUME_PRODUCER | PREVIOUS_PRODUCER
-                ) && !SHORT_LISTING_PRODUCERS.contains(&state.producer_version.as_str())
-        }
     };
     if state.format != "cqlmatic-mcp-state"
         || ![STATE_SCHEMA_VERSION, 3].contains(&state.schema_version)
         || (state.schema_version == 3) != state.session.is_some()
         || (state.producer_version != producer && !compatible_history)
-        || !plan_producer
+        || !checkpoint_plan_accepts_producer(
+            &state.discovery_algorithm,
+            &state.producer_version,
+            producer,
+        )
         || (![DISCOVERY_ALGORITHM, SHORT_LISTING_DISCOVERY_ALGORITHM]
             .contains(&state.discovery_algorithm.as_str())
             && (state.request.scout_only
