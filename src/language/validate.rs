@@ -6572,7 +6572,7 @@ impl Checker<'_> {
         let format = args.get("format").and_then(|value| value.text());
         let message = match (function, format) {
             ("format", Some(format)) => match format_field_count(format) {
-                Some((_, true)) => {
+                Ok((_, true)) => {
                     self.emit(
                         "CQL_ARGUMENT_RANGE",
                         "Format precision must be at most 19 for conversions other than %s. Reduce the number after the decimal point.",
@@ -6581,7 +6581,7 @@ impl Checker<'_> {
                     );
                     return;
                 }
-                Some((count, false)) => {
+                Ok((count, false)) => {
                     let fields = args
                         .get("field")
                         .and_then(|v| catalog::static_field_list(v));
@@ -6600,12 +6600,13 @@ impl Checker<'_> {
                     }
                     return;
                 }
-                None => {
-                    "Invalid format specifier. Use supported specifiers such as %s or %d, and %% for a percent sign."
+                Err(problem) => {
+                    self.emit("CQL_ARGUMENT_VALUE", problem, Some(call), false);
+                    return;
                 }
             },
             ("formatTime", Some(format)) => match time_format_conversion(format) {
-                None => {
+                Err(code) => {
                     if let Some(mut message) = advice::time_conversion(format) {
                         if self.advises
                             && format == "%w"
@@ -6621,9 +6622,19 @@ impl Checker<'_> {
                         self.emit("CQL_ARGUMENT_VALUE", message, Some(call), false);
                         return;
                     }
-                    "Invalid time format specifier. Use supported specifiers such as %Y, %m and %d."
+                    self.emit(
+                        "CQL_ARGUMENT_VALUE",
+                        format!(
+                            "Invalid time format specifier. formatTime() does not support {}. Use {} or %% for a percent sign.",
+                            quote(&format!("%{code}")),
+                            percent_codes(TIME_FORMAT_MODIFIERS),
+                        ),
+                        Some(call),
+                        false,
+                    );
+                    return;
                 }
-                Some(_) => {
+                Ok(()) => {
                     if !format.contains(['%', '\''])
                         && let Some(replacement) = date_letter_pattern(format, true)
                     {
@@ -10840,22 +10851,29 @@ fn missing_replacement_group(replacement: &str, capture_count: usize) -> Option<
 }
 
 pub(super) fn valid_time_format(format: &str) -> bool {
-    time_format_conversion(format).is_some()
+    time_format_conversion(format).is_ok()
 }
 
-fn time_format_conversion(mut format: &str) -> Option<bool> {
-    let mut conversion = false;
+fn time_format_conversion(mut format: &str) -> Result<(), &str> {
     while let Some((_, suffix)) = format.split_once('%') {
-        let modifier = *suffix.as_bytes().first()?;
-        if modifier != b'%' {
-            if !TIME_FORMAT_MODIFIERS.contains(&modifier) {
-                return None;
-            }
-            conversion = true;
+        let mut chars = suffix.chars();
+        let modifier = chars.next().ok_or("")?;
+        if modifier != '%'
+            && !u8::try_from(modifier).is_ok_and(|code| TIME_FORMAT_MODIFIERS.contains(&code))
+        {
+            return Err(&suffix[..modifier.len_utf8()]);
         }
-        format = &suffix[1..];
+        format = chars.as_str();
     }
-    Some(conversion)
+    Ok(())
+}
+
+fn percent_codes(codes: &[u8]) -> String {
+    codes
+        .iter()
+        .map(|&code| format!("%{}", char::from(code)))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 const DATE_PATTERN_TOKENS: &[(&str, &str)] = &[
@@ -10953,18 +10971,30 @@ fn timestamp_pattern_replacement(mut format: &str) -> Option<String> {
     })
 }
 
-fn format_field_count(mut format: &str) -> Option<(usize, bool)> {
+const FORMAT_CONVERSIONS: &[u8] = b"bBcCdieEfFgGosxX";
+
+fn format_field_count(mut format: &str) -> Result<(usize, bool), String> {
     let mut implicit = 0;
     let mut previous = None;
     let mut highest = 0;
     let mut precision_exceeded = false;
     while let Some((_, suffix)) = format.split_once('%') {
+        let directive = suffix;
+        let invalid = |rest: &str| {
+            let code = &directive[..directive.len() - rest.len()];
+            format!(
+                "Invalid format specifier {}. Use {}, %n, %% or %t/%T followed by a time conversion.",
+                quote(&format!("%{code}")),
+                percent_codes(FORMAT_CONVERSIONS)
+            )
+        };
         let after_digits = suffix.trim_start_matches(|c: char| c.is_ascii_digit());
         let (index, suffix) = if let Some(rest) = after_digits.strip_prefix('$') {
             let index = suffix[..suffix.len() - after_digits.len()]
                 .parse::<usize>()
                 .ok()
-                .filter(|index| *index != 0)?;
+                .filter(|index| *index != 0)
+                .ok_or_else(|| invalid(rest))?;
             (Some(index), rest)
         } else {
             (None, suffix)
@@ -10973,7 +11003,7 @@ fn format_field_count(mut format: &str) -> Option<(usize, bool)> {
             .strip_prefix('<')
             .map_or((false, suffix), |s| (true, s));
         if reuse && index.is_some() {
-            return None;
+            return Err(invalid(suffix));
         }
         let suffix = suffix.trim_start_matches(['-', '+', ' ', '#', '0', ',']);
         let after_width = suffix.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -10982,7 +11012,16 @@ fn format_field_count(mut format: &str) -> Option<(usize, bool)> {
             width
                 .parse::<u32>()
                 .ok()
-                .filter(|width| *width <= 1_048_576)?;
+                .filter(|width| *width <= 1_048_576)
+                .ok_or_else(|| {
+                    format!(
+                        "Format width must be at most 1048576. Reduce the width in {}.",
+                        quote(&format!(
+                            "%{}",
+                            &directive[..directive.len() - after_width.len()]
+                        ))
+                    )
+                })?;
         }
         let (precision, suffix) = after_width
             .strip_prefix('.')
@@ -10991,28 +11030,34 @@ fn format_field_count(mut format: &str) -> Option<(usize, bool)> {
                 (&s[..s.len() - rest.len()], rest)
             });
         let suffix = suffix.strip_prefix('h').unwrap_or(suffix);
-        let (kind, rest) = suffix.split_at_checked(1)?;
-        if kind != "s" {
+        let mut chars = suffix.chars();
+        let kind = chars.next().ok_or_else(|| invalid(suffix))?;
+        let rest = chars.as_str();
+        if kind != 's' {
             let digits = precision.trim_start_matches('0');
             precision_exceeded |=
                 !digits.is_empty() && !digits.parse::<u8>().is_ok_and(|n| n <= 19);
         }
         format = rest;
         match kind {
-            "t" | "T" => {
-                let (modifier, rest) = format.split_at_checked(1)?;
-                if !TIME_FORMAT_MODIFIERS.contains(modifier.as_bytes().first()?) {
-                    return None;
+            't' | 'T' => {
+                let mut chars = format.chars();
+                let modifier = chars.next().ok_or_else(|| invalid(format))?;
+                format = chars.as_str();
+                if !u8::try_from(modifier).is_ok_and(|code| TIME_FORMAT_MODIFIERS.contains(&code)) {
+                    return Err(format!(
+                        "{} For %t or %T, use one of {} after the letter.",
+                        invalid(format),
+                        std::str::from_utf8(TIME_FORMAT_MODIFIERS).expect("ASCII time conversions"),
+                    ));
                 }
-                format = rest;
             }
-            "%" | "n" => {
+            '%' | 'n' => {
                 previous = index;
                 continue;
             }
-            "b" | "c" | "d" | "e" | "f" | "g" | "i" | "o" | "s" | "x" | "B" | "C" | "E" | "F"
-            | "G" | "X" => {}
-            _ => return None,
+            code if u8::try_from(code).is_ok_and(|code| FORMAT_CONVERSIONS.contains(&code)) => {}
+            _ => return Err(invalid(rest)),
         }
         let index = index.or(previous.filter(|_| reuse)).unwrap_or_else(|| {
             implicit += 1;
@@ -11021,7 +11066,7 @@ fn format_field_count(mut format: &str) -> Option<(usize, bool)> {
         previous = Some(index);
         highest = highest.max(index);
     }
-    Some((highest, precision_exceeded))
+    Ok((highest, precision_exceeded))
 }
 
 fn epoch_format(format: &str) -> bool {
@@ -11597,13 +11642,16 @@ fn bare_format_field_count(mut format: &str) -> Option<usize> {
             '%' | 'n' => {}
             't' | 'T'
                 if specifier.next().is_some_and(|modifier| {
-                    "HIklMSLNpzZsQYyjmdeaAbBCRTrDFc".contains(modifier)
+                    modifier != 'h'
+                        && u8::try_from(modifier)
+                            .is_ok_and(|code| TIME_FORMAT_MODIFIERS.contains(&code))
                 }) =>
             {
                 fields += 1
             }
-            'b' | 'B' | 'c' | 'C' | 'd' | 'i' | 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'o' | 's'
-            | 'x' | 'X' => fields += 1,
+            code if u8::try_from(code).is_ok_and(|code| FORMAT_CONVERSIONS.contains(&code)) => {
+                fields += 1;
+            }
             _ => return None,
         }
         format = specifier.as_str();
