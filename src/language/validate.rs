@@ -6654,6 +6654,17 @@ impl Checker<'_> {
                     return;
                 }
                 if valid_timestamp_pattern(format) {
+                    if let Some(zone) = args.get("timezone").and_then(|value| value.text())
+                        && timezone_name(zone)
+                        && timestamp_zone_directive(format)
+                    {
+                        let message = "parseTimestamp() ignores the time zone or offset in the text when timezone is set. Leave out timezone to use the value in the text.";
+                        if zone == "UTC" {
+                            self.info("CQL_TIMESTAMP_ZONE_OVERRIDE", message, Some(call));
+                        } else {
+                            self.emit("CQL_TIMESTAMP_ZONE_OVERRIDE", message, Some(call), true);
+                        }
+                    }
                     return;
                 }
                 "Invalid timestamp pattern. Use a date/time pattern such as yyyy-MM-dd, or an epoch format such as milliseconds."
@@ -11034,11 +11045,14 @@ fn epoch_format(format: &str) -> bool {
 
 /// Whether a `parseTimestamp()` format takes the time zone from the text or needs none.
 pub(crate) fn reads_time_zone(format: &str) -> bool {
-    epoch_format(format)
-        || format
-            .split('\'')
-            .step_by(2)
-            .any(|pattern| pattern.contains(['O', 'V', 'X', 'Z', 'v', 'x', 'z']))
+    epoch_format(format) || timestamp_zone_directive(format)
+}
+
+fn timestamp_zone_directive(format: &str) -> bool {
+    format
+        .split('\'')
+        .step_by(2)
+        .any(|pattern| pattern.contains(['O', 'V', 'X', 'Z', 'v', 'x', 'z']))
 }
 
 pub(super) fn valid_timestamp_pattern(format: &str) -> bool {
