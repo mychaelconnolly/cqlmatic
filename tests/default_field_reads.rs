@@ -335,21 +335,28 @@ fn event_time_reads_report_missing_time_and_honor_repairs() {
                 result.diagnostics
             );
         }
-        let query = format!(r#"readFile("events.csv") | {call}"#);
-        let result = check(&query);
-        assert_eq!(
-            result.outcome,
-            Outcome::NeedsFix,
-            "{query}: {:?}",
-            result.diagnostics
-        );
-        assert!(
-            result.diagnostics.iter().any(|d| d.code == code
-                && d.message.contains("file")
-                && d.message.contains("column")),
-            "{query}: {:?}",
-            result.diagnostics
-        );
+        for prefix in [
+            r#"readFile("events.csv")"#,
+            r#"readFile("events.csv") | (@timestamp=* or user=*)"#,
+            r#"readFile("events.csv") | case { kind=a | @timestamp=*; * }"#,
+            r#"@timestamp=* | readFile("events.csv")"#,
+        ] {
+            let query = format!("{prefix} | {call}");
+            let result = check(&query);
+            assert_eq!(
+                result.outcome,
+                Outcome::NeedsFix,
+                "{query}: {:?}",
+                result.diagnostics
+            );
+            assert!(
+                result.diagnostics.iter().any(|d| d.code == code
+                    && d.message.contains("file")
+                    && d.message.contains("column")),
+                "{query}: {:?}",
+                result.diagnostics
+            );
+        }
         for prefix in [
             "head(2) | select(user)",
             "table([user, @timestamp], limit=2)",
@@ -357,6 +364,9 @@ fn event_time_reads_report_missing_time_and_honor_repairs() {
             r#"readFile("events.csv") | @timestamp := 1700000000000"#,
             r#"readFile("events.csv") | rename(t, as=@timestamp) | select(user)"#,
             r#"readFile("events.csv") | parseTimestamp(field=t, format=millis)"#,
+            r#"readFile("events.csv") | @timestamp=*"#,
+            r#"readFile("events.csv") | user=a @timestamp>1700000000000 | select(user)"#,
+            r#"readFile("events.csv") | case { kind=a | @timestamp=*; * | @timestamp := now() }"#,
         ] {
             let query = format!("{prefix} | {call}");
             let result = check(&query);

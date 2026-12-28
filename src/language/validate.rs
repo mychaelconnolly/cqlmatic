@@ -723,7 +723,9 @@ impl PipelineState {
         merged.synthetic = branches.iter().any(|b| b.synthetic);
         merged.timestamp_written = if first.projected_origin == ProjectionOrigin::UnverifiedFileTime
         {
-            branches.iter().all(|b| b.timestamp_written)
+            branches
+                .iter()
+                .all(|b| b.timestamp_written || b.present.contains("@timestamp"))
         } else {
             branches.iter().any(|b| b.timestamp_written)
         };
@@ -1425,7 +1427,7 @@ impl Checker<'_> {
                     (
                         missing_default_code(read),
                         format!(
-                            "{}() needs @timestamp. Rows from readFile() have @timestamp only if the file has that column. Check the file or write @timestamp before this call.{}",
+                            "{}() needs @timestamp. Rows from readFile() have @timestamp only if the file has that column. If it does, add @timestamp=* before this call. Otherwise write @timestamp first.{}",
                             read.function,
                             if read.function == "slidingTimeWindow" {
                                 " Use timestampField to name a different time column."
@@ -1752,6 +1754,9 @@ impl Checker<'_> {
             self.unknown_rows = unknown_rows;
             self.stored_input = !synthetic && !replaced;
             self.synthetic_input = synthetic;
+            // A filter that needs @timestamp leaves only file rows that have it.
+            timestamp_written |= projected_origin == ProjectionOrigin::UnverifiedFileTime
+                && present.contains("@timestamp");
             self.timestamp_written = timestamp_written;
             if let Some(probe) = &self.command_probe
                 && let Some((start, _)) = self.stage_range
