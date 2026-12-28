@@ -241,6 +241,7 @@ fn pipes_that_belong_to_the_text_stay_quiet() {
     let pair = r#"pair := format("%s|%s", field=[bird, tree]) | "#;
     for rest in [
         r#"pair!="owl|oak""#,
+        r#"pair="owl.*|oak.*""#,
         r#"!in(pair, values=["owl|oak", "newt|elm"])"#,
         r#"groupBy(pair, limit=max) | test(pair == "owl|oak")"#,
         r#"key := lower(pair) | key="owl|oak""#,
@@ -303,6 +304,16 @@ fn a_pipe_of_the_query_counts_only_for_the_field_that_gets_it() {
         "CQL_PATTERN_AS_TEXT",
         "key=/^(?:owl|newt)$/",
     );
+    // An anchor or an inline flag shows a regex, whoever wrote the pipe.
+    for (rest, form) in [
+        (r#"pair="^owl|newt$""#, "pair=/^owl|newt$/"),
+        (r#"pair="(?i)owl|newt""#, "pair=/owl|newt/i"),
+        (r#"pair=".*owl|newt.*""#, "pair=/.*owl|newt.*/"),
+        (r#"in(pair, values=["^owl|newt$"])"#, "pair=/^owl|newt$/"),
+        (r#"test(pair == "^owl|newt$")"#, "pair=/^owl|newt$/"),
+    ] {
+        warns(&format!("{pair}{rest}"), "CQL_PATTERN_AS_TEXT", form);
+    }
 }
 
 #[test]
