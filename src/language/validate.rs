@@ -3717,17 +3717,19 @@ impl Checker<'_> {
                 self.function(c, tables, false, negated, false);
                 if self.advises
                     && let Some((start, _)) = self.stage_range
-                    && advice::filter_scope::foreign_predicate(&c.name)
                 {
                     for diagnostic in &mut self.diagnostics[before..] {
-                        if diagnostic.code == "CQL_UNSUPPORTED_FUNCTION" {
-                            advice::filter_scope::predicate_message(
+                        if diagnostic.code == "CQL_UNSUPPORTED_FUNCTION"
+                            && let Some(range) = advice::filter_scope::predicate_message(
                                 self.query,
                                 start,
                                 c.start..c.end,
                                 c,
                                 &mut diagnostic.message,
-                            );
+                            )
+                        {
+                            diagnostic.span =
+                                Some(Box::new(span(self.query, range.start, range.end)));
                         }
                     }
                 }

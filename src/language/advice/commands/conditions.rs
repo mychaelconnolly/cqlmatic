@@ -272,7 +272,7 @@ fn where_term(body: &str) -> Option<Condition> {
             "<>" => "!=",
             _ => sign,
         };
-        format!("test({lhs} {sign} {rhs})")
+        format!("test({} {sign} {rhs})", field_operand(&name))
     } else {
         format!("test({body})")
     };

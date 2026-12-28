@@ -151,6 +151,7 @@ pub(super) const FIXED_FILTER_VALUE: &str = "A filter compares with a fixed valu
 const FIXED: &str = "A filter compares a field with a fixed value.";
 const CALCULATED: &str = "test(length(CommandLine) > 100)";
 const SUCH: &str = "a form such as ";
+const OWN_STEP: &str = " as a step of its own, between pipes.";
 const CONDITION: &str =
     "CQL has no ? operator. Write a call such as if(a > 5, then=\"x\", else=\"y\").";
 const OUTPUT_NAME: &str = "An aggregate names its output with as=.";
@@ -487,10 +488,11 @@ pub(super) fn predicate_edit(
     };
     let scope = filter_scope::surrounding_filter(input, stage, start..close + 1)?;
     let mut range = scope.range;
+    let written = form;
     let mut form = if scope.negated {
-        filter_scope::negate_filter(&form)?
+        filter_scope::negate_filter(&written)?
     } else {
-        form
+        written.clone()
     };
     if spec.name == "cidr"
         && let Some((range, form)) = predicate_disjunction(&reader, &range, &form, terms)
@@ -508,6 +510,9 @@ pub(super) fn predicate_edit(
     }
     if checked_filter_edit(input, range.clone(), &form) {
         Some((range, format!("{FIXED_FILTER_VALUE} Write {form}.")))
+    } else if stage_form && passes(&written) {
+        let step = sentence(&reader.write_step(&(start..close + 1), &written));
+        Some((range, format!("{FIXED_FILTER_VALUE} {step}")))
     } else {
         Some((
             range,
@@ -597,13 +602,9 @@ pub(super) fn comparison_call(input: &str, stage: usize, start: usize) -> Option
     let message = {
         let left = reader.text(comparison.left.clone());
         let right = reader.text(comparison.right.clone());
-        let test_field = if left.starts_with('"') || name.starts_with('#') {
-            format!("getField({})", quote(&name))
-        } else {
-            left.into()
-        };
-        let test = format!("test({test_field} {} {right})", comparison.sign);
+        let test = format!("test({} {} {right})", field_operand(&name), comparison.sign);
         if passes(&test) {
+            let note = folded_text_note(&test);
             let placement = sentence(&reader.write_step(&range, &test));
             let assignment = format!("{left} := {right}");
             if comparison.written == "="
@@ -612,16 +613,16 @@ pub(super) fn comparison_call(input: &str, stage: usize, start: usize) -> Option
                 && passes(&assignment)
             {
                 format!(
-                    "To calculate the value, write {assignment}. To compare, use {test} in its own stage."
+                    "To calculate the value, write {assignment}. To compare, use {test} in its own stage.{note}"
                 )
             } else {
-                placement
+                placement + &note
             }
         } else {
             "To compare a calculated value, calculate it in a step before this filter.".into()
         }
     };
-    Some((range, format!("{FIXED_FILTER_VALUE} {message}")))
+    Some(reader.filter_advice(range, format!("{FIXED_FILTER_VALUE} {message}")))
 }
 
 /// The failure with a message that says what to write, where the text shows the form without doubt.
@@ -927,6 +928,43 @@ fn passing(own: String, general: &str) -> String {
     } else {
         format!("{SUCH}{general}")
     }
+}
+
+/// A field name inside an expression, where a name in quotes is a text.
+fn field_operand(name: &str) -> String {
+    if field(name) == name && !name.starts_with('#') {
+        name.into()
+    } else {
+        format!("getField({})", quote(name))
+    }
+}
+
+/// `lower("BOB")` reads a field named BOB. A fixed text needs no function.
+fn folded_text_note(form: &str) -> String {
+    structure(form)
+        .filter(|(_, c)| *c == '(')
+        .find_map(|(at, _)| {
+            let word = |c: char| c.is_alphanumeric() || "_:".contains(c);
+            let name = &form[form[..at].trim_end_matches(word).len()..at];
+            let argument = form[at + 1..].starts_with('"').then_some(at + 1)?;
+            let (text, end) = parser::read_name(form, argument)?;
+            let folded = match name {
+                "lower" => text.to_lowercase(),
+                "upper" => text.to_uppercase(),
+                _ => return None,
+            };
+            (form[end..].starts_with(')')
+                && folded != text
+                && !parser::field_like_identifier(&text))
+            .then(|| {
+                format!(
+                    " {name}({}) reads a field of that name. For the text, write {}.",
+                    quote(&text),
+                    quote(&folded)
+                )
+            })
+        })
+        .unwrap_or_default()
 }
 
 /// The brackets and commas of `text` outside double quotes.
@@ -1561,7 +1599,7 @@ impl<'a> Reader<'a> {
         {
             format!("write {cql}.")
         } else {
-            format!("write {cql} as a step of its own, between pipes.")
+            format!("write {cql}{OWN_STEP}")
         }
     }
     fn filter_advice(&self, range: Range<usize>, message: String) -> Advice {
@@ -1618,15 +1656,17 @@ impl<'a> Reader<'a> {
     }
     /// "write test(...)" for the comparison.
     fn test(&self, c: &Comparison, general: &str) -> String {
-        let left = self.operand(&c.left, &c.left_value);
+        let left = match &c.left_value {
+            Value::String(name) if field(name) != *name => Some(field_operand(name)),
+            value => self.operand(&c.left, value),
+        };
         let right = self.operand(&c.right, &c.right_value);
         let own = left
             .zip(right)
-            .map(|(left, right)| format!("test({left} {} {right})", c.sign));
-        self.write_step(
-            &(c.left.start..c.right.end),
-            &passing(own.unwrap_or_default(), general),
-        )
+            .map(|(left, right)| format!("test({left} {} {right})", c.sign))
+            .unwrap_or_default();
+        let note = folded_text_note(&own);
+        self.write_step(&(c.left.start..c.right.end), &passing(own, general)) + &note
     }
     fn comparison(&self) -> Option<Advice> {
         self.starts.iter().find_map(|start| {
@@ -1692,7 +1732,10 @@ impl<'a> Reader<'a> {
                 _ => None,
             };
             if let Some(name) = name {
-                let replacement = presence_filter(name, c.filter == "=");
+                let form = presence_filter(name, c.filter == "=");
+                let replacement = self
+                    .scoped_form(range.clone(), form.clone())
+                    .unwrap_or(form);
                 if passes(&replacement) {
                     return Some(format!(
                         "Use a wildcard to check field presence. Write {replacement}."

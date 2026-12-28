@@ -371,30 +371,34 @@ pub(in crate::language) fn foreign_predicate(name: &str) -> bool {
             .any(|candidate| name.eq_ignore_ascii_case(candidate))
 }
 
+/// Puts the negation before a call into the suggested filter. Returns the text that a form with the
+/// negation replaces.
 pub(in crate::language) fn predicate_message(
     input: &str,
     stage: usize,
     range: Range<usize>,
     call: &super::Call,
     message: &mut String,
-) {
-    let Some((index, marker)) = [" Write ", " write "]
+) -> Option<Range<usize>> {
+    if !foreign_predicate(&call.name) {
+        // A form for a step of its own has the negation already.
+        return message
+            .contains(super::OWN_STEP)
+            .then(|| surrounding_filter(input, stage, range))?
+            .map(|scope| scope.range);
+    }
+    let (index, marker) = [" Write ", " write "]
         .into_iter()
-        .find_map(|marker| message.find(marker).map(|index| (index, marker)))
-    else {
-        return;
-    };
-    let Some(form) = message[index + marker.len()..].strip_suffix('.') else {
-        return;
-    };
+        .find_map(|marker| message.find(marker).map(|index| (index, marker)))?;
+    let form = message[index + marker.len()..].strip_suffix('.')?;
     let scope = surrounding_filter(input, stage, range);
     let Some(scope) = scope else {
         message.truncate(index);
         message.push_str(" Use a field filter. The negation applies to the whole group.");
-        return;
+        return None;
     };
     if !scope.negated {
-        return;
+        return None;
     }
     let form = if call.name.eq_ignore_ascii_case("isempty")
         && let [arg] = call.args.as_slice()
@@ -407,7 +411,9 @@ pub(in crate::language) fn predicate_message(
     message.truncate(index);
     if let Some(form) = form {
         message.push_str(&format!("{marker}{form}."));
+        Some(scope.range)
     } else {
         message.push_str(" Keep the negation when writing the filter.");
+        None
     }
 }
