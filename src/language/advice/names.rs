@@ -1343,12 +1343,16 @@ fn percentile(site: &FunctionSite<'_>, call: &Call, name: &str) -> Option<String
             .ok()?
     };
     let alias = if let Some(target) = site.assigned {
-        target.to_owned()
+        let (name, end) = parser::read_name(target, 0)?;
+        if end != target.len() {
+            return None;
+        }
+        name
     } else if let Some(arg) = args.next() {
         if arg.name.as_deref() != Some("as") {
             return None;
         }
-        field(catalog::static_field_name(&arg.value)?)
+        catalog::static_field_name(&arg.value)?.to_owned()
     } else {
         let form = format!("percentile({input}, percentiles=[{percentile}])");
         return site.call(
@@ -1357,11 +1361,13 @@ fn percentile(site: &FunctionSite<'_>, call: &Call, name: &str) -> Option<String
             "percentile() estimates the requested percentile for nonnegative values.",
         );
     };
-    if args.next().is_some() || !bare_field(&alias) {
+    if args.next().is_some() {
         return None;
     }
+    let output = field(&format!("{alias}_{percentile}"));
+    let alias = field(&alias);
     let form = format!(
-        "percentile({input}, percentiles=[{percentile}], as={alias}) | rename({alias}_{percentile}, as={alias})"
+        "percentile({input}, percentiles=[{percentile}], as={alias}) | rename({output}, as={alias})"
     );
     let why = "percentile() estimates the percentile for nonnegative values and adds the percentage to the output name.";
     if site.nested {

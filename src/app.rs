@@ -1649,6 +1649,7 @@ struct Requirement {
     strict_sources: [Option<Rc<Names>>; 2],
     in_selector: Rc<Cell<Option<SourceMembership>>>,
     field: String,
+    written_name: Option<String>,
     case_literals: Vec<String>,
     derived: bool,
     conditional: bool,
@@ -2569,9 +2570,34 @@ fn add_foreign_column(state: &Flow, field: &str, side: &str, out: &mut Grounding
 
 fn add_read(state: &Flow, field: &str, case_literals: Vec<String>, out: &mut GroundingScan<'_>) {
     out.requirements.push(ScannedRead {
-        requirement: read_requirement(state, field, case_literals, out.stage_range, Some(false)),
+        requirement: named_read(state, field, case_literals, out, false),
         comparison: None,
     });
+}
+
+/// A read together with the name under which an earlier step writes the field.
+fn named_read(
+    state: &Flow,
+    field: &str,
+    case_literals: Vec<String>,
+    out: &GroundingScan<'_>,
+    in_filter: bool,
+) -> Requirement {
+    let mut read = read_requirement(
+        state,
+        field,
+        case_literals,
+        out.stage_range,
+        Some(in_filter),
+    );
+    if out.star_probes.is_some()
+        && read.is_direct_deployment_input()
+        && !read.uncertain_source
+        && local_binding(state, field).is_none()
+    {
+        read.written_name = written_name_at_read(state, field);
+    }
+    read
 }
 
 /// `event_read` tells whether this is a filter. It is `None` for a read that the query does not
@@ -2619,6 +2645,7 @@ fn read_requirement(
             strict_sources: state.strict_sources.clone(),
             in_selector: state.in_selector.clone(),
             field: mapped.clone(),
+            written_name: None,
             case_literals,
             derived: if suffix.is_empty() {
                 state.array_produces(array)
@@ -2708,6 +2735,7 @@ fn read_requirement(
         strict_sources: state.strict_sources.clone(),
         in_selector: state.in_selector.clone(),
         field: field.into(),
+        written_name: None,
         case_literals,
         derived,
         conditional,
@@ -2770,6 +2798,7 @@ fn add_array(state: &Flow, array: &str, out: &mut GroundingScan<'_>) {
         clause_only,
         unexported_by: unavailable.then(|| state.unexported_by(&field)).flatten(),
         field,
+        written_name: None,
     };
     out.requirements.push(ScannedRead {
         requirement,
@@ -2803,6 +2832,7 @@ fn unknown_requirement(
         strict_sources: state.strict_sources.clone(),
         in_selector: state.in_selector.clone(),
         field: field.into(),
+        written_name: None,
         case_literals: Vec::new(),
         derived: false,
         conditional: false,
@@ -3923,7 +3953,7 @@ fn scan_filter_branch(
                 state
             };
             out.requirements.push(ScannedRead {
-                requirement: read_requirement(state, field, literals, out.stage_range, Some(true)),
+                requirement: named_read(state, field, literals, out, true),
                 comparison,
             });
         }
@@ -6423,6 +6453,7 @@ fn ground(
     let mut unexported_locations = BTreeMap::new();
     let mut explained_exports = BTreeSet::new();
     let mut field_locations = BTreeMap::new();
+    let mut written_at_every_read = BTreeMap::new();
     let mut source_locations = BTreeMap::new();
     let warning_at = |code, message, location: Option<(usize, usize)>| {
         let mut diagnostic = Diagnostic::warning(code, message);
@@ -6659,6 +6690,14 @@ fn ground(
     for r in distinct_reads(reads) {
         if pack.is_some() {
             record_stage(&mut field_locations, r.field.clone(), r.stage_range);
+            written_at_every_read
+                .entry(r.field.clone())
+                .and_modify(|name| {
+                    if *name != r.written_name {
+                        *name = None;
+                    }
+                })
+                .or_insert(r.written_name.clone());
             let selector = match r.field.as_str() {
                 "#repo" => r.scope.repo.as_ref().map(|repo| (true, repo)),
                 "#type" => r.scope.type_.as_ref().map(|type_| (false, type_)),
@@ -8232,7 +8271,7 @@ fn ground(
             .zip(pack)
             .is_some_and(|(active, pack)| active.content_digest == pack.content_digest);
         let mut rest = group.fields.clone();
-        let mut advice = written_names(pipeline, &mut rest, &field_locations);
+        let mut advice = written_names(&mut rest, &written_at_every_read);
         if !rest.is_empty() {
             let rest = AdviceGroup {
                 sources: group.sources,
@@ -8295,7 +8334,7 @@ fn ground(
     for ((sources, kind), group) in incomplete_fields {
         let sources = few(&sources);
         let mut rest = group.fields.clone();
-        let written = written_names(pipeline, &mut rest, &field_locations);
+        let written = written_names(&mut rest, &written_at_every_read);
         let verb = if group.fields.len() == 1 { "is" } else { "are" };
         let pronoun = if rest.len() == 1 { "it" } else { "them" };
         let head = match kind {
@@ -9483,34 +9522,42 @@ fn listed_names<'a>(map: &'a DecodedPack<'_>) -> BTreeMap<&'a str, Vec<(&'a str,
     names
 }
 
-/// Says what an earlier step writes for a field that is read under another name, such as
-/// `url.original.host` for `url.host` after `parseUrl(field=url.original)`, and takes these
-/// fields out of the set.
+fn written_name_at_read(state: &Flow, field: &str) -> Option<String> {
+    fn last(name: &str) -> &str {
+        name.rsplit('.').next().unwrap_or(name)
+    }
+
+    let suffix = last(field);
+    let mut matching = state
+        .derived
+        .iter()
+        .chain(&state.conditional)
+        .filter(|name| {
+            *name != field
+                && name.starts_with('#') == field.starts_with('#')
+                && last(name).eq_ignore_ascii_case(suffix)
+                && !state.absent(name)
+                && !state.unverified(name)
+        });
+    let name = matching.next()?;
+    matching.next().is_none().then(|| name.clone())
+}
+
+/// A grouped warning can suggest a name only when it is available at every read of the field.
 fn written_names(
-    pipeline: &Pipeline,
     fields: &mut BTreeSet<String>,
-    locations: &BTreeMap<String, Option<(usize, usize)>>,
+    at_every_read: &BTreeMap<String, Option<String>>,
 ) -> String {
-    let last = |name: &str| name.rsplit('.').next().unwrap_or(name).to_ascii_lowercase();
     let mut said = String::new();
     fields.retain(|field| {
-        let read = locations.get(field).copied().flatten();
-        let found = pipeline.steps.iter().rev().find_map(|step| {
-            let Step::Call(call) = step else { return None };
-            if read.is_some_and(|(start, _)| call.start >= start) {
-                return None;
-            }
-            let writes = crate::catalog::output_writes(call)?;
-            let mut names = writes.fields.into_iter().chain(writes.required);
-            Some((&call.name, names.find(|name| last(name) == last(field))?))
-        });
-        if let Some((function, name)) = &found {
-            said.push_str(&format!(
-                " {function}() writes `{}`: read that name.",
-                language::ast::field(name)
-            ));
-        }
-        found.is_none()
+        let Some(Some(name)) = at_every_read.get(field) else {
+            return true;
+        };
+        said.push_str(&format!(
+            " An earlier step can write `{}`: read that name.",
+            language::ast::field(name)
+        ));
+        false
     });
     said
 }

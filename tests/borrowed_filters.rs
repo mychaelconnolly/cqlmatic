@@ -455,7 +455,7 @@ fn borrowed_commands_need_a_command_shape() {
         ("filter X > 5", "X > 5"),
         ("let X = 5", "Use an assignment"),
         ("set X = 5", "Use an assignment"),
-        ("bin X span=1h", "bucket"),
+        ("bin X span=1h", "math:floor()"),
         ("transaction X maxspan=5m", "session()"),
         (
             "chart count by X",
@@ -465,7 +465,7 @@ fn borrowed_commands_need_a_command_shape() {
         ("render piechart", "Leave this step out"),
         ("render table", "Leave this step out"),
         ("render barchart with (title=X)", "Leave this step out"),
-        ("bin span=1h X", "bucket()"),
+        ("bin span=1h X", "math:floor()"),
         ("reverse", "sort()"),
         ("uniq", "groupBy()"),
         (

@@ -159,6 +159,9 @@ fn where_term(body: &str) -> Option<Condition> {
         return None;
     }
     if let Some(written) = negated(body) {
+        if let Some(form) = text_predicate_call(written) {
+            return super::super::filter_scope::negate_filter(&form).map(Condition::filter);
+        }
         if let Some((name, argument)) = written.split_once('(')
             && name.trim().eq_ignore_ascii_case("isnull")
         {
@@ -176,6 +179,9 @@ fn where_term(body: &str) -> Option<Condition> {
             _ => return None,
         };
         return where_term(&format!("{} {inverse} {rhs}", field(&name)));
+    }
+    if let Some(form) = text_predicate_call(body) {
+        return Some(Condition::filter(form));
     }
     if let Some(condition) = predicate_call(body) {
         return Some(condition);
@@ -319,6 +325,29 @@ pub(super) fn quoted_value(source: &str) -> Option<String> {
         return None;
     };
     (end == source.len()).then_some(value)
+}
+
+fn text_predicate_call(body: &str) -> Option<String> {
+    let (name, rest) = body.split_once('(')?;
+    let (receiver, op) = name
+        .trim()
+        .rsplit_once('.')
+        .map_or((None, name.trim()), |(receiver, op)| (Some(receiver), op));
+    if !super::super::filter_scope::text_predicate(op) {
+        return None;
+    }
+    let arguments = parts(rest.strip_suffix(')')?);
+    let (input, text) = match (receiver, arguments.as_slice()) {
+        (Some(input), [text]) => (input, *text),
+        (None, [input, text]) => (*input, *text),
+        _ => return None,
+    };
+    super::super::filter_scope::text_operator(
+        safe_field(input)?,
+        &op.to_ascii_lowercase(),
+        &quoted_value(text)?,
+        false,
+    )
 }
 
 fn predicate_call(body: &str) -> Option<Condition> {
