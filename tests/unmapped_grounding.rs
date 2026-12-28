@@ -1235,7 +1235,7 @@ fn case_advisory_checks_literal_filters_against_scoped_samples() {
         r#"#repo=alpha_repo | in(field=FileName, values=["sample.exe"], ignoreCase=true)"#,
         r#"#repo=alpha_repo | in(field=FileName, values=["Sample.exe"])"#,
         r#"#repo=alpha_repo | FileName := "sample.exe" | FileName=sample.exe"#,
-        r#"#repo=alpha_repo | case { FileName := "sample.exe"; * } | FileName=sample.exe"#,
+        r#"#repo=alpha_repo | case { FileName=* | FileName := "sample.exe"; * } | FileName=sample.exe"#,
         "(#repo=alpha_repo OR #repo=beta_repo) | FileName=sample.exe",
     ] {
         let result = check(query, Some(&pack), false);

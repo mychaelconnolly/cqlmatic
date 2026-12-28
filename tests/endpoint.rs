@@ -100,6 +100,9 @@ fn field_match_regex_data_cannot_add_syntax_and_modes_remain_distinct() {
             .query
             .unwrap();
     assert!(like.contains(" like "));
+    // A plan that asks for the percent signs themselves has the glob filter.
+    let percent = json!({"source":{},"filters":[{"op":"glob","field":"name","pattern":"*%a%*"}]});
+    assert_eq!(generate(percent).outcome, Outcome::Ready);
 }
 
 #[test]

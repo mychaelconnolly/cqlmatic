@@ -391,11 +391,15 @@ fn holds<T: Debug>(
     assert!(exercised >= floor, "only {exercised} inputs exercised it");
 }
 
-/// Findings that are about the filter and not about the map.
-const ABOUT_THE_FILTER: [Name; 3] = [
+/// Findings about the filter itself and the summary of unanswered warnings.
+const ABOUT_THE_FILTER: [Name; 7] = [
     "CQL_TAG_FILTER_ORDER",   // where a filter on a tag belongs
     "CQL_CASE_NO_DEFAULT",    // a `case` or `match` drops the events that no arm names
     "CQL_TARGET_REQUIREMENT", // the platform version that `wildcard()` needs
+    "CQL_FILTER_CONTRADICTION",
+    "CQL_FILTER_NO_EFFECT",
+    "CQL_UNREACHABLE_BRANCH",
+    "CQL_ANSWER_REQUIRED",
 ];
 
 /// In an ordinary check, filters on the event name never change what is reported about the map.
