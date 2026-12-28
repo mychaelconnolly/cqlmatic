@@ -1554,3 +1554,28 @@ fn a_remainder_needs_spaces_around_the_percent_sign() {
         );
     }
 }
+
+#[test]
+fn unknown_calls_still_end_the_preamble() {
+    for (query, code) in [
+        (
+            "#repo=orchard | futureFunction() | setTimeInterval(start=1d) | count()",
+            "CQL_TIME_INTERVAL_PLACEMENT",
+        ),
+        (
+            "futureFunction() | setTimeInterval(start=1d) | count()",
+            "CQL_TIME_INTERVAL_PLACEMENT",
+        ),
+        (
+            "$summary() | defineTable(name=lookup, query={count(as=n)}, include=[n]) | count()",
+            "CQL_TABLE_PLACEMENT",
+        ),
+    ] {
+        let result = check(query);
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == code),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
