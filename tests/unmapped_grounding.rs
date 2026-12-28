@@ -1476,6 +1476,100 @@ fn a_value_that_the_map_cannot_check_is_named_in_the_grounding() {
 }
 
 #[test]
+fn a_text_that_is_not_among_the_listed_kinds_needs_an_answer() {
+    let mut sources = sources();
+    let kinds = |values: &[&str], truncated: bool| json!({"record_kinds": [{"field": "event.action", "values": values, "truncated": truncated}]});
+    let listed = [
+        "FLOW/CONNECT",
+        "PROCESS/CREATE",
+        "FILE/CREATE",
+        "USER_SESSION/LOGIN",
+    ];
+    sources[0]["relationship"] = kinds(&listed, false);
+    let mut fields = fields();
+    fields.push(field("env:repo:alpha", "event.action", true));
+    let pack = pack_from(sources.clone(), fields.clone(), "synthetic-view");
+    for (filter, first) in [
+        (
+            "event.action=LOGIN",
+            "event.action=LOGIN in its measured window. It lists \"USER_SESSION/LOGIN\"; \"FLOW/CONNECT\"; \"PROCESS/CREATE\"; \"FILE/CREATE\" for event.action.",
+        ),
+        (
+            "event.action=logon",
+            "event.action=logon in its measured window. It lists \"USER_SESSION/LOGIN\"; ",
+        ),
+        (
+            "event.action=file_create",
+            "event.action=file_create in its measured window. It lists ",
+        ),
+        (
+            "event.action=CREATE | groupBy(event.action, limit=max)",
+            "It lists \"PROCESS/CREATE\"; \"FILE/CREATE\"; \"FLOW/CONNECT\"; ",
+        ),
+        (
+            "event.action=\"flow/connect\"",
+            "It lists \"FLOW/CONNECT\"; ",
+        ),
+        (
+            "event.action=\"*logon*\"",
+            "It lists \"USER_SESSION/LOGIN\"; ",
+        ),
+        (
+            "event.action=start or event.action=stop",
+            "event.action=start; stop in its measured window.",
+        ),
+        (
+            "in(event.action, values=[start, stop])",
+            "event.action=start; stop in its measured window.",
+        ),
+        (
+            "not event.action!=start",
+            "event.action=start in its measured window.",
+        ),
+    ] {
+        for strict in [false, true] {
+            let result = check(&format!("{ALPHA} | {filter}"), Some(&pack), strict);
+            let message = one_warning(&result, "CQL_UNLISTED_VALUE");
+            assert!(message.contains(first), "{filter}: {message}");
+            no_warning(&result, "CQL_VALUE_CASE");
+            assert!(strict || result.outcome == Outcome::Ready, "{filter}");
+        }
+    }
+    let quiet = |query: &str, pack: &Pack| {
+        no_warning(&check(query, Some(pack), false), "CQL_UNLISTED_VALUE");
+    };
+    for filter in [
+        "event.action=\"USER_SESSION/LOGIN\"",
+        "event.action=\"*/LOGIN\"",
+        "event.action=*",
+        "event.action!=LOGIN",
+        "not event.action=LOGIN",
+        "not in(event.action, values=[start, stop])",
+        // One of the alternatives is listed.
+        "event.action=LOGIN or event.action=\"PROCESS/CREATE\"",
+        "in(event.action, values=[LOGIN, \"PROCESS/CREATE\"])",
+        // A number is a known code more often than a guess.
+        "event.action=4624",
+        "event.action := \"LOGIN\" | event.action=LOGIN",
+        "event.action=/login/i",
+    ] {
+        quiet(&format!("{ALPHA} | {filter}"), &pack);
+    }
+    // The list of a source that also has the field is needed. One without the field does not count.
+    let both = "(#repo=alpha_repo or #repo=beta_repo) | event.action=LOGIN";
+    let one = check(both, Some(&pack), false);
+    one_warning(&one, "CQL_UNLISTED_VALUE");
+    let mut more = fields.clone();
+    more.push(field("env:repo:beta", "event.action", true));
+    quiet(both, &pack_from(sources.clone(), more, "synthetic-view"));
+    sources[0]["relationship"] = kinds(&listed, true);
+    quiet(
+        &format!("{ALPHA} | event.action=LOGIN"),
+        &pack_from(sources, fields, "synthetic-view"),
+    );
+}
+
+#[test]
 fn membership_selectors_preserve_case_and_unmapped_warnings_in_the_parent_query() {
     let mut data = pack().data;
     for (name, value) in [("FileName", "Sample.exe"), ("OtherName", "Another.exe")] {
