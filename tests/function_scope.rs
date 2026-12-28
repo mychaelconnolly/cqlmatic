@@ -646,3 +646,74 @@ fn form_dispositions_resolve_to_exact_evidence_and_preserve_runtime_limits() {
             .contains("bounded offline")
     );
 }
+
+#[test]
+fn bundled_parameter_names_match_the_compiled_signature() {
+    use cqlmatic::catalog;
+
+    let parameters: Value =
+        serde_json::from_str(include_str!("../data/function-parameters.json")).unwrap();
+    let records: Vec<catalog::Record> =
+        serde_json::from_str(include_str!("../data/knowledge.json")).unwrap();
+    let mut mismatches = Vec::new();
+    for entry in parameters["functions"].as_array().unwrap() {
+        let name = entry["name"].as_str().unwrap();
+        let spec = catalog::function(name).unwrap();
+        let valid = |argument: &str| {
+            spec.argument_kind(argument).is_some() || (name, argument) == ("replace", "replacement")
+        };
+        let supplied: BTreeSet<_> = entry["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|parameter| parameter["name"].as_str().unwrap())
+            .collect();
+        for argument in &supplied {
+            if !valid(argument) {
+                mismatches.push(format!("{name}: unknown parameter {argument}"));
+            }
+        }
+        for &(argument, _) in spec.arguments {
+            // The compiled alias can be described with the argument it aliases.
+            if !supplied.contains(argument) && !(argument == "table" && supplied.contains("file")) {
+                mismatches.push(format!("{name}: missing parameter {argument}"));
+            }
+        }
+        let id = format!("cql:function:{name}");
+        let Some(record) = records.iter().find(|record| record.id == id) else {
+            continue;
+        };
+        for line in record.body.lines() {
+            if let Some(arguments) = line
+                .strip_prefix(name)
+                .and_then(|line| line.strip_prefix('('))
+                .and_then(|line| line.strip_suffix(')'))
+                .filter(|args| !args.contains(['(', ')', '=', '"']))
+            {
+                for argument in arguments.split(',') {
+                    let argument = argument.trim().trim_matches(['[', ']']);
+                    if argument.starts_with(|c: char| c.is_ascii_alphabetic())
+                        && argument
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        && !valid(argument)
+                    {
+                        mismatches.push(format!("{id}: unknown signature argument {argument}"));
+                    }
+                }
+            }
+            if let Some((argument, description)) = line
+                .strip_prefix("- `")
+                .and_then(|line| line.split_once('`'))
+                && (description.starts_with(" (") || description.starts_with([':', ';', '.']))
+                && argument
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !valid(argument)
+            {
+                mismatches.push(format!("{id}: unknown parameter {argument}"));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
