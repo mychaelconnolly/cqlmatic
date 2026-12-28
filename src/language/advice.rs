@@ -25,6 +25,8 @@ mod brackets;
 mod commands;
 pub(super) mod filter_scope;
 pub(super) mod names;
+pub(super) mod quoted_patterns;
+pub(super) mod silent_arguments;
 pub(super) mod slips;
 
 pub(super) use arguments::{ArgumentForm, argument_form};

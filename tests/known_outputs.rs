@@ -154,7 +154,7 @@ fn ip_location_can_return_state_with_either_prefix() {
     }
     assert!(has(
         &check("groupBy(address) | ipLocation(address, as=geo) | geo.unrelated=*"),
-        "CQL_DROPPED_FIELD"
+        "CQL_UNWRITTEN_MEMBER"
     ));
 }
 

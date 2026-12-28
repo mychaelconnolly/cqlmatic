@@ -306,6 +306,12 @@ fn network_and_regex_text_warn_unless_the_map_observed_that_form() {
         assert!(warns(r#"#type=synthetic | src_ip="/^cmd/i""#, &pack));
         assert!(warns("source.ip=10.0.0.0/8", &pack));
     }
+    let bare_regex = r#"#type=synthetic | src_ip="^owl""#;
+    assert!(warns(
+        bare_regex,
+        &pack_with_values(vec![sample("192.0.2.7")])
+    ));
+    assert!(!warns(bare_regex, &pack_with_values(vec![sample("^hawk")])));
     // Only a value that was measured as it stands shows how the field stores it.
     assert!(warns(NETWORK, &pack_with_values(vec![sample("192.0.2.7")])));
     for (key, value) in [
@@ -735,6 +741,46 @@ const CASES: &[(&str, &str, &str)] = &[
         "CQL_UNMAPPED_SOURCE",
         "#type=unmapped | count()",
         "#type=synthetic | count()",
+    ),
+    (
+        "CQL_TIMESTAMP_ZONE_MISSING",
+        r#"createEvents(["2032-05-08"]) | parseTimestamp("yyyy-MM-dd", field=@rawstring)"#,
+        r#"createEvents(["2032-05-08"]) | parseTimestamp("yyyy-MM-dd", field=@rawstring, timezone="UTC")"#,
+    ),
+    (
+        "CQL_REPLACE_BACKSLASH_GROUP",
+        r#"replace("(a)", with="\1", field=label)"#,
+        r#"replace("(a)", with="$1", field=label)"#,
+    ),
+    (
+        "CQL_ARRAY_LITERAL_WILDCARD",
+        r#"array:contains("codes[]", value="abc*")"#,
+        r#"array:regex("codes[]", regex="^abc")"#,
+    ),
+    (
+        "CQL_IN_COMMA_TEXT",
+        r#"in(label, values="owl,newt")"#,
+        r#"in(label, values=["owl", "newt"])"#,
+    ),
+    (
+        "CQL_SPLIT_ARRAY_READ",
+        r#"splitString(line, by=",", as=parts) | groupBy(parts)"#,
+        r#"splitString(line, by=",", index=0, as=parts) | groupBy(parts)"#,
+    ),
+    (
+        "CQL_UNWRITTEN_MEMBER",
+        "parseUrl(link) | groupBy(link.domain)",
+        "parseUrl(link) | groupBy(link.host)",
+    ),
+    (
+        "CQL_CIDR_PREFIX_MISSING",
+        r#"cidr(address, subnet="192.0.2.0")"#,
+        r#"cidr(address, subnet="192.0.2.0/24")"#,
+    ),
+    (
+        "CQL_EXPRESSION_WILDCARD",
+        r#"text:startsWith(label, substring="owl*")"#,
+        r#"text:startsWith(label, substring="owl")"#,
     ),
 ];
 
@@ -1827,6 +1873,16 @@ fn radix_accepts_hexadecimal_field_name_words() {
     ] {
         silent_warning(query, "CQL_PARSEINT_RADIX", "radix=10");
     }
+}
+
+#[test]
+fn map_evidence_keeps_an_existing_scalar_after_an_array_split() {
+    let query = r#"#type=synthetic | splitString(src_ip, by=":", as=user) | groupBy(user)"#;
+    let without_map = check(query);
+    assert!(warning_codes(&without_map).contains(&"CQL_SPLIT_ARRAY_READ"));
+    let mapped = check_with(query, Some(&pack()), false);
+    assert_eq!(mapped.outcome, Outcome::Ready, "{mapped:?}");
+    assert!(!warning_codes(&mapped).contains(&"CQL_SPLIT_ARRAY_READ"));
 }
 
 #[test]

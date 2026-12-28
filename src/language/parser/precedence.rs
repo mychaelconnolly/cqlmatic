@@ -214,6 +214,7 @@ impl<'a> Check<'a> {
                         code: "CQL_FILTER_CONTRADICTION",
                         message,
                         informational: false,
+                        compared_pattern: None,
                         range: None,
                     });
                 }
@@ -293,6 +294,7 @@ impl<'a> Check<'a> {
                         code: NOTE,
                         message,
                         informational: true,
+                        compared_pattern: None,
                         range: None,
                     });
                 }
@@ -343,6 +345,7 @@ impl<'a> Check<'a> {
             code: WARNING,
             message,
             informational: false,
+            compared_pattern: None,
             range: mixed.map(|(_, group)| group.range.clone()),
         });
     }

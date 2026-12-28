@@ -805,6 +805,14 @@ pub const BLOCKING_DEFECT_CODES: &[&str] = &[
     "CQL_EMPTY_STAGE",
     "CQL_UNMAPPED_FIELD",
     "CQL_UNMAPPED_SOURCE",
+    "CQL_TIMESTAMP_ZONE_MISSING",
+    "CQL_REPLACE_BACKSLASH_GROUP",
+    "CQL_ARRAY_LITERAL_WILDCARD",
+    "CQL_IN_COMMA_TEXT",
+    "CQL_SPLIT_ARRAY_READ",
+    "CQL_UNWRITTEN_MEMBER",
+    "CQL_CIDR_PREFIX_MISSING",
+    "CQL_EXPRESSION_WILDCARD",
     INVALID_ACCEPT,
 ];
 const INVALID_ACCEPT: &str = "CQL_INVALID_ACCEPT";
@@ -984,7 +992,7 @@ fn finish(
     evidence: Option<GroundingEvidence<'_>>,
     options: CheckOptions<'_>,
 ) -> (Analysis, Vec<Diagnostic>) {
-    let (dropped, unmapped, known_stars, explained_exports);
+    let (dropped, unmapped, known_stars, explained_exports, unmapped_groups);
     let mut listed_reads = language::validate::ListedReads::new();
     (
         result.grounding,
@@ -992,6 +1000,7 @@ fn finish(
         unmapped,
         known_stars,
         explained_exports,
+        unmapped_groups,
     ) = ground(
         pipeline,
         query,
@@ -1230,6 +1239,14 @@ fn finish(
         });
     }
     result.diagnostics.extend(unmapped.into_iter().filter(|d| {
+        if d.code == "CQL_UNMAPPED_FIELD"
+            && let Some(span) = &d.span
+            && let Some(fields) = unmapped_groups.get(&(span.start, span.end))
+            && let Some(explained) = report.explained_outputs.get(&Some((span.start, span.end)))
+            && fields.is_subset(explained)
+        {
+            return false;
+        }
         d.code != "CQL_FIELD_COMPARE_LITERAL"
             || d.span.as_ref().is_none_or(|s| !compared.contains(&s.start))
     }));
@@ -6232,7 +6249,7 @@ fn sampled_text_patterns(
             && let Some(&(path, tagged, selected)) = paths.get(id)
             && let Some(kind) = value["value"]
                 .as_str()
-                .and_then(language::validate::text_pattern)
+                .and_then(language::validate::sampled_text_pattern)
         {
             let path = map_path(path, tagged == Some(true) || path.starts_with('#'));
             patterns.entry(path).or_default().insert((kind, selected));
@@ -6320,6 +6337,7 @@ type GroundingResult = (
     Vec<Diagnostic>,
     BTreeSet<language::validate::StarField>,
     BTreeSet<(String, usize)>,
+    BTreeMap<(usize, usize), BTreeSet<String>>,
 );
 
 fn ground(
@@ -6351,6 +6369,7 @@ fn ground(
                 Vec::new(),
                 BTreeSet::new(),
                 BTreeSet::new(),
+                BTreeMap::new(),
             );
         }
         if context
@@ -6366,6 +6385,7 @@ fn ground(
                 Vec::new(),
                 BTreeSet::new(),
                 BTreeSet::new(),
+                BTreeMap::new(),
             );
         }
     }
@@ -6386,6 +6406,7 @@ fn ground(
                 Vec::new(),
                 BTreeSet::new(),
                 BTreeSet::new(),
+                BTreeMap::new(),
             );
         }
         if evidence.query_observations.len() > 1000
@@ -6407,6 +6428,7 @@ fn ground(
                 Vec::new(),
                 BTreeSet::new(),
                 BTreeSet::new(),
+                BTreeMap::new(),
             );
         }
         if let Some(active) = evidence.active_pack {
@@ -6422,6 +6444,7 @@ fn ground(
                     Vec::new(),
                     BTreeSet::new(),
                     BTreeSet::new(),
+                    BTreeMap::new(),
                 );
             }
             if !kind_packs
@@ -6445,6 +6468,7 @@ fn ground(
                 Vec::new(),
                 BTreeSet::new(),
                 BTreeSet::new(),
+                BTreeMap::new(),
             );
         }
     }
@@ -8731,6 +8755,7 @@ fn ground(
             field_location(&fields),
         ));
     }
+    let mut unmapped_groups = BTreeMap::<_, BTreeSet<String>>::new();
     for (sources, group) in unmapped_fields {
         let sources = few(&sources);
         let field_names =
@@ -8748,6 +8773,13 @@ fn ground(
             };
             advice.push_str(&field_name_advice(field_names, &rest, from_inventory));
         }
+        let location = field_location(&group.fields);
+        if let Some(location) = location {
+            unmapped_groups
+                .entry(location)
+                .or_default()
+                .extend(group.fields.iter().cloned());
+        }
         unmapped.push(warning_at(
             "CQL_UNMAPPED_FIELD",
             format!(
@@ -8755,7 +8787,7 @@ fn ground(
                 names(&group.fields),
                 if group.fields.len() == 1 { "is" } else { "are" },
             ),
-            field_location(&group.fields),
+            location,
         ));
     }
     for (group, fields) in tag_form_groups {
@@ -9074,7 +9106,14 @@ fn ground(
         })
         .chain(lookup_members)
         .collect();
-    (g, dropped, warnings, known_stars, explained_exports)
+    (
+        g,
+        dropped,
+        warnings,
+        known_stars,
+        explained_exports,
+        unmapped_groups,
+    )
 }
 
 fn counted_source_advice(

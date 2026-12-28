@@ -919,6 +919,21 @@ impl Function {
             _ => &[],
         }
     }
+    /// Prefix for functions whose component names are fixed by the function.
+    pub(crate) fn fixed_output_prefix<'a>(
+        &self,
+        args: &BTreeMap<String, &'a Value>,
+    ) -> Option<&'a str> {
+        let (argument, default) = match self.name {
+            "parseUri" => ("prefix", "url"),
+            "parseUrl" => ("as", "url"),
+            "asn" | "ipLocation" => ("as", "ip"),
+            _ => return None,
+        };
+        args.get(argument)
+            .or_else(|| args.get("field"))
+            .map_or(Some(default), |value| static_field_name(value))
+    }
     pub fn named_outputs(
         &self,
         args: &BTreeMap<String, &Value>,
@@ -982,22 +997,10 @@ impl Function {
             return Some((vec![], vec![format!("{}[]", array.trim_end_matches("[]"))]));
         }
         if matches!(self.name, "parseUri" | "parseUrl") {
-            let prefix = args
-                .get(if self.name == "parseUri" {
-                    "prefix"
-                } else {
-                    "as"
-                })
-                .or_else(|| args.get("field"))
-                .and_then(|v| v.text())
-                .unwrap_or("url");
-            let mut fields = vec![
+            let prefix = self.fixed_output_prefix(args)?;
+            let fields = [
                 "scheme", "username", "password", "host", "port", "path", "query", "fragment",
             ];
-            if self.name == "parseUri" {
-                // Retain the documented hostname spelling alongside the host output.
-                fields.push("hostname");
-            }
             return Some((
                 fields
                     .into_iter()
@@ -1069,10 +1072,7 @@ impl Function {
         }
         let (prefix, suffixes): (&str, &[&str]) = match self.name {
             "asn" | "ipLocation" => (
-                args.get("as")
-                    .or_else(|| args.get("field"))
-                    .and_then(|v| v.text())
-                    .unwrap_or("ip"),
+                self.fixed_output_prefix(args)?,
                 if self.name == "asn" {
                     &["asn", "org"]
                 } else {

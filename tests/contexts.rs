@@ -906,8 +906,7 @@ fn a_nonempty_coalesce_fallback_grounds_its_output_in_strict_mode() {
 fn parser_outputs_do_not_require_map_entries_in_ordinary_checks() {
     for (step, field) in [
         ("parseUri(user)", "user.host"),
-        ("parseUri(user)", "user.hostname"),
-        ("parseUri(user, prefix=parsed)", "parsed.hostname"),
+        ("parseUri(user, prefix=parsed)", "parsed.host"),
         ("parseUrl(user)", "user.host"),
         ("parsed := parseUrl(user)", "parsed.host"),
         ("parseJson(user, prefix=\"parsed.\")", "parsed.label"),
@@ -949,4 +948,21 @@ fn parser_outputs_do_not_require_map_entries_in_ordinary_checks() {
             result.diagnostics
         );
     }
+}
+
+#[test]
+fn parser_output_advice_explains_an_unmapped_read_once() {
+    let result = check(
+        "#repo=example | parseUri(user) | table([user.hostname])",
+        false,
+    );
+    assert_eq!(result.outcome, Outcome::NeedsFix, "{result:?}");
+    let warnings: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| app::is_unanswered_blocking(d))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{result:?}");
+    assert_eq!(warnings[0].code, "CQL_UNWRITTEN_MEMBER");
+    assert!(warnings[0].message.contains("user.host"));
 }

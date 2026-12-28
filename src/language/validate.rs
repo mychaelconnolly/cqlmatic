@@ -1,4 +1,9 @@
-use super::{advice, ast::*, function_list};
+use super::{
+    advice,
+    advice::{quoted_patterns, silent_arguments},
+    ast::*,
+    function_list,
+};
 use crate::{
     catalog::{self, Effect},
     contracts::*,
@@ -18,6 +23,7 @@ pub struct Report {
     pub diagnostics: Vec<Diagnostic>,
     pub fields: BTreeSet<String>,
     pub dropped: BTreeSet<String>,
+    pub(crate) explained_outputs: ListedReads,
     pub(crate) option_reads: BTreeMap<(usize, usize), BTreeSet<String>>,
 }
 
@@ -247,6 +253,7 @@ fn check(
         stage_range: None,
         fields: BTreeSet::new(),
         held_input: BTreeSet::new(),
+        output_advice: silent_arguments::OutputAdvice::default(),
         rows_input: None,
         optional_reads: BTreeSet::new(),
         reads: BTreeSet::new(),
@@ -257,6 +264,7 @@ fn check(
         opaque_reads: false,
         default_reads: Vec::new(),
         dropped: BTreeSet::new(),
+        explained_outputs: BTreeMap::new(),
         projected_input: None,
         projected_origin_input: ProjectionOrigin::Projected,
         removed_input: BTreeSet::new(),
@@ -336,16 +344,28 @@ fn check(
         );
     }
     let bare = super::parser::bare_comparisons(pipeline, query);
-    if !bare.is_empty() {
+    let literal_calls = query.contains('(') && {
+        let lower = query.to_ascii_lowercase();
+        ["in", "array:contains", "default"].iter().any(|function| {
+            lower
+                .match_indices(function)
+                .any(|(at, name)| lower[at + name.len()..].trim_start().starts_with('('))
+        })
+    };
+    if !bare.is_empty() || literal_calls {
         let mut scan = LiteralScan {
             bare: &bare,
             sites: vec![None; bare.len()],
             reads_by_query: vec![],
+            argument_warnings: Vec::new(),
         };
         scan.query(pipeline);
         checker
             .diagnostics
             .extend(scan.hits().map(|b| field_compare_literal(query, b)));
+        for (call, message) in scan.argument_warnings {
+            checker.emit("CQL_FIELD_COMPARE_LITERAL", message, Some(call), true);
+        }
     }
     if leading_fixed_time(pipeline) {
         checker.info("CQL_ABSOLUTE_TIME_FILTER", "A top-level filter compares @timestamp with a fixed time, which ties the query to one window. Set the time window with the search request's start and end instead.", None);
@@ -426,6 +446,7 @@ fn check(
         diagnostics: checker.diagnostics,
         fields: checker.fields,
         dropped: checker.dropped,
+        explained_outputs: checker.explained_outputs,
         option_reads: checker.option_reads_by_stage,
     }
 }
@@ -710,6 +731,7 @@ struct PipelineState {
     implicit_time: bool,
     times: TimeFields,
     silent: silent_functions::Outputs,
+    output_advice: silent_arguments::OutputAdvice,
     /// Fields that the events hold, as far as the steps so far tell.
     held: BTreeSet<String>,
     /// How many events can arrive at most.
@@ -776,6 +798,9 @@ impl PipelineState {
                 merged.projected = None;
             }
             merged.present.retain(|f| branch.present.contains(f));
+            if merged.output_advice != branch.output_advice {
+                merged.output_advice = silent_arguments::OutputAdvice::default();
+            }
         }
         let candidate_removed: BTreeSet<_> = branches
             .iter()
@@ -818,6 +843,7 @@ struct Checker<'a> {
     fields: BTreeSet<String>,
     /// The fields that the events of this step hold, as far as the earlier steps tell.
     held_input: BTreeSet<String>,
+    output_advice: silent_arguments::OutputAdvice,
     /// How many events can reach this step at most.
     rows_input: Option<u64>,
     reads: BTreeSet<String>,
@@ -830,6 +856,7 @@ struct Checker<'a> {
     opaque_reads: bool,
     default_reads: Vec<DefaultRead>,
     dropped: BTreeSet<String>,
+    explained_outputs: ListedReads,
     projected_input: Option<BTreeSet<String>>,
     projected_origin_input: ProjectionOrigin,
     removed_input: BTreeSet<String>,
@@ -1151,8 +1178,11 @@ impl Checker<'_> {
             let diagnostics = self.diagnostics.split_off(first_diagnostic);
             self.diagnostics
                 .extend(diagnostics.into_iter().filter(|diagnostic| {
-                    diagnostic.code != "CQL_FILTER_GLUED_TEXT"
-                        || !diagnostic.message.starts_with(advice::FIXED_FILTER_VALUE)
+                    !(diagnostic.code == "CQL_FILTER_GLUED_TEXT"
+                        && diagnostic.message.starts_with(advice::FIXED_FILTER_VALUE)
+                        || exact
+                            && diagnostic.code == "CQL_PATTERN_AS_TEXT"
+                            && diagnostic.message.starts_with(quoted_patterns::EXPLANATION))
                 }));
         }
         let diagnostics = &mut self.diagnostics[first_diagnostic..];
@@ -1366,6 +1396,17 @@ impl Checker<'_> {
             .map(|(_, binding)| binding)
             .max_by_key(|(binding, _, _)| binding.len())
     }
+    fn timestamp_format_is_parameter(&self, start: usize, end: usize) -> bool {
+        self.query
+            .get(start..end)
+            .filter(|text| text.contains('?'))
+            .and_then(|text| super::parser::call_without_defaults(text).ok())
+            .is_some_and(|call| {
+                catalog::resolve(&call).is_some_and(|resolved| {
+                    matches!(resolved.arguments.get("format"), Some(Value::Parameter(_)))
+                })
+            })
+    }
     fn projected_reads(
         &mut self,
         previous: BTreeSet<String>,
@@ -1422,6 +1463,26 @@ impl Checker<'_> {
                         .iter()
                         .any(|p| catalog::field_pattern_matches(p, field))
             });
+            if !removed.contains(field)
+                && !call.is_some_and(|call| call.name.eq_ignore_ascii_case("default"))
+                && !self.mapped_field.is_some_and(|mapped| mapped(field))
+                && !self
+                    .listed_reads
+                    .and_then(|listed| listed.get(&self.stage_range))
+                    .is_some_and(|fields| fields.contains(field))
+                && let Some((code, message, severity)) = self.output_advice.message(field)
+            {
+                if severity == Severity::Warning {
+                    self.dropped.insert(field.clone());
+                    self.explained_outputs
+                        .entry(self.stage_range)
+                        .or_default()
+                        .insert(field.clone());
+                    self.emit(code, message, call, true);
+                    continue;
+                }
+                self.info(code, message, call);
+            }
             let unverified_time = origin == ProjectionOrigin::UnverifiedFileTime
                 && !self.timestamp_written
                 && !removed.contains(field)
@@ -1437,6 +1498,34 @@ impl Checker<'_> {
                         && (origin != ProjectionOrigin::ReadPersistedAggregation
                             || read.function == "tail"))
                 {
+                    continue;
+                }
+                if read.function == "parseTimestamp"
+                    && field == "@timezone"
+                    && (self.timestamp_format_is_parameter(read.start, read.end)
+                        || self
+                            .diagnostics
+                            .iter()
+                            .rev()
+                            .take_while(|diagnostic| {
+                                diagnostic
+                                    .span
+                                    .as_ref()
+                                    .is_some_and(|span| span.start >= read.start)
+                            })
+                            .any(|diagnostic| {
+                                (matches!(
+                                    diagnostic.code.as_str(),
+                                    "CQL_TIME_FORMAT_LITERAL" | "CQL_TIMESTAMP_ZONE_MISSING"
+                                ) || diagnostic.code == "CQL_ARGUMENT_VALUE"
+                                    && diagnostic.message.starts_with("Invalid timestamp pattern"))
+                                    && diagnostic
+                                        .span
+                                        .as_ref()
+                                        .is_some_and(|span| span.start == read.start)
+                            }))
+                {
+                    missing_default = true;
                     continue;
                 }
                 let (code, message) = if from_file {
@@ -1616,6 +1705,10 @@ impl Checker<'_> {
         let enclosing_reads = std::mem::take(&mut self.reads);
         let enclosing_option_reads = std::mem::take(&mut self.option_reads);
         let enclosing_regex_typos = std::mem::take(&mut self.regex_typos);
+        let enclosing_output_advice = std::mem::replace(
+            &mut self.output_advice,
+            std::mem::take(&mut state.output_advice),
+        );
         let enclosing_lookup_input = self.lookup_input.take();
         let enclosing_default_reads = std::mem::take(&mut self.default_reads);
         let enclosing_projection = self.projected_input.take();
@@ -1638,6 +1731,7 @@ impl Checker<'_> {
             mut implicit_time,
             times: _,
             silent: _,
+            output_advice: _,
             mut held,
             rows,
         } = state.clone();
@@ -1668,7 +1762,18 @@ impl Checker<'_> {
                 .filter(|range| !range.is_empty())
                 .map(|range| (range.start, range.end));
             self.late_text = Some((String::new(), None));
+            let mut quoted_comparisons = Vec::new();
             for (_, advice) in p.advisories.iter().filter(|(stage, _)| *stage == index) {
+                if advice.code == "CQL_PATTERN_AS_TEXT"
+                    && (advice.compared_pattern.is_none() && after_aggregate && !unknown_rows
+                        || self.pattern_samples.is_none_or(|observed| {
+                            advice.compared_pattern.as_ref().is_some_and(|(field, _)| {
+                                observed(field, TextPattern::QuotedRegex, self.nesting > 1)
+                            })
+                        }))
+                {
+                    continue;
+                }
                 if after_aggregate
                     && !unknown_rows
                     && matches!(
@@ -1704,6 +1809,9 @@ impl Checker<'_> {
                     .map(|range| Box::new(span(self.query, range.start, range.end)))
                     .or_else(|| self.location(None));
                 self.diagnostics.push(diagnostic);
+                if let Some((field, text)) = &advice.compared_pattern {
+                    quoted_comparisons.push((field.as_str(), text.as_str()));
+                }
             }
             let transformed;
             let step = if let Step::Filter(filter) = original_step
@@ -1877,7 +1985,7 @@ impl Checker<'_> {
                     {}
                 _ => filter_facts.clear(),
             }
-            self.texts_never_written(&p.steps[..index], step);
+            self.texts_never_written(&p.steps[..index], step, &quoted_comparisons);
             match step {
                 Step::Filter(f) => {
                     self.silent_filter_numbers(f, &|name| present.contains(name));
@@ -1919,6 +2027,7 @@ impl Checker<'_> {
                     );
                     for pattern in positive_regexes(f) {
                         let captures = regex_outputs(pattern);
+                        self.output_advice.remember(&captures);
                         timestamp_written |= captures.contains("@timestamp");
                         for cap in &captures {
                             self.times.write(cap);
@@ -2127,6 +2236,8 @@ impl Checker<'_> {
                             implicit_time,
                             times: self.times.clone(),
                             silent: self.silent.clone(),
+                            output_advice: self.output_advice.clone(),
+                            held: held.clone(),
                             ..PipelineState::default()
                         },
                     );
@@ -2156,6 +2267,7 @@ impl Checker<'_> {
                     implicit_time = merged.implicit_time;
                     self.times = merged.times;
                     self.silent = merged.silent;
+                    self.output_advice = merged.output_advice;
                 }
                 Step::Match { field, arms } => {
                     // The parser has already reported an unquoted `true` in front of other arms.
@@ -2238,6 +2350,8 @@ impl Checker<'_> {
                             implicit_time,
                             times: self.times.clone(),
                             silent,
+                            output_advice: self.output_advice.clone(),
+                            held: held.clone(),
                             ..PipelineState::default()
                         },
                     );
@@ -2262,6 +2376,7 @@ impl Checker<'_> {
                     implicit_time = merged.implicit_time;
                     self.times = merged.times;
                     self.silent = merged.silent;
+                    self.output_advice = merged.output_advice;
                 }
                 Step::Link { field, target } => {
                     self.field(field);
@@ -2737,9 +2852,25 @@ impl Checker<'_> {
                             }
                         }
                         "parsejson" | "kvparse" => {
+                            let still_missing_zone = self.known_absent("@timezone")
+                                && args.get("field").is_none_or(|value| {
+                                    catalog::static_field_name(value) == Some("@rawstring")
+                                })
+                                && !["prefix", "as", "separator"]
+                                    .iter()
+                                    .any(|name| args.contains_key(*name))
+                                && index
+                                    .checked_sub(1)
+                                    .and_then(|previous| p.steps.get(previous))
+                                    .is_some_and(|step| {
+                                        raw_events_without_timezone(step, spec.name == "parseJson")
+                                    });
                             projected = None;
                             projected_origin = ProjectionOrigin::Projected;
                             removed.clear();
+                            if still_missing_zone {
+                                removed.insert("@timezone".into());
+                            }
                         }
                         "definetable" | "remotetable" | "persistedaggregationtable" => {
                             if let Some(name) = args.get("name") {
@@ -3088,6 +3219,7 @@ impl Checker<'_> {
                     }
                 }
             }
+            self.output_advice.advance(step, &held, &self.reads);
             regex_typos.retain(|(name, diagnostic)| {
                 if self.reads.contains(name) {
                     if !self
@@ -3208,6 +3340,7 @@ impl Checker<'_> {
         self.reads = enclosing_reads;
         self.option_reads = enclosing_option_reads;
         self.regex_typos = enclosing_regex_typos;
+        let output_advice = std::mem::replace(&mut self.output_advice, enclosing_output_advice);
         self.lookup_input = enclosing_lookup_input;
         self.default_reads = enclosing_default_reads;
         // The enclosing step may read fields inside this query.
@@ -3232,6 +3365,7 @@ impl Checker<'_> {
             implicit_time,
             times,
             silent,
+            output_advice,
             held,
             rows,
         };
@@ -3928,6 +4062,7 @@ impl Checker<'_> {
             match kind {
                 TextPattern::Network => networks,
                 TextPattern::Regex => !stored(kind),
+                TextPattern::QuotedRegex => false,
             }
             .then_some((quote(value), kind))
         }) else {
@@ -3989,7 +4124,9 @@ impl Checker<'_> {
         };
         let mut hint = match kind {
             TextPattern::Network => format!("To find addresses in the network, use {form}."),
-            TextPattern::Regex => format!("To match the pattern, use {form}."),
+            TextPattern::Regex | TextPattern::QuotedRegex => {
+                format!("To match the pattern, use {form}.")
+            }
         };
         if networks {
             hint += " The text comparison is right when the field stores networks.";
@@ -4196,9 +4333,15 @@ impl Checker<'_> {
         );
     }
     fn scalar_value(&mut self, v: &Value, tables: &mut BTreeSet<String>) {
-        self.scalar_operand(v, tables, false);
+        self.scalar_operand(v, tables, false, None);
     }
-    fn scalar_operand(&mut self, v: &Value, tables: &mut BTreeSet<String>, in_sum: bool) {
+    fn scalar_operand(
+        &mut self,
+        v: &Value,
+        tables: &mut BTreeSet<String>,
+        in_sum: bool,
+        test_filter: Option<&Call>,
+    ) {
         match v {
             Value::Word(field) => self.field(field),
             Value::Call(c) => {
@@ -4231,6 +4374,27 @@ impl Checker<'_> {
                 range,
             } => {
                 let comparison = matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=");
+                let mut reported_pattern = false;
+                if matches!(op.as_str(), "==" | "!=")
+                    && let (Value::Word(field), Value::String(pattern)) = match (left.as_ref(), right.as_ref()) {
+                        (Value::String(_), Value::Word(_)) => (right.as_ref(), left.as_ref()),
+                        values => values,
+                    }
+                {
+                    if let Some(call) = test_filter
+                        && let Some(intent) = self.quoted_intent(Some(field), pattern)
+                    {
+                        let form = intent.term(Some(field), op == "!=", false);
+                        self.emit("CQL_PATTERN_AS_TEXT", quoted_patterns::message(Some(&form)), Some(call), true);
+                        reported_pattern = true;
+                    } else if pattern.contains('*') {
+                        self.info(
+                            "CQL_EXPRESSION_WILDCARD",
+                            "Expression equality compares * as literal text. For pattern matching, use wildcard(pattern=..., field=...) or a field filter.",
+                            None,
+                        );
+                    }
+                }
                 if self.track_times && (comparison || op == "-") {
                     for (candidate, other) in [
                         (left.as_ref(), right.as_ref()),
@@ -4253,13 +4417,15 @@ impl Checker<'_> {
                     }
                 }
                 if comparison {
-                    if let Value::Word(field) = left.as_ref() {
-                        self.silent_test(field, op, right);
-                    } else if let Value::Word(field) = right.as_ref() {
-                        let reversed = match op.as_str() {
-                            "<" => ">", ">" => "<", "<=" => ">=", ">=" => "<=", _ => op,
-                        };
-                        self.silent_test(field, reversed, left);
+                    if !reported_pattern {
+                        if let Value::Word(field) = left.as_ref() {
+                            self.silent_test(field, op, right);
+                        } else if let Value::Word(field) = right.as_ref() {
+                            let reversed = match op.as_str() {
+                                "<" => ">", ">" => "<", "<=" => ">=", ">=" => "<=", _ => op,
+                            };
+                            self.silent_test(field, reversed, left);
+                        }
                     }
                     match (left.as_ref(), right.as_ref()) {
                         (Value::Word(field), Value::Number(literal))
@@ -4296,17 +4462,6 @@ impl Checker<'_> {
                         true,
                     );
                 }
-                if matches!(op.as_str(), "==" | "!=")
-                    && matches!((left.as_ref(), right.as_ref()),
-                        (Value::Word(_), Value::String(pattern)) | (Value::String(pattern), Value::Word(_))
-                            if pattern.contains('*'))
-                {
-                    self.info(
-                        "CQL_EXPRESSION_WILDCARD",
-                        "Expression equality compares * as literal text. For pattern matching, use wildcard(pattern=..., field=...) or a field filter.",
-                        None,
-                    );
-                }
                 let sum = op == "+";
                 let text_advice = if sum && !in_sum && sum_has_text(v) {
                     let call = joined_text(v).unwrap_or_else(|| "format()".into());
@@ -4331,8 +4486,8 @@ impl Checker<'_> {
                 if !comparison && matches!(op.as_str(), "+" | "-" | "*" | "/" | "%") && !has_text_advice {
                     self.silent_arithmetic(&[left, right]);
                 }
-                self.scalar_operand(left, tables, sum);
-                self.scalar_operand(right, tables, sum);
+                self.scalar_operand(left, tables, sum, None);
+                self.scalar_operand(right, tables, sum, None);
             }
             Value::Unary { op, value } => {
                 if matches!(op.as_str(), "+" | "-") {
@@ -4820,7 +4975,9 @@ impl Checker<'_> {
             .map(|(name, value)| (name.clone(), *value))
             .collect();
         self.array_name_values(c, spec.name, &known_args);
-        self.format_and_time_values(c, spec, &known_args);
+        self.format_and_time_values(c, spec, &args, &known_args);
+        self.quoted_call_patterns(c, spec.name, &known_args, negated);
+        self.literal_argument_advice(c, spec.name, &known_args);
         self.substring_positions(c, spec.name, &known_args);
         self.conversion_units(c, spec.name, &args);
         self.prefix_dot(c, spec.name, &known_args);
@@ -6084,9 +6241,7 @@ impl Checker<'_> {
                     if spec.field_pattern_argument(name) && pattern {
                         continue;
                     }
-                    if spec.name.starts_with("array:") && name == "array"
-                        || spec.name == "split" && name == "field"
-                    {
+                    if spec.array_path_argument(name) || spec.name == "split" && name == "field" {
                         self.array_input(&f);
                     } else if !(spec.name == "default" && name == "field" && self.known_absent(&f))
                     {
@@ -6156,6 +6311,9 @@ impl Checker<'_> {
             if kind == "r"
                 && let Some(pattern) = value.text()
             {
+                if matches!(value, Value::String(_)) {
+                    self.quoted_regex_argument(c, spec, name, pattern, &args);
+                }
                 if matches!(pattern, "." | "|" | "^" | "$") {
                     let escaped = quote(&format!("\\{pattern}"));
                     if spec.name == "splitString" && name == "by" {
@@ -6251,7 +6409,12 @@ impl Checker<'_> {
                     self.scalar_value(item, tables);
                 }
             } else if matches!(kind, "e" | "p") {
-                self.scalar_value(value, tables);
+                self.scalar_operand(
+                    value,
+                    tables,
+                    false,
+                    (spec.name == "test" && !scalar).then_some(c),
+                );
             } else if spec.argument_scope(name) == catalog::ArgumentScope::Continuing {
                 if let Value::Query { pipeline, .. } = value {
                     self.filter_query(pipeline, c, tables);
@@ -6690,6 +6853,27 @@ impl Checker<'_> {
                 Some(call),
                 false,
             );
+            return;
+        }
+        for address in subnets.iter().filter_map(catalog::static_field_name) {
+            let address = address.trim();
+            if address.contains('/') {
+                continue;
+            }
+            let size = if address.contains(':') { 128 } else { 32 };
+            let message = format!(
+                "Without a prefix length, cidr() matches only {address}. Add a prefix length for a network, or write {address}/{size} for this one address."
+            );
+            if !address.contains(':')
+                && !address.split('.').all(|part| part.parse::<u8>() == Ok(0))
+                && address
+                    .rsplit_once('.')
+                    .is_some_and(|(_, last)| last.parse::<u8>() == Ok(0))
+            {
+                self.emit("CQL_CIDR_PREFIX_MISSING", message, Some(call), true);
+            } else {
+                self.info("CQL_CIDR_PREFIX_MISSING", message, Some(call));
+            }
         }
     }
 
@@ -6878,9 +7062,15 @@ impl Checker<'_> {
     }
 
     /// Comparisons with texts that the function before them never writes into the field.
-    fn texts_never_written(&mut self, before: &[Step], step: &Step) {
+    fn texts_never_written(&mut self, before: &[Step], step: &Step, quoted: &[(&str, &str)]) {
         let mut compared = BTreeMap::new();
-        compared_texts(step, &mut compared);
+        compared_texts(step, &mut compared, &|field, text, membership| {
+            if membership {
+                self.quoted_intent(Some(field), text).is_some()
+            } else {
+                quoted.contains(&(field, text))
+            }
+        });
         for (field, texts) in compared {
             // The branch itself checks new output facts with its own incoming state.
             if !matches!(step, Step::Case(_))
@@ -7080,10 +7270,257 @@ impl Checker<'_> {
         }
     }
 
+    fn quoted_regex_argument(
+        &mut self,
+        call: &Call,
+        spec: &catalog::Function,
+        name: &str,
+        pattern: &str,
+        args: &BTreeMap<String, &Value>,
+    ) {
+        let Some((body, modifiers)) = silent_arguments::quoted_regex(
+            pattern,
+            text_pattern(pattern) == Some(TextPattern::Regex),
+        ) else {
+            return;
+        };
+        // The final path component can be spelled like regex flags.
+        let path_or_address = args
+            .get("field")
+            .and_then(|value| value.text())
+            .is_some_and(|field| {
+                names_an_address(field)
+                    || separated_field_words(field)
+                        .split_whitespace()
+                        .any(|word| matches!(word, "path" | "url" | "uri" | "route"))
+            });
+        let path_root = matches!(
+            body.to_ascii_lowercase().as_str(),
+            "applications"
+                | "bin"
+                | "boot"
+                | "dev"
+                | "etc"
+                | "home"
+                | "lib"
+                | "lib64"
+                | "library"
+                | "mnt"
+                | "opt"
+                | "private"
+                | "proc"
+                | "root"
+                | "run"
+                | "sbin"
+                | "srv"
+                | "sys"
+                | "system"
+                | "tmp"
+                | "users"
+                | "usr"
+                | "var"
+                | "volumes"
+        );
+        if (path_or_address || path_root) && !body.starts_with('^') && !body.ends_with('$') {
+            return;
+        }
+        let mut flags_to_use = modifiers.replace('s', "d");
+        flags_to_use.retain(|flag| flag != 'g');
+        if let Some(Value::String(flags)) = args.get("flags") {
+            flags_to_use.push_str(flags);
+        }
+        let mut distinct = BTreeSet::new();
+        flags_to_use.retain(|flag| distinct.insert(flag));
+        let form = if flags_to_use.is_empty() {
+            format!("{name}={}", quote(body))
+        } else if spec.argument_kind("flags").is_some() {
+            format!("{name}={}, flags={}", quote(body), quote(&flags_to_use))
+        } else {
+            let inline = flags_to_use.replace('d', "s").replace('F', "");
+            let body = if inline.is_empty() {
+                body.to_owned()
+            } else {
+                format!("(?{inline}){body}")
+            };
+            format!("{name}={}", quote(&body))
+        };
+        let repeat = if spec.name == "regex" && modifiers.contains('g') {
+            " Use repeat=true to extract multiple matches."
+        } else {
+            ""
+        };
+        self.emit(
+            "CQL_PATTERN_AS_TEXT",
+            format!(
+                "{}() treats the enclosing slashes as part of the pattern. Write {form}.{repeat}",
+                spec.name
+            ),
+            Some(call),
+            true,
+        );
+    }
+
+    fn quoted_intent<'a>(
+        &self,
+        name: Option<&str>,
+        value: &'a str,
+    ) -> Option<quoted_patterns::Intent<'a>> {
+        let intent = quoted_patterns::intent(value, false)?;
+        if name.is_some_and(|name| {
+            self.pattern_samples
+                .is_some_and(|observed| observed(name, TextPattern::QuotedRegex, self.nesting > 1))
+        }) {
+            return None;
+        }
+        Some(intent)
+    }
+
+    fn quoted_call_patterns(
+        &mut self,
+        call: &Call,
+        function: &str,
+        args: &BTreeMap<String, &Value>,
+        negative: bool,
+    ) {
+        if function == "in"
+            && let Some(name) = args
+                .get("field")
+                .and_then(|value| catalog::static_field_name(value))
+            && let Some(values) = args.get("values")
+        {
+            let mut pattern = false;
+            let ignore_case = args.get("ignoreCase").and_then(|v| v.boolean()) == Some(true);
+            let terms = values
+                .items()
+                .iter()
+                .map(|value| {
+                    if let Value::String(text) = value
+                        && let Some(intent) = self.quoted_intent(Some(name), text)
+                    {
+                        pattern = true;
+                        Some(intent.term(Some(name), negative, ignore_case))
+                    } else if ignore_case {
+                        None
+                    } else {
+                        let text = value.string_value()?;
+                        let op = if negative { "!=" } else { "=" };
+                        Some(format!("{}{op}{}", field(name), quote(&text)))
+                    }
+                })
+                .collect::<Vec<_>>();
+            if pattern {
+                let form = terms
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                    .map(|terms| terms.join(if negative { " " } else { " or " }));
+                self.emit(
+                    "CQL_PATTERN_AS_TEXT",
+                    quoted_patterns::message(form.as_deref()),
+                    Some(call),
+                    true,
+                );
+            }
+        }
+        if function == "wildcard"
+            && let Some(Value::String(pattern)) = args.get("pattern")
+        {
+            let names = args
+                .get("field")
+                .and_then(|value| catalog::static_field_list(value));
+            let name = names.as_deref().and_then(|fields| match fields {
+                [field] => Some(*field),
+                _ => None,
+            });
+            if let Some(intent) = self.quoted_intent(name, pattern)
+                && !(matches!(intent, quoted_patterns::Intent::Regex(_))
+                    && pattern.contains('*')
+                    && regex_syntax(pattern).is_err())
+            {
+                // An explicit glob can use a star where a regex has no preceding atom.
+                let ignore_case = args.get("ignoreCase").and_then(|v| v.boolean()) == Some(true);
+                let form = name.map(|name| intent.term(Some(name), negative, ignore_case));
+                self.emit(
+                    "CQL_PATTERN_AS_TEXT",
+                    quoted_patterns::message(form.as_deref()),
+                    Some(call),
+                    true,
+                );
+            }
+        }
+        if matches!(
+            function,
+            "text:contains" | "text:startsWith" | "text:endsWith"
+        ) && let Some(Value::String(text)) = args.get("substring")
+        {
+            let name = args.get("string").and_then(|value| match value {
+                Value::Word(name) => Some(name.as_str()),
+                _ => None,
+            });
+            if let Some(intent) = self.quoted_intent(name, text) {
+                let form = name.map(|name| intent.term(Some(name), negative, false));
+                self.emit(
+                    "CQL_PATTERN_AS_TEXT",
+                    quoted_patterns::message(form.as_deref()),
+                    Some(call),
+                    true,
+                );
+            } else if let Some((message, blocks)) =
+                quoted_patterns::wildcard_substring(text, name, function)
+            {
+                if blocks {
+                    self.emit("CQL_EXPRESSION_WILDCARD", message, Some(call), true);
+                } else {
+                    self.info("CQL_EXPRESSION_WILDCARD", message, Some(call));
+                }
+            }
+        }
+    }
+
+    fn literal_argument_advice(
+        &mut self,
+        call: &Call,
+        function: &str,
+        args: &BTreeMap<String, &Value>,
+    ) {
+        if function == "array:contains"
+            && let Some(Value::String(value)) = args.get("value")
+            && let Some(array) = args.get("array").and_then(|value| value.text())
+            && let Some(pattern) = silent_arguments::array_glob(value)
+        {
+            let array = format!("{}[]", array.trim_end_matches("[]"));
+            let message = format!(
+                "array:contains() treats the star as a character. For a pattern, write array:regex({}, regex={pattern}).",
+                quote(&array),
+            );
+            if value
+                .split_once(':')
+                .is_some_and(|(_, action)| action.contains('*'))
+            {
+                self.info("CQL_ARRAY_LITERAL_WILDCARD", message, Some(call));
+            } else {
+                self.emit("CQL_ARRAY_LITERAL_WILDCARD", message, Some(call), true);
+            }
+        }
+        if function == "in"
+            && !matches!(args.get("values"), Some(Value::String(text)) if quoted_patterns::intent(text, false).is_some())
+            && let Some(values) = args
+                .get("values")
+                .and_then(|value| silent_arguments::comma_values(value))
+        {
+            self.emit(
+                "CQL_IN_COMMA_TEXT",
+                format!("in() compares this as one comma-containing value. To test several values, write values={values}."),
+                Some(call),
+                true,
+            );
+        }
+    }
+
     fn format_and_time_values(
         &mut self,
         call: &Call,
         spec: &catalog::Function,
+        all_args: &BTreeMap<String, &Value>,
         args: &BTreeMap<String, &Value>,
     ) {
         let function = spec.name;
@@ -7187,24 +7624,69 @@ impl Checker<'_> {
                             Some(call),
                             true,
                         );
+                    } else if let Some(replacement) = silent_arguments::time_month_minute(format) {
+                        self.emit(
+                            "CQL_TIME_FORMAT_LITERAL",
+                            format!("This formatTime pattern uses a month conversion for minutes or a minute conversion for the month. Use the pattern {}.", quote(&replacement)),
+                            Some(call),
+                            true,
+                        );
                     }
                     return;
                 }
             },
             ("parseTimestamp", Some(format)) => {
-                if !format.contains('\'')
-                    && let Some(replacement) = timestamp_pattern_replacement(format)
+                let supplies_zone =
+                    all_args.contains_key("timezone") || all_args.contains_key("timezoneField");
+                let missing_zone = !supplies_zone
+                    && self.known_absent("@timezone")
+                    && !self.timestamp_format_is_parameter(call.start, call.end);
+                let repair = if epoch_format(format) {
+                    None
+                } else if !format.contains('\'') && format.contains('%') {
+                    timestamp_pattern_replacement(format).map(|pattern| {
+                        silent_arguments::timestamp_letters(&pattern).unwrap_or(pattern)
+                    })
+                } else if valid_timestamp_pattern(format) {
+                    silent_arguments::timestamp_letters(format)
+                } else {
+                    None
+                };
+                if let Some(replacement) = repair
                     && valid_timestamp_pattern(&replacement)
                 {
+                    let zone = if missing_zone && !reads_time_zone(&replacement) {
+                        " Add timezone=\"UTC\" or the zone of the source."
+                    } else {
+                        ""
+                    };
                     self.emit(
                         "CQL_TIME_FORMAT_LITERAL",
-                        format!("This parseTimestamp pattern can fail to write a timestamp. Use the pattern {}.", quote(&replacement)),
+                        format!("This parseTimestamp pattern can fail to write a timestamp. Use a complete date/time pattern such as {}.{zone}", quote(&replacement)),
                         Some(call),
                         true,
                     );
                     return;
                 }
                 if valid_timestamp_pattern(format) {
+                    if missing_zone && !reads_time_zone(format) {
+                        self.emit(
+                            "CQL_TIMESTAMP_ZONE_MISSING",
+                            "This pattern has no time zone and the event has no @timezone here, so parseTimestamp() writes nothing. Add timezone=\"UTC\" or the zone of the source.",
+                            Some(call),
+                            true,
+                        );
+                        return;
+                    }
+                    if !epoch_format(format)
+                        && let Some(iso) = silent_arguments::compact_offset(format)
+                    {
+                        self.info(
+                            "CQL_TIMESTAMP_OFFSET_PATTERN",
+                            format!("Z here matches an offset such as +0100. For a timestamp ending in the letter Z, use {}.", quote(&iso)),
+                            Some(call),
+                        );
+                    }
                     if let Some(zone) = args.get("timezone").and_then(|value| value.text())
                         && timezone_name(zone)
                         && timestamp_zone_directive(format)
@@ -7218,7 +7700,7 @@ impl Checker<'_> {
                     }
                     return;
                 }
-                "Invalid timestamp pattern. Use a date/time pattern such as yyyy-MM-dd, or an epoch format such as milliseconds."
+                "Invalid timestamp pattern. Use a date/time pattern such as yyyy-MM-dd, or an epoch format such as milliseconds. Put literal letters in single quotes."
             }
             ("duration", _)
                 if args
@@ -8276,23 +8758,34 @@ impl Checker<'_> {
                     }
                 }
                 if let Some(call) = c.filter(|call| call.name.eq_ignore_ascii_case("replace"))
-                    && let Some(replacement) = call
-                        .args
-                        .iter()
-                        .find(|arg| matches!(arg.name.as_deref(), Some("with" | "replacement")))
-                        .and_then(|arg| catalog::static_field_name(&arg.value))
-                    && let Some(index) = missing_replacement_group(replacement, info.capture_count)
+                    && let Some(resolved) = catalog::resolve(call)
+                    && let Some(replacement) = resolved
+                        .arguments
+                        .get("with")
+                        .and_then(|value| catalog::static_field_name(value))
                 {
-                    self.emit(
-                        "CQL_ARGUMENT_VALUE",
-                        if index.is_empty() {
-                            "Use a numbered capture reference such as $1, or escape a literal dollar sign.".to_owned()
-                        } else {
-                            format!("Replacement reference ${index} has no matching regex capture.")
-                        },
-                        c,
-                        false,
-                    );
+                    if let Some(index) = missing_replacement_group(replacement, info.capture_count)
+                    {
+                        self.emit(
+                            "CQL_ARGUMENT_VALUE",
+                            if index.is_empty() {
+                                "Use a numbered capture reference such as $1, or escape a literal dollar sign.".to_owned()
+                            } else {
+                                format!("Replacement reference ${index} has no matching regex capture.")
+                            },
+                            c,
+                            false,
+                        );
+                    } else if let Some(fixed) =
+                        silent_arguments::replacement_groups(replacement, info.capture_count)
+                    {
+                        self.emit(
+                            "CQL_REPLACE_BACKSLASH_GROUP",
+                            format!("A backslash before a digit does not substitute a capture. Write with={}.", quote(&fixed)),
+                            c,
+                            true,
+                        );
+                    }
                 }
                 if let Some(escape) = regex_path_escape(pattern) {
                     self.emit(
@@ -8307,6 +8800,28 @@ impl Checker<'_> {
             }
         }
     }
+}
+
+fn raw_events_without_timezone(step: &Step, json: bool) -> bool {
+    let Step::Call(call) = step else {
+        return false;
+    };
+    if !call.name.eq_ignore_ascii_case("createEvents") {
+        return false;
+    }
+    catalog::resolve(call)
+        .and_then(|resolved| resolved.arguments.get("rawstring").copied())
+        .is_some_and(|value| {
+            value.items().iter().all(|event| {
+                matches!(event, Value::String(raw)
+                if if json {
+                    serde_json::from_str::<serde_json::Value>(raw)
+                        .is_ok_and(|event| event.is_object() && event.get("@timezone").is_none())
+                } else {
+                    !raw.contains("@timezone")
+                })
+            })
+        })
 }
 
 fn record_output(
@@ -8780,8 +9295,16 @@ impl WrittenTexts {
 }
 
 /// The fields that a step compares with whole texts, and these texts.
-fn compared_texts<'a>(step: &'a Step, found: &mut BTreeMap<&'a str, Vec<&'a str>>) {
-    fn listed<'a>(call: &'a Call, found: &mut BTreeMap<&'a str, Vec<&'a str>>) {
+fn compared_texts<'a>(
+    step: &'a Step,
+    found: &mut BTreeMap<&'a str, Vec<&'a str>>,
+    reported_pattern: &impl Fn(&str, &str, bool) -> bool,
+) {
+    fn listed<'a>(
+        call: &'a Call,
+        found: &mut BTreeMap<&'a str, Vec<&'a str>>,
+        reported_pattern: &impl Fn(&str, &str, bool) -> bool,
+    ) {
         let Some(args) = catalog::resolve(call)
             .filter(|resolved| resolved.function.name == "in")
             .map(|resolved| resolved.arguments)
@@ -8794,30 +9317,42 @@ fn compared_texts<'a>(step: &'a Step, found: &mut BTreeMap<&'a str, Vec<&'a str>
                 .get("ignoreCase")
                 .is_none_or(|value| value.boolean() == Some(false))
         {
-            for text in values.items().iter().filter_map(|value| value.text()) {
-                found.entry(field).or_default().push(text);
+            for value in values.items() {
+                if let Some(text) = value.text()
+                    && !(matches!(value, Value::String(_)) && reported_pattern(field, text, true))
+                {
+                    found.entry(field).or_default().push(text);
+                }
             }
         }
     }
-    fn filtered<'a>(filter: &'a Filter, found: &mut BTreeMap<&'a str, Vec<&'a str>>) {
+    fn filtered<'a>(
+        filter: &'a Filter,
+        found: &mut BTreeMap<&'a str, Vec<&'a str>>,
+        reported_pattern: &impl Fn(&str, &str, bool) -> bool,
+    ) {
         match filter {
             Filter::Compare {
                 field,
                 op,
                 value: Pattern::Text(text),
                 parameterized: false,
-            } if matches!(op.as_str(), "=" | "!=") => found.entry(field).or_default().push(text),
-            Filter::And(filters) | Filter::Or(filters) => {
-                filters.iter().for_each(|filter| filtered(filter, found));
+            } if matches!(op.as_str(), "=" | "!=") && !reported_pattern(field, text, false) => {
+                found.entry(field).or_default().push(text);
             }
-            Filter::Not(filter) => filtered(filter, found),
-            Filter::Call(call) => listed(call, found),
+            Filter::And(filters) | Filter::Or(filters) => {
+                for filter in filters {
+                    filtered(filter, found, reported_pattern);
+                }
+            }
+            Filter::Not(filter) => filtered(filter, found, reported_pattern),
+            Filter::Call(call) => listed(call, found, reported_pattern),
             _ => {}
         }
     }
     match step {
-        Step::Filter(filter) => filtered(filter, found),
-        Step::Call(call) => listed(call, found),
+        Step::Filter(filter) => filtered(filter, found, reported_pattern),
+        Step::Call(call) => listed(call, found, reported_pattern),
         Step::Match { field, arms } => {
             for (pattern, _) in arms {
                 if let Pattern::Text(text) = pattern {
@@ -8828,7 +9363,7 @@ fn compared_texts<'a>(step: &'a Step, found: &mut BTreeMap<&'a str, Vec<&'a str>
         Step::Case(branches) => branches
             .iter()
             .filter_map(|branch| branch.steps.first())
-            .for_each(|step| compared_texts(step, found)),
+            .for_each(|step| compared_texts(step, found, reported_pattern)),
         _ => {}
     }
 }
@@ -9200,6 +9735,7 @@ struct LiteralScan<'a> {
     bare: &'a [(&'a Filter, super::parser::BareComparison)],
     sites: Vec<Option<Site>>,
     reads_by_query: Vec<BTreeSet<String>>,
+    argument_warnings: Vec<(&'a Call, String)>,
 }
 
 impl<'a> LiteralScan<'a> {
@@ -9293,6 +9829,18 @@ impl<'a> LiteralScan<'a> {
                                     Some(row) => row.text().into_iter().collect(),
                                     None => vec![],
                                 };
+                                step_output_writes(call, live);
+                            }
+                            "parseJson" if args.is_empty() => {
+                                for row in events.drain(..) {
+                                    if let Ok(serde_json::Value::Object(entries)) =
+                                        serde_json::from_str(row)
+                                    {
+                                        for (name, value) in entries {
+                                            json_literal_writes(name, value, live);
+                                        }
+                                    }
+                                }
                                 step_output_writes(call, live);
                             }
                             "kvParse"
@@ -9515,6 +10063,13 @@ impl<'a> LiteralScan<'a> {
             return;
         };
         let spec = resolved.function;
+        if let Some(message) =
+            quoted_patterns::field_as_text(spec.name, &resolved.arguments, |word| {
+                live.written.contains(word) && !live.is_absent(word)
+            })
+        {
+            self.argument_warnings.push((call, message));
+        }
         if spec.name == "getField"
             && let Some(Value::String(field)) = resolved.arguments.get("source")
         {
@@ -9600,6 +10155,23 @@ fn step_output_writes(call: &Call, live: &mut LiveFields) {
             live.allow_dynamic(prefix);
         }
         live.extend_writes(writes.fields);
+    }
+}
+
+fn json_literal_writes(name: String, value: serde_json::Value, live: &mut LiveFields) {
+    match value {
+        serde_json::Value::Object(entries) => {
+            for (key, value) in entries {
+                json_literal_writes(format!("{name}.{key}"), value, live);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (index, value) in items.into_iter().enumerate() {
+                json_literal_writes(format!("{name}[{index}]"), value, live);
+            }
+        }
+        serde_json::Value::Null => {}
+        _ => live.write(name),
     }
 }
 
@@ -13024,6 +13596,12 @@ pub(super) fn exact_filter_value(text: &str) -> bool {
 pub(crate) enum TextPattern {
     Network,
     Regex,
+    QuotedRegex,
+}
+
+pub(crate) fn sampled_text_pattern(text: &str) -> Option<TextPattern> {
+    text_pattern(text)
+        .or_else(|| quoted_patterns::intent(text, false).map(|_| TextPattern::QuotedRegex))
 }
 
 fn network_prefix(text: &str) -> Option<(std::net::IpAddr, u8)> {
