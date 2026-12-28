@@ -62,6 +62,7 @@ class ReleaseTests(unittest.TestCase):
                       "package.json": json.dumps({"name": "cqlmatic", "version": version}).encode(),
                       "npm/native-manifest.json": json.dumps({"version": version}).encode(),
                       "LICENSE": b"Apache License\nVersion 2.0\n",
+                      "licenses/RUST-LIBRARIES.txt": b"Synthetic fixture without libraries.\n",
                       "NOTICE": b"Synthetic fixture attribution.\n", "dev": b"#!/bin/sh\nexit 0\n"}
         self.files["SOURCE-SHA256SUMS"] = self.manifest(self.files)
         for name, data in self.files.items():
@@ -134,6 +135,17 @@ class ReleaseTests(unittest.TestCase):
         summary = json.loads(first["RELEASE-BUILD.json"])
         self.assertEqual(summary["source_commit"], self.commit)
         self.assertNotIn(str(self.base), first["RELEASE-BUILD.json"].decode())
+
+    def test_the_list_of_libraries_must_match_the_lock_file(self):
+        library = '\n[[package]]\nname = "example-lib"\nversion = "1.2.3"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n'
+        line = "- {0} {1}, MIT, https://crates.io/crates/{0}/{1}\n".format
+        files = dict(self.files, **{"Cargo.lock": self.files["Cargo.lock"] + library.encode()})
+        files["licenses/RUST-LIBRARIES.txt"] = line("example-lib", "1.2.3").encode()
+        RELEASE.release_metadata(files)
+        for listed in ("", line("example-lib", "1.2.2"), line("example-lib", "1.2.3") + line("other-lib", "1.0.0")):
+            files["licenses/RUST-LIBRARIES.txt"] = listed.encode()
+            with self.subTest(listed=listed), self.assertRaisesRegex(ValueError, "differs from Cargo.lock"):
+                RELEASE.release_metadata(files)
 
     def test_worktree_manifest_and_source_checksum_tampering_are_rejected(self):
         (self.repo / "README.md").write_bytes(b"Changed source\n")
