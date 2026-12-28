@@ -17,6 +17,8 @@ pub struct Report {
 }
 
 pub const GROUPBY_DEFAULT_LIMIT: &str = "groupBy without limit defaults to 20,000 groups and can discard groups before a later sort or row cap. Consider limit=max and verify execution completeness.";
+pub(crate) const IMPLICIT_TAIL_CODE: &str = "CQL_IMPLICIT_TAIL";
+pub(crate) const IMPLICIT_TAIL_ROWS: usize = 200;
 
 pub fn validate(pipeline: &Pipeline, query: &str) -> Report {
     validate_with_pattern_samples(pipeline, query, None)
@@ -69,7 +71,13 @@ pub(crate) fn validate_with_pattern_samples(
         pattern_samples,
         written: BTreeSet::new(),
     };
-    checker.pipeline(pipeline, QueryContext::Plain, &mut BTreeSet::new());
+    let mut state = PipelineState::default();
+    checker.pipeline_state(
+        pipeline,
+        QueryContext::Plain,
+        &mut BTreeSet::new(),
+        &mut state,
+    );
     if !checker.unused_tables.is_empty()
         && !checker
             .diagnostics
@@ -139,6 +147,13 @@ pub(crate) fn validate_with_pattern_samples(
     } else {
         Acceptance::Accepted
     };
+    if status == Acceptance::Accepted && state.has_input && !state.after_aggregate {
+        checker.info(
+            IMPLICIT_TAIL_CODE,
+            "A standard event search can display only the newest 200 events by default. Append count() to count all matches or use tail(limit=N) with a larger limit.",
+            None,
+        );
+    }
     Report {
         status,
         diagnostics: checker.diagnostics,

@@ -1,0 +1,5 @@
+- `assess` flags impossible row counts and unexpected columns when the query's outputs are known. Repeated regex captures leave the output set open. An event search that returns exactly 200 rows is inconclusive, and `check` explains the implicit display limit.
+- Unsplit time charts skip the series-cap warning. Group limits can be checked through a final count, including distinct groups from `function=[]`, and through enrichment that preserves rows. A full ranking explains how to check upstream groups when the returned row count fits the group limit.
+- `assess` recognizes hosted error endings from the error text and explains how to respond.
+- Field coverage follows renames, copies and in-place text normalization, and source-wide coverage for mixed record kinds is informational.
+- Wildcard projections retain matching counts. A positive-control warning requires a count column that is zero throughout, and sparse fields in raw results appear in one informational finding.

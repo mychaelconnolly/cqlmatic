@@ -160,9 +160,11 @@ def synthetic_replay(binary, out):
     query.write_text(generated["query"], encoding="utf-8", newline="\n")
     assessed, _ = cli(binary, ["assess", "--query-file", str(query), "--result", str(REPO / "examples/mcp/value.json"),
                               "--pack", str(pack), "--json"], out, "assess", (1,))
+    # value.json answers another search: its count column is not an output of this query.
     findings = {(f["code"], f["severity"]) for f in assessed["findings"]}
-    if assessed["outcome"] != "advisory" or assessed["rows"] != 1 or not findings >= {
-            ("RESULT_COMPLETENESS_UNATTESTED", "info"), ("RESULT_KEY_COVERAGE", "warning")}:
+    if assessed["outcome"] != "inconclusive" or assessed["rows"] != 1 or not findings >= {
+            ("RESULT_COMPLETENESS_UNATTESTED", "info"), ("RESULT_UNEXPECTED_COLUMNS", "warning"),
+            ("RESULT_KEY_COVERAGE", "info")}:
         raise RuntimeError("Synthetic assessment changed")
     return {"rounds": rounds, "status": step["status"], "assess": assessed["outcome"]}
 
