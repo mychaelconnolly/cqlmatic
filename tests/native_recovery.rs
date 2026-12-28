@@ -1,5 +1,7 @@
 #[path = "support/cli.rs"]
 mod cli_support;
+#[path = "support/earlier_release.rs"]
+mod earlier_release;
 
 use cqlmatic::{
     contracts::Diagnostic,
@@ -17,6 +19,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
     sync::{
         Mutex,
         atomic::{AtomicU64, Ordering},
@@ -122,6 +125,345 @@ enum StopCrash {
     FirstTry,
     Waiting,
     Confirmed,
+}
+
+fn saved_native_command(dir: &Path) -> Command {
+    let mut command = cli_support::command_in(dir);
+    command
+        .current_dir(dir)
+        .args(["env", "discover", "--execute", "--state", "state.json"]);
+    command
+}
+
+fn native_failure_report(output: &Output) -> Value {
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(output.stdout.split_inclusive(|&b| b == b'\n').count(), 1);
+    assert_eq!(output.stderr.split_inclusive(|&b| b == b'\n').count(), 1);
+    assert!(output.stdout.ends_with(b"\n"), "{output:?}");
+    assert!(output.stderr.ends_with(b"\n"), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(report["mode"], "native");
+    assert_eq!(report["diagnostics"], json!([diagnostic]));
+    // A run that ended keeps its usual report. A refused command has an error report.
+    let ended = report["status"] == "failed";
+    assert!(ended || report["status"] == "error", "{report}");
+    assert_eq!(report.get("cost").is_some(), ended, "{report}");
+    report
+}
+
+#[test]
+fn new_native_run_without_credentials_reports_its_checkpoint() {
+    let profile = cli_support::IsolatedProfile::new("native-auth");
+    let dir = profile.path();
+    fs::write(
+        dir.join("request.json"),
+        include_str!("../examples/mcp/discover.request.json"),
+    )
+    .unwrap();
+    let output = saved_native_command(dir)
+        .args([
+            "--request",
+            "request.json",
+            "--pack",
+            "pack.json",
+            "--receipt",
+            "receipt.json",
+        ])
+        .output()
+        .unwrap();
+    let report = native_failure_report(&output);
+    assert_eq!(report["status"], "error");
+    assert_eq!(report["diagnostics"][0]["code"], "AUTH_MISSING");
+    let saved = fs::read(dir.join("state.json")).unwrap();
+    let checkpoint: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(report["answered"], 0);
+    assert_eq!(report["max_queries"], checkpoint["request"]["max_queries"]);
+    assert_eq!(report["active_pack_updated"], false);
+    assert_eq!(report["checkpoint"]["status"], "needs-probes");
+    assert_eq!(report["checkpoint"]["in_flight"], false);
+    assert!(
+        report["checkpoint"]["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("valid credentials")
+    );
+    assert!(!dir.join("pack.json").exists());
+    assert!(!dir.join("receipt.json").exists());
+}
+
+#[test]
+fn unreadable_or_refused_native_run_preserves_the_first_diagnostic() {
+    let run = Run::new(Transport::Native, 4);
+    let mut older = run.saved();
+    earlier_release::relabel(&mut older, "0.1.19", "bounded-discovery-v6");
+    run.save(&older);
+    let output = saved_native_command(&run.directory)
+        .arg("--resume")
+        .output()
+        .unwrap();
+    let report = native_failure_report(&output);
+    assert_eq!(report["diagnostics"][0]["code"], "MCP_STATE_PRODUCER");
+    assert_eq!(report["checkpoint"]["status"], "needs-probes");
+    let next_action = report["checkpoint"]["next_action"].as_str().unwrap();
+    assert!(next_action.contains("0.1.19"), "{next_action}");
+    assert!(!next_action.contains("--resume"), "{next_action}");
+    assert_eq!(run.saved(), older);
+
+    fs::write(&run.state, b"{ broken").unwrap();
+    let output = saved_native_command(&run.directory)
+        .arg("--resume")
+        .output()
+        .unwrap();
+    let report = native_failure_report(&output);
+    assert_eq!(report["diagnostics"][0]["code"], "MCP_STATE_TAMPERED");
+    assert!(report.get("checkpoint").is_none());
+    assert!(report.get("active_pack_updated").is_none());
+    assert_eq!(fs::read(&run.state).unwrap(), b"{ broken");
+
+    let profile = cli_support::IsolatedProfile::new("native-refusal");
+    let dir = profile.path();
+    let mut request: Value =
+        serde_json::from_str(include_str!("../examples/mcp/discover.request.json")).unwrap();
+    request["sources"] = json!([{"type": "alpha, beta"}]);
+    fs::write(dir.join("request.json"), request.to_string()).unwrap();
+    let output = saved_native_command(dir)
+        .args([
+            "--request",
+            "request.json",
+            "--pack",
+            "pack.json",
+            "--receipt",
+            "receipt.json",
+        ])
+        .output()
+        .unwrap();
+    let report = native_failure_report(&output);
+    assert_eq!(report["diagnostics"][0]["code"], "PACK_SELECTOR_REVIEW");
+    assert!(report.get("checkpoint").is_none());
+    assert!(report.get("active_pack_updated").is_none());
+    assert!(!dir.join("state.json").exists());
+}
+
+#[test]
+fn saved_native_failure_can_inspect_a_locked_checkpoint() {
+    let run = Run::new(Transport::Native, 4);
+    let before = fs::read(&run.state).unwrap();
+    let _writer = storage::Writer::acquire(&run.state).unwrap();
+    let output = saved_native_command(&run.directory)
+        .arg("--cancel")
+        .output()
+        .unwrap();
+    let report = native_failure_report(&output);
+    assert_eq!(report["diagnostics"][0]["code"], "PACK_BUSY");
+    assert_eq!(report["checkpoint"]["status"], "needs-probes");
+    let next_action = report["checkpoint"]["next_action"].as_str().unwrap();
+    assert!(next_action.contains("Wait until it ends"), "{next_action}");
+    assert!(!next_action.contains("--resume"), "{next_action}");
+    assert_eq!(fs::read(&run.state).unwrap(), before);
+}
+
+#[test]
+fn saved_native_failure_preserves_stderr_when_stdout_is_closed() {
+    let profile = cli_support::IsolatedProfile::new("native-closed-pipe");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = saved_native_command(profile.path())
+        .args(["--resume", "--request", "unused.json"])
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(
+        output.stderr,
+        b"{\"code\":\"CLI_INPUT\",\"severity\":\"error\",\"message\":\"Use one discovery control with an existing --state, without initialization or answers.\"}\n"
+    );
+}
+
+#[test]
+fn discovery_report_keeps_other_streams_byte_identical() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Native, 4);
+    let mut backend = MockBackend {
+        fail_on_start_call: Some(1),
+        ..Default::default()
+    };
+    let pending = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!(pending.status, "cleanup-pending");
+    let output = saved_native_command(&run.directory).output().unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        output.stdout,
+        format!("{}\n", serde_json::to_string(&pending).unwrap()).as_bytes()
+    );
+
+    let complete = Run::new(Transport::Native, 4);
+    let step = mcp::run_native(&complete.state, &mut MockBackend::default()).unwrap();
+    assert_eq!(step.status, "complete");
+    let output = saved_native_command(&complete.directory)
+        .arg("--resume")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        output.stdout,
+        format!("{}\n", serde_json::to_string(&step).unwrap()).as_bytes()
+    );
+
+    let hosted = Run::new(Transport::Mcp, 4);
+    let expected = mcp::step(&hosted.state, &[]).unwrap();
+    let output = cli_support::command_in(&hosted.directory)
+        .current_dir(&hosted.directory)
+        .args(["env", "discover", "--mcp", "--state", "state.json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        output.stdout,
+        format!("{}\n", serde_json::to_string(&expected).unwrap()).as_bytes()
+    );
+
+    for native in [&["--execute"][..], &["--credentials-file", "unused.json"]] {
+        let output = cli_support::command_in(&hosted.directory)
+            .current_dir(&hosted.directory)
+            .args(["env", "discover", "--mcp", "--state", "state.json"])
+            .args(native)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            output.stderr,
+            b"{\"code\":\"CLI_INPUT\",\"severity\":\"error\",\"message\":\"--mcp cannot use --execute or --credentials-file.\"}\n"
+        );
+    }
+
+    let request_file = run.write_evidence("request.json", &run.saved()["request"]);
+    let output = cli_support::command_in(&run.directory)
+        .current_dir(&run.directory)
+        .args(["env", "discover", "--execute", "--request"])
+        .arg(request_file)
+        .args([
+            "--pack",
+            "one-shot-pack.json",
+            "--receipt",
+            "one-shot-receipt.json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        b"{\"code\":\"AUTH_MISSING\",\"severity\":\"error\",\"message\":\"Set FALCON_CLIENT_ID/FALCON_CLIENT_SECRET or use a protected credential file.\"}\n"
+    );
+
+    let output = saved_native_command(&run.directory)
+        .arg("--wrong-flag")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let usage = format!(
+        "error: unexpected argument '--wrong-flag' found\n\nUsage: cqlmatic{} env discover --execute --state <STATE>\n\nFor more information, try '--help'.\n",
+        std::env::consts::EXE_SUFFIX
+    );
+    assert_eq!(output.stderr, usage.as_bytes());
+}
+
+#[test]
+fn saved_native_failure_reports_a_previously_activated_pack() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Native, 4);
+    let step = mcp::run_native(&run.state, &mut MockBackend::default()).unwrap();
+    assert_eq!(step.status, "complete");
+    let output = saved_native_command(&run.directory)
+        .arg("--cancel")
+        .output()
+        .unwrap();
+    let report = native_failure_report(&output);
+    assert_eq!(report["diagnostics"][0]["code"], "DISCOVERY_PHASE");
+    assert_eq!(report["active_pack_updated"], true);
+    assert_eq!(report["checkpoint"]["status"], "activated");
+}
+
+#[test]
+fn saved_native_failure_reports_an_interrupted_activation_only_when_the_pack_is_visible() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Native, 4);
+    let step = mcp::run_native(&run.state, &mut MockBackend::default()).unwrap();
+    assert_eq!(step.status, "complete");
+    let mut activating = run.saved();
+    activating["status"] = json!("activating");
+    activating.as_object_mut().unwrap().remove("pack_sha256");
+    run.save(&activating);
+    let cancel = || {
+        let output = saved_native_command(&run.directory)
+            .arg("--cancel")
+            .output()
+            .unwrap();
+        let report = native_failure_report(&output);
+        assert_eq!(report["diagnostics"][0]["code"], "DISCOVERY_PHASE");
+        assert_eq!(report["checkpoint"]["status"], "activating");
+        report
+    };
+    assert_eq!(cancel()["active_pack_updated"], true);
+
+    // A missing target does not prove that the interrupted update changed nothing.
+    fs::remove_file(&run.pack).unwrap();
+    assert!(cancel().get("active_pack_updated").is_none());
+}
+
+#[test]
+fn ended_native_run_keeps_its_report_and_adds_the_checkpoint() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Native, 4);
+    let mut backend = MockBackend {
+        fail_on_start_call: Some(1),
+        start_error_code: Some("HTTP_START_REJECTED"),
+        reported_phase: Some(DispatchPhase::StartRejected),
+        ..Default::default()
+    };
+    let step = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!(step.exit_code(), 2);
+    let before = fs::read(&run.state).unwrap();
+    let output = saved_native_command(&run.directory)
+        .arg("--resume")
+        .output()
+        .unwrap();
+    let report = native_failure_report(&output);
+    assert_eq!(report["diagnostics"][0]["code"], "HTTP_START_REJECTED");
+    assert_eq!(report["checkpoint"]["status"], "failed");
+    assert_eq!(report["checkpoint"]["in_flight"], false);
+    let next_action = report["checkpoint"]["next_action"].as_str().unwrap();
+    assert!(
+        next_action.contains("new state and receipt paths"),
+        "{next_action}"
+    );
+    let mut expected = json!(step);
+    expected["checkpoint"] = report["checkpoint"].clone();
+    assert_eq!(report, expected);
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = saved_native_command(&run.directory)
+        .arg("--resume")
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(diagnostic, report["diagnostics"][0]);
+    assert_eq!(fs::read(&run.state).unwrap(), before);
 }
 
 #[derive(Default)]
@@ -1308,7 +1650,11 @@ fn parsed_native_recovery_cli_enforces_boundaries_and_settles_without_credential
             .unwrap();
         assert_eq!(output.status.code(), Some(exit), "{args:?}");
         if exit == 2 {
-            assert!(output.stdout.is_empty());
+            if args.contains(&"--execute") {
+                native_failure_report(&output);
+            } else {
+                assert!(output.stdout.is_empty());
+            }
             serde_json::from_slice(&output.stderr).unwrap()
         } else {
             assert!(output.stderr.is_empty());
@@ -2460,7 +2806,7 @@ fn cleanup_status_covers_real_activation_activation_blocked_exhausted_pauses_pen
             "{args:?}: {output:?}"
         );
         if expected_exit == 2 {
-            assert!(output.stdout.is_empty(), "{output:?}");
+            native_failure_report(&output);
             serde_json::from_slice(&output.stderr).unwrap()
         } else {
             assert!(output.stderr.is_empty(), "{output:?}");
@@ -2787,8 +3133,7 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
             "{args:?}: {output:?}"
         );
         if expected_exit == 2 {
-            assert!(output.stdout.is_empty(), "{output:?}");
-            serde_json::from_slice(&output.stderr).unwrap()
+            native_failure_report(&output)
         } else {
             assert!(output.stderr.is_empty(), "{output:?}");
             serde_json::from_slice(&output.stdout).unwrap()
@@ -2818,7 +3163,26 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
         &["--resume"],
         &["--resume", "--credentials-file", "missing-creds.json"],
     ] {
-        let err = cli_discover(&run.directory, &run.state, resume_args, 2);
+        let failure = cli_discover(&run.directory, &run.state, resume_args, 2);
+        assert_eq!(failure["answered"], 1);
+        assert_eq!(failure["max_queries"], 4);
+        assert_eq!(failure["checkpoint"]["status"], "cleanup-pending");
+        assert_eq!(failure["checkpoint"]["in_flight"], true);
+        assert_eq!(
+            failure["checkpoint"]["cleanup_summary"]["manual_settlement_required"],
+            1
+        );
+        assert!(
+            failure["checkpoint"]["next_action"]
+                .as_str()
+                .unwrap()
+                .contains("--settle-native")
+        );
+        let report_text = failure.to_string();
+        assert!(!report_text.contains(&keys[1]));
+        assert!(!report_text.contains("native-job-1"));
+        assert!(!report_text.contains("#repo"));
+        let err = &failure["diagnostics"][0];
         assert_eq!(err["code"], "DISCOVERY_CLEANUP_PENDING", "{resume_args:?}");
         let msg = err["message"].as_str().unwrap();
         assert!(msg.contains("--write-lookup"), "{msg}");
@@ -2865,7 +3229,12 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
     );
     let crashed_bytes = fs::read(&crashed.state).unwrap();
     let crash_resume = cli_discover(&crashed.directory, &crashed.state, &["--resume"], 2);
-    assert_eq!(crash_resume["code"], "DISCOVERY_CLEANUP_PENDING");
+    assert_eq!(
+        crash_resume["diagnostics"][0]["code"],
+        "DISCOVERY_CLEANUP_PENDING"
+    );
+    assert_eq!(crash_resume["checkpoint"]["status"], "needs-probes");
+    assert_eq!(crash_resume["checkpoint"]["in_flight"], true);
     assert_eq!(fs::read(&crashed.state).unwrap(), crashed_bytes);
     let crash_step = cli_discover(&crashed.directory, &crashed.state, &[], 3);
     assert_eq!(crash_step["status"], "cleanup-pending");
@@ -2902,7 +3271,10 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
         &["--settle-native", "bad-settlement.json"],
         2,
     );
-    assert_eq!(bad_err["code"], "NATIVE_SETTLEMENT_EVIDENCE");
+    assert_eq!(
+        bad_err["diagnostics"][0]["code"],
+        "NATIVE_SETTLEMENT_EVIDENCE"
+    );
     assert_eq!(fs::read(&run.state).unwrap(), before_bytes);
 
     // After restart (fresh inspect + CLI cleanup-status), accepted capture and pending attempt
@@ -2914,7 +3286,7 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
     );
     assert_eq!(after_failed["cleanup_summary"]["api_confirmed_cleanups"], 1);
     assert_eq!(
-        cli_discover(&run.directory, &run.state, &["--resume"], 2)["code"],
+        cli_discover(&run.directory, &run.state, &["--resume"], 2)["diagnostics"][0]["code"],
         "DISCOVERY_CLEANUP_PENDING"
     );
 
@@ -2955,7 +3327,7 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
             &run.state,
             &["--write-lookup", "no-pending.json"],
             2
-        )["code"],
+        )["diagnostics"][0]["code"],
         "DISCOVERY_PHASE"
     );
     assert_eq!(
@@ -2964,7 +3336,7 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
             &run.state,
             &["--settle-native", "good-settlement.json"],
             2
-        )["code"],
+        )["diagnostics"][0]["code"],
         "DISCOVERY_PHASE"
     );
 
@@ -3099,8 +3471,11 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
         &["--resume"],
         2,
     );
-    assert_eq!(fp_resume_err["code"], "DISCOVERY_CLEANUP_PENDING");
-    let fp_resume_text = fp_resume_err["message"].as_str().unwrap();
+    assert_eq!(
+        fp_resume_err["diagnostics"][0]["code"],
+        "DISCOVERY_CLEANUP_PENDING"
+    );
+    let fp_resume_text = fp_resume_err["diagnostics"][0]["message"].as_str().unwrap();
     assert!(
         !fp_resume_text.contains("Resuming after settlement"),
         "{fp_resume_text}"
@@ -3133,11 +3508,18 @@ fn offline_ambiguous_start_recovery_reports_pending_state_before_credentials_and
         .args(["--settle-native", "fp-not-started.json"])
         .output()
         .unwrap();
-    assert_eq!(fp_settled_out.status.code(), Some(2), "{fp_settled_out:?}");
-    assert!(fp_settled_out.stderr.is_empty(), "{fp_settled_out:?}");
-    let fp_settled: Value = serde_json::from_slice(&fp_settled_out.stdout).unwrap();
+    let fp_settled = native_failure_report(&fp_settled_out);
     assert_eq!(fp_settled["status"], "failed");
+    assert_eq!(fp_settled["checkpoint"]["status"], "failed");
     assert_eq!(fp_settled["diagnostics"][0]["code"], "MCP_DEADLINE");
+    let output = saved_native_command(&failed_pending.directory)
+        .arg("--resume")
+        .output()
+        .unwrap();
+    let failure = native_failure_report(&output);
+    assert_eq!(failure["status"], "failed");
+    assert_eq!(failure["checkpoint"]["status"], "failed");
+    assert_eq!(failure["diagnostics"][0]["code"], "MCP_DEADLINE");
     let fp_after = cli_discover(
         &failed_pending.directory,
         &failed_pending.state,

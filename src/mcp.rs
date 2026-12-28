@@ -904,8 +904,8 @@ pub use native_proof::{
 pub use native_recovery::{
     NativeLookupRecord, NativeLookupSummary, NativeLookupWindow, NativeSettlementBinding,
     NativeSettlementEvidence, NativeSettlementKind, NativeTerminalRecord, NativeTerminalSource,
-    ProviderCorrelation, ProviderCorrelationKind, native_cleanup_status, settle_native,
-    write_native_lookup,
+    ProviderCorrelation, ProviderCorrelationKind, native_cleanup_status, native_failure_report,
+    settle_native, write_native_lookup,
 };
 pub use session::has_search_allowance;
 pub use session::{
