@@ -140,7 +140,8 @@ pub(super) fn binding(state: &State, session: &Session) -> Result<String, Diagno
     // Each plan keeps its own binding, so relabelling a checkpoint as another plan reads as
     // tampered. The earlier plan appends nothing.
     match state.discovery_algorithm.as_str() {
-        DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v7"),
+        DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v8"),
+        WIDE_LISTING_DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v7"),
         SHORT_LISTING_DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v6"),
         PREVIOUS_DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v5"),
         SEPARATE_VOLUME_DISCOVERY_ALGORITHM => bytes.extend_from_slice(b"\0bounded-discovery-v4"),
@@ -857,8 +858,12 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
         }
         if let Some(key) = &attempt.audit_key
             && (session.transport != Transport::Native
-                || ![DISCOVERY_ALGORITHM, SHORT_LISTING_DISCOVERY_ALGORITHM]
-                    .contains(&state.discovery_algorithm.as_str())
+                || ![
+                    DISCOVERY_ALGORITHM,
+                    WIDE_LISTING_DISCOVERY_ALGORITHM,
+                    SHORT_LISTING_DISCOVERY_ALGORITHM,
+                ]
+                .contains(&state.discovery_algorithm.as_str())
                 || *key
                     != audit_key(
                         session,
@@ -2988,6 +2993,7 @@ fn replay_graph(plan: &str) -> discovery::Graph {
     match plan {
         PREVIOUS_DISCOVERY_ALGORITHM => discovery::Graph::Previous,
         SHORT_LISTING_DISCOVERY_ALGORITHM => discovery::Graph::ShortListing,
+        WIDE_LISTING_DISCOVERY_ALGORITHM => discovery::Graph::WideListing,
         _ => discovery::Graph::Current,
     }
 }

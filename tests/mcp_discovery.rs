@@ -189,7 +189,7 @@ fn emitted(probe: &Probe, view: &str) -> (String, String, String, String) {
 }
 
 #[test]
-fn census_discovery_finishes_in_five_batches() {
+fn census_discovery_finishes_in_seven_batches() {
     let dir = Temp::new();
     let (state, pack, receipt) = paths(dir.path());
     let mut r = request();
@@ -199,11 +199,11 @@ fn census_discovery_finishes_in_five_batches() {
     let mut rounds = 0;
     while output.status == "needs-probes" {
         rounds += 1;
-        assert!(rounds <= 6);
+        assert!(rounds <= 7);
         output = answer_batch(dir.path(), &state, &output);
     }
-    // Census, volumes, listings, the tag batch, dependent measurements, then values.
-    assert_eq!(rounds, 6);
+    // Census, volumes, listings, the tag batch, the kind facets, the population, then values.
+    assert_eq!(rounds, 7);
     assert_eq!(output.status, "complete", "{:?}", output.diagnostics);
     assert_eq!(storage::read_pack(&pack).unwrap().data.sources.len(), 1);
 }
@@ -539,9 +539,9 @@ fn synthetic_frontier_matches_api_probes_and_observed_pack() {
     let mut batches = 0;
     while initial.status == "needs-probes" {
         batches += 1;
-        assert!(batches <= 5);
+        assert!(batches <= 6);
         if batches == 3 {
-            // The tag batch answers alone, before population and the kind facets it gates.
+            // The tag batch answers alone, before the kind facets it gates.
             assert!(
                 initial
                     .probes
@@ -557,14 +557,17 @@ fn synthetic_frontier_matches_api_probes_and_observed_pack() {
                     probe["kind"] == "record-kind-facet" && probe["field"] == field
                 }));
             }
+        }
+        if batches == 5 {
+            // Rare kinds can add fields, so the population waits for the kinds.
             assert!(
                 initial
                     .probes
                     .iter()
-                    .any(|probe| probe["kind"] == "population")
+                    .all(|probe| probe["kind"] == "population")
             );
         }
-        if batches == 5 {
+        if batches == 6 {
             // The value sample comes first in the final batch, then the requested facet.
             let kinds = initial
                 .probes
@@ -587,7 +590,7 @@ fn synthetic_frontier_matches_api_probes_and_observed_pack() {
         }
         initial = answer_batch(dir.path(), &state, &initial);
     }
-    assert_eq!(batches, 5);
+    assert_eq!(batches, 6);
     assert_eq!(initial.status, "complete", "{:?}", initial.diagnostics);
     assert_eq!(initial.exit_code(), 0);
     assert!(initial.active_pack_updated);
@@ -620,8 +623,8 @@ fn synthetic_frontier_matches_api_probes_and_observed_pack() {
     assert_eq!(
         mcp_pack.data.sources[0]["relationship"]["record_kinds"],
         json!([
-            {"field":"#type","values":["a","b"],"truncated":false},
-            {"field":"#event_simpleName","values":["synthetic-event"],"truncated":false}
+            {"field":"#event_simpleName","values":["synthetic-event"],"truncated":false},
+            {"field":"#type","values":["a","b"],"truncated":false}
         ])
     );
     let mcp_provenance = &mcp_pack.data.provenance[0];
@@ -939,10 +942,10 @@ fn later_failed_answer_ends_run_without_emitting_unanswered_probes_or_changing_p
         let volume = mcp::init(request(), &state, &pack, &receipt).unwrap();
         assert_eq!(volume.probes.len(), 1);
         assert_eq!(volume.probes[0]["kind"], "volume-dataset");
-        // The population and the kind facets follow the tag batch together; fail a later one
-        // while the earlier is unanswered.
+        // The kind facets follow the tag batch together; fail a later one while the earlier is
+        // unanswered.
         let first = wide_batch(dir.path(), &state, volume);
-        assert_eq!(first.probes[0]["kind"], "population");
+        assert_eq!(first.probes[0]["kind"], "record-kind-facet");
         assert_eq!(first.probes[1]["kind"], "record-kind-facet");
         let path = dir.path().join("bad-answer.json");
         fs::write(&path, raw).unwrap();
@@ -1252,11 +1255,13 @@ fn busy_activation_retries_without_receipt_or_repeating_answers() {
             .any(|p| p["kind"] == "record-kind-facet")
     );
     let fourth = answer_batch(dir.path(), &state, &third);
-    assert_eq!(fourth.probes.len(), 2);
-    assert!(fourth.probes.iter().any(|p| p["kind"] == "value-sample"));
-    assert!(fourth.probes.iter().any(|p| p["kind"] == "value-facet"));
+    assert!(fourth.probes.iter().all(|p| p["kind"] == "population"));
+    let fifth = answer_batch(dir.path(), &state, &fourth);
+    assert_eq!(fifth.probes.len(), 2);
+    assert!(fifth.probes.iter().any(|p| p["kind"] == "value-sample"));
+    assert!(fifth.probes.iter().any(|p| p["kind"] == "value-facet"));
     let held = storage::Writer::acquire(&pack).unwrap();
-    let blocked = answer_batch(dir.path(), &state, &fourth);
+    let blocked = answer_batch(dir.path(), &state, &fifth);
     assert_eq!(blocked.status, "activation-blocked");
     assert_eq!(blocked.exit_code(), 3);
     assert_eq!(code(&blocked), "PACK_BUSY");

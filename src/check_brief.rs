@@ -137,8 +137,8 @@ impl BriefStream {
                 json!(&analysis.grounding.values_not_compared),
             );
         }
-        if let Some(line) = cqlmatic::app::map_last_observed(&analysis.grounding) {
-            grounding.insert("map_last_observed".into(), json!(line));
+        if let Some(line) = cqlmatic::app::map_dates(&analysis.grounding) {
+            grounding.insert("map_dates".into(), json!(line));
         }
         grounding.insert("basis".into(), Value::Object(basis));
         if omitted_basis_count > 0 {

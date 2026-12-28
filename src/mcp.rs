@@ -898,7 +898,10 @@ use crate::{
 };
 
 const STATE_SCHEMA_VERSION: u32 = 2;
-const DISCOVERY_ALGORITHM: &str = "bounded-discovery-v7";
+const DISCOVERY_ALGORITHM: &str = "bounded-discovery-v8";
+/// The plan before it, in no release: every source was listed over the last 15 minutes first, and
+/// a run without a field limit listed no rare kinds. Its checkpoints stay readable.
+const WIDE_LISTING_DISCOVERY_ALGORITHM: &str = "bounded-discovery-v7";
 /// The plan of 0.1.17 through 0.1.20: field listings that failed above 4,000 names, or kept the
 /// first 4,000 with `partial_listing`. Its checkpoints stay readable.
 const SHORT_LISTING_DISCOVERY_ALGORITHM: &str = "bounded-discovery-v6";
@@ -1915,10 +1918,10 @@ fn compatible_resumable_producer(producer: &str) -> bool {
 
 /// Each plan has its producers: earlier releases wrote the earlier plan, 0.1.14 the sampleless
 /// one, 0.1.15 the separate-volume one, 0.1.16 the previous one, 0.1.17 through 0.1.20 the
-/// short-listing one, and this build the current one.
+/// short-listing one, and this version the wide-listing one and the current one.
 fn checkpoint_plan_accepts_producer(algorithm: &str, writer: &str, reader: &str) -> bool {
     match algorithm {
-        DISCOVERY_ALGORITHM => writer == reader,
+        DISCOVERY_ALGORITHM | WIDE_LISTING_DISCOVERY_ALGORITHM => writer == reader,
         SHORT_LISTING_DISCOVERY_ALGORITHM => SHORT_LISTING_PRODUCERS.contains(&writer),
         PREVIOUS_DISCOVERY_ALGORITHM => writer == PREVIOUS_PRODUCER,
         SEPARATE_VOLUME_DISCOVERY_ALGORITHM => writer == SEPARATE_VOLUME_PRODUCER,
@@ -1957,6 +1960,7 @@ fn inspect_checkpoint_bytes(
                 .is_some_and(|plan| {
                     [
                         DISCOVERY_ALGORITHM,
+                        WIDE_LISTING_DISCOVERY_ALGORITHM,
                         SHORT_LISTING_DISCOVERY_ALGORITHM,
                         PREVIOUS_DISCOVERY_ALGORITHM,
                         SEPARATE_VOLUME_DISCOVERY_ALGORITHM,
@@ -1990,8 +1994,12 @@ fn inspect_checkpoint_bytes(
             &state.producer_version,
             producer,
         )
-        || (![DISCOVERY_ALGORITHM, SHORT_LISTING_DISCOVERY_ALGORITHM]
-            .contains(&state.discovery_algorithm.as_str())
+        || (![
+            DISCOVERY_ALGORITHM,
+            WIDE_LISTING_DISCOVERY_ALGORITHM,
+            SHORT_LISTING_DISCOVERY_ALGORITHM,
+        ]
+        .contains(&state.discovery_algorithm.as_str())
             && (state.request.scout_only
                 || state.request.scout_repository.is_some()
                 || state.request.partial_listing
@@ -2166,6 +2174,9 @@ pub fn cost(state: &State, ready: usize) -> Cost {
     // An earlier-plan checkpoint keeps the figures of its own plan.
     let (expected_low, minimum_all_live, expected_high) = match state.discovery_algorithm.as_str() {
         DISCOVERY_ALGORITHM => figures(discovery::expected_searches(&state.request)),
+        WIDE_LISTING_DISCOVERY_ALGORITHM => {
+            figures(discovery::wide_listing_plan_searches(&state.request))
+        }
         SHORT_LISTING_DISCOVERY_ALGORITHM => {
             figures(discovery::short_listing_plan_searches(&state.request))
         }
@@ -2295,9 +2306,10 @@ fn progress(
 pub fn quiet_source_ids(state: &State) -> Result<Option<Vec<String>>, Diagnostic> {
     let quiet_sources = match state.discovery_algorithm.as_str() {
         EARLIER_DISCOVERY_ALGORITHM => return Ok(None),
-        DISCOVERY_ALGORITHM | SHORT_LISTING_DISCOVERY_ALGORITHM | PREVIOUS_DISCOVERY_ALGORITHM => {
-            discovery::quiet_sources
-        }
+        DISCOVERY_ALGORITHM => discovery::quiet_sources,
+        WIDE_LISTING_DISCOVERY_ALGORITHM
+        | SHORT_LISTING_DISCOVERY_ALGORITHM
+        | PREVIOUS_DISCOVERY_ALGORITHM => discovery::earlier_quiet_sources,
         _ => discovery::counted_quiet_sources,
     };
     Ok(Some(
@@ -4900,6 +4912,9 @@ mod recovery_tests {
             ("0.1.20", DISCOVERY_ALGORITHM, "0.1.21", false),
             ("0.1.17", DISCOVERY_ALGORITHM, "0.1.21", false),
             ("0.1.21", DISCOVERY_ALGORITHM, "0.1.20", false),
+            ("0.1.21", WIDE_LISTING_DISCOVERY_ALGORITHM, "0.1.21", true),
+            ("0.1.20", WIDE_LISTING_DISCOVERY_ALGORITHM, "0.1.21", false),
+            ("0.1.21", WIDE_LISTING_DISCOVERY_ALGORITHM, "0.1.22", false),
             ("0.1.17", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.17", true),
             ("0.1.17", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.21", true),
             ("0.1.18", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.21", true),

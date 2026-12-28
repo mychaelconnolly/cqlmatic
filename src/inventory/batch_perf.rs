@@ -204,6 +204,8 @@ impl VerifiedPack {
 pub(super) struct IndexedPackSource {
     pub(super) source: LegacySource,
     pub(super) pack: Pack,
+    /// The window of a field listing that covers less than the source's measurement.
+    pub(super) sampled_listing: Option<String>,
 }
 
 pub(super) struct IndexedPack {
@@ -305,9 +307,11 @@ impl IndexedPack {
             }
         }
 
+        let listings = crate::discovery::Listings::of(&pack.data.provenance);
         let sources = builders
             .into_iter()
             .map(|builder| IndexedPackSource {
+                sampled_listing: listings.sampled(&builder.source).map(str::to_owned),
                 source: builder.source,
                 pack: Pack {
                     reviewed_selectors: Default::default(),

@@ -712,6 +712,13 @@
             "null"
           ]
         },
+        "last_event": {
+          "description": "The time of the newest event in the observation window, from the census of the run.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "measured_fields": {
           "type": [
             "array",

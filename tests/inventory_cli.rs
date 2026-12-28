@@ -3010,8 +3010,8 @@ fn save_checkpoint(path: &Path, checkpoint: &mut Value) {
         binding.extend_from_slice(b"\0inventory-owner-v1\0");
         binding.extend_from_slice(&serde_json::to_vec(owner).unwrap());
     }
-    if checkpoint["discovery_algorithm"] == "bounded-discovery-v7" {
-        binding.extend_from_slice(b"\0bounded-discovery-v7");
+    if checkpoint["discovery_algorithm"] == "bounded-discovery-v8" {
+        binding.extend_from_slice(b"\0bounded-discovery-v8");
     }
     if checkpoint["discovery_algorithm"] == "bounded-discovery-v6" {
         binding.extend_from_slice(b"\0bounded-discovery-v6");

@@ -474,7 +474,8 @@ fn native_receipt_header_supported(
     retained: bool,
 ) -> bool {
     schema_version == 1
-        && (algorithm == DISCOVERY_ALGORITHM && producer == env!("CARGO_PKG_VERSION")
+        && ([DISCOVERY_ALGORITHM, WIDE_LISTING_DISCOVERY_ALGORITHM].contains(&algorithm)
+            && producer == env!("CARGO_PKG_VERSION")
             || retained
                 && algorithm == SHORT_LISTING_DISCOVERY_ALGORITHM
                 && SHORT_LISTING_PRODUCERS.contains(&producer))
@@ -617,7 +618,10 @@ fn one_shot(header: Value, retained: bool) -> Result<Verified, Diagnostic> {
 pub(super) fn native_checkpoint_algorithm(algorithm: &str) -> bool {
     matches!(
         algorithm,
-        DISCOVERY_ALGORITHM | SHORT_LISTING_DISCOVERY_ALGORITHM | PREVIOUS_DISCOVERY_ALGORITHM
+        DISCOVERY_ALGORITHM
+            | WIDE_LISTING_DISCOVERY_ALGORITHM
+            | SHORT_LISTING_DISCOVERY_ALGORITHM
+            | PREVIOUS_DISCOVERY_ALGORITHM
     )
 }
 
@@ -754,6 +758,14 @@ mod tests {
             "start":"2026-01-01T00:00:00Z","end":"2026-01-01T01:00:00Z",
             "census":true,"depth":"sources-only","max_queries":2,"max_seconds":120
         })).unwrap()
+    }
+
+    /// A run without a census: every plan sends the same searches for it.
+    fn request_without_census() -> DiscoverRequest {
+        let mut request = request();
+        request.census = false;
+        request.sources = serde_json::from_value(json!([{"repo":"synthetic"}])).unwrap();
+        request
     }
 
     fn completed_checkpoint() -> (PathBuf, Vec<u8>, Pack) {
@@ -894,8 +906,9 @@ mod tests {
             ("0.1.18", SHORT_LISTING_DISCOVERY_ALGORITHM),
             ("0.1.19", SHORT_LISTING_DISCOVERY_ALGORITHM),
             ("0.1.20", SHORT_LISTING_DISCOVERY_ALGORITHM),
+            (env!("CARGO_PKG_VERSION"), WIDE_LISTING_DISCOVERY_ALGORITHM),
         ] {
-            let (directory, bytes, mut pack) = completed_checkpoint();
+            let (directory, bytes, mut pack) = checkpoint_for(request_without_census(), None);
             let mut state: State = serde_json::from_slice(&bytes).unwrap();
             state.producer_version = producer.into();
             state.discovery_algorithm = algorithm.into();
@@ -993,14 +1006,19 @@ mod tests {
 
     #[test]
     fn a_saved_run_replays_with_the_field_listing_of_its_own_plan() {
-        use discovery::Graph::{Current, ShortListing};
+        use discovery::Graph::{Current, ShortListing, WideListing};
         let plain = |pack: Pack| {
             let fields = pack.data.fields.iter();
             fields.filter(|field| field["is_tag"] == false).count()
         };
-        let plans = [DISCOVERY_ALGORITHM, SHORT_LISTING_DISCOVERY_ALGORITHM];
+        let plans = [
+            DISCOVERY_ALGORITHM,
+            SHORT_LISTING_DISCOVERY_ALGORITHM,
+            WIDE_LISTING_DISCOVERY_ALGORITHM,
+        ];
         for (plan, graph, partial_listing, names, listing, kept) in [
             (plans[0], Current, false, 4001, "head(20000)", 4001),
+            (plans[2], WideListing, false, 4001, "head(20000)", 4001),
             (plans[1], ShortListing, false, 4000, "fieldset()", 4000),
             (plans[1], ShortListing, true, 4001, "head(4001)", 4000),
         ] {
@@ -1045,9 +1063,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_saved_census_replays_with_the_plans_that_send_the_same_query() {
+        use discovery::Graph::{Current, Previous, ShortListing, WideListing};
+        let plans = [
+            (DISCOVERY_ALGORITHM, Current),
+            (WIDE_LISTING_DISCOVERY_ALGORITHM, WideListing),
+            (SHORT_LISTING_DISCOVERY_ALGORITHM, ShortListing),
+            (PREVIOUS_DISCOVERY_ALGORITHM, Previous),
+        ];
+        let request = request();
+        for (plan, graph) in plans {
+            let mut backend = Native {
+                query: String::new(),
+                starts: 0,
+            };
+            let limit = Duration::from_secs(request.max_seconds);
+            let origin = discovery::Origin::Api;
+            let (pack, report) =
+                discovery::execute_graph(&request, &mut backend, origin, limit, true, graph);
+            assert!(pack.is_some(), "{plan}: {:?}", report.diagnostics);
+            let current = plan == DISCOVERY_ALGORITHM;
+            let census = &report.captures[0].probe.query;
+            assert_eq!(census.contains("max(@timestamp"), current, "{plan}");
+
+            let id = |c: &discovery::Capture| discovery::probe_id(request.repository(), &c.probe);
+            let captures: BTreeMap<_, _> =
+                report.captures.iter().map(|c| (id(c), c.clone())).collect();
+            for (replayed, _) in plans {
+                let (again, _) = session::replay_captures(&request, &captures, true, replayed);
+                let same = current == (replayed == DISCOVERY_ALGORITHM);
+                assert_eq!(again.is_some(), same, "{plan} {replayed}");
+            }
+        }
+    }
+
     fn one_shot_receipt() -> (DiscoverReport, Pack) {
+        one_shot_receipt_for(&request())
+    }
+
+    fn one_shot_receipt_for(request: &DiscoverRequest) -> (DiscoverReport, Pack) {
         let (pack, mut report) = execute_native_one_shot(
-            &request(),
+            request,
             &mut Native {
                 query: String::new(),
                 starts: 0,
@@ -1061,13 +1118,14 @@ mod tests {
 
     #[test]
     fn one_shot_receipt_requires_the_exact_current_producer() {
-        let (mut report, pack) = one_shot_receipt();
+        let (mut report, pack) = one_shot_receipt_for(&request_without_census());
         let current = env!("CARGO_PKG_VERSION");
         for producer in [
             "0.1.16", "0.1.17", "0.1.18", "0.1.19", "0.1.20", current, "999.0.0",
         ] {
             for plan in [
                 DISCOVERY_ALGORITHM,
+                WIDE_LISTING_DISCOVERY_ALGORITHM,
                 SHORT_LISTING_DISCOVERY_ALGORITHM,
                 PREVIOUS_DISCOVERY_ALGORITHM,
             ] {
@@ -1077,7 +1135,8 @@ mod tests {
                 proof.run_id = receipt_run_id(&report, &proof).unwrap();
                 report.native_proof = Some(proof);
                 let bytes = serde_json::to_vec(&report).unwrap();
-                let is_current = producer == current && plan == DISCOVERY_ALGORITHM;
+                let is_current = producer == current
+                    && [DISCOVERY_ALGORITHM, WIDE_LISTING_DISCOVERY_ALGORITHM].contains(&plan);
                 assert_eq!(
                     verify_native_proof(&bytes, &pack).is_ok(),
                     is_current,

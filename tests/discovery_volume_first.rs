@@ -49,6 +49,8 @@ fn sources_only(sources: &[&str]) -> DiscoverRequest {
 }
 
 /// Synthetic answers keyed by source type: volume, recent listing and full-window listing.
+/// More events than one listing of the whole window reads, so the listing is a sample.
+const LARGE: u64 = 100_000;
 #[derive(Clone, Default)]
 struct World {
     volume: BTreeMap<String, u64>,
@@ -61,7 +63,7 @@ impl World {
     fn live(sources: &[&str]) -> Self {
         let mut world = Self::default();
         for source in sources {
-            world.volume.insert(source.to_string(), 10);
+            world.volume.insert(source.to_string(), LARGE);
             world
                 .recent
                 .insert(source.to_string(), vec!["alpha".into(), "beta".into()]);
@@ -81,9 +83,9 @@ impl World {
         };
         match probe.kind.as_str() {
             "census" => self.census.clone(),
-            "volume" => vec![json!({"events":self.volume.get(&source).copied().unwrap_or(10)})],
+            "volume" => vec![json!({"events":self.volume.get(&source).copied().unwrap_or(LARGE)})],
             "volume-dataset" => {
-                vec![json!({"total":self.volume.get(&source).copied().unwrap_or(10)})]
+                vec![json!({"total":self.volume.get(&source).copied().unwrap_or(LARGE)})]
             }
             "fieldset" if probe.start == r.start && window_minutes(r) > 15 => {
                 listing(self.full.get(&source).map_or(&[][..], Vec::as_slice))

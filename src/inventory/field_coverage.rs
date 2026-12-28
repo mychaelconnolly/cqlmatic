@@ -18,6 +18,9 @@ pub enum FieldListingStatus {
     /// The retained field listing is partial or capped; omitted field names
     /// are not proven absent.
     Partial,
+    /// The retained field listing covers a shorter window than the source was measured over.
+    /// Fields that occur only outside it are not in it.
+    Sampled,
     /// A complete field listing was retained for the source's discovery window.
     Complete,
 }
@@ -27,6 +30,7 @@ impl FieldListingStatus {
         match self {
             Self::Unknown => "unknown",
             Self::Partial => "partial (capped; omission does not prove absence)",
+            Self::Sampled => "sampled (a shorter window; omission does not prove absence)",
             Self::Complete => "complete",
         }
     }
@@ -147,6 +151,9 @@ impl FieldCoverageCounts {
 pub struct SourceFieldCoverage {
     pub counts: FieldCoverageCounts,
     pub listing: FieldListingStatus,
+    /// The window of a `sampled` listing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing_window: Option<String>,
     /// The partial listing has the limit of an earlier release, so a new one can hold more names.
     #[serde(skip)]
     short_listing: bool,
@@ -162,6 +169,9 @@ pub struct SourceFieldCoverage {
 pub struct InventoryFieldCoverage {
     pub counts: FieldCoverageCounts,
     pub complete_listing_sources: usize,
+    /// Sources whose field listing covers a shorter window than their measurement.
+    #[serde(default)]
+    pub sampled_listing_sources: usize,
     pub partial_listing_sources: usize,
     pub unknown_listing_sources: usize,
     pub sources_with_unmeasured_fields: usize,
@@ -176,6 +186,7 @@ impl Default for InventoryFieldCoverage {
         Self {
             counts: FieldCoverageCounts::default(),
             complete_listing_sources: 0,
+            sampled_listing_sources: 0,
             partial_listing_sources: 0,
             unknown_listing_sources: 0,
             sources_with_unmeasured_fields: 0,
@@ -192,6 +203,7 @@ impl InventoryFieldCoverage {
             coverage.counts.add_assign(&source.field_coverage.counts);
             match source.field_coverage.listing {
                 FieldListingStatus::Complete => coverage.complete_listing_sources += 1,
+                FieldListingStatus::Sampled => coverage.sampled_listing_sources += 1,
                 FieldListingStatus::Partial => coverage.partial_listing_sources += 1,
                 FieldListingStatus::Unknown => coverage.unknown_listing_sources += 1,
             }
@@ -842,6 +854,7 @@ pub(super) fn resolve_field_listing(
 pub(super) fn summarize_source_coverage(
     fields: &[FieldStatus],
     listing: FieldListingStatus,
+    listing_window: Option<String>,
     short_listing: bool,
     mode: DiscoveryMode,
     has_run_or_receipt: bool,
@@ -859,6 +872,7 @@ pub(super) fn summarize_source_coverage(
     SourceFieldCoverage {
         counts,
         listing,
+        listing_window,
         short_listing,
         residual_action,
     }
@@ -1261,6 +1275,7 @@ pub fn render_overall_field_coverage(coverage: &InventoryFieldCoverage) -> Vec<S
         format_other_unmeasured(c),
     )];
     let source_total = coverage.complete_listing_sources
+        + coverage.sampled_listing_sources
         + coverage.partial_listing_sources
         + coverage.unknown_listing_sources;
     if source_total > 0 {
@@ -1269,8 +1284,12 @@ pub fn render_overall_field_coverage(coverage: &InventoryFieldCoverage) -> Vec<S
         } else {
             ""
         };
+        let sampled = match coverage.sampled_listing_sources {
+            0 => String::new(),
+            n => format!(", sampled {n} (a shorter window than the measurement)"),
+        };
         lines.push(format!(
-            "Field listings: complete {}, partial {}, unknown {}{partial_note}",
+            "Field listings: complete {}{sampled}, partial {}, unknown {}{partial_note}",
             coverage.complete_listing_sources,
             coverage.partial_listing_sources,
             coverage.unknown_listing_sources,
@@ -1285,8 +1304,12 @@ pub fn render_overall_field_coverage(coverage: &InventoryFieldCoverage) -> Vec<S
 /// Renders one source's field coverage and listing summary from `SourceFieldCoverage`.
 pub fn render_source_field_coverage(coverage: &SourceFieldCoverage) -> String {
     let c = &coverage.counts;
+    let window = match &coverage.listing_window {
+        Some(window) => format!(" {window}"),
+        None => String::new(),
+    };
     format!(
-        "fields total {}, listed-only {}, measured {} (observed {}, measured zero {}), declared {}{}, unmeasured {}{}; listing {}",
+        "fields total {}, listed-only {}, measured {} (observed {}, measured zero {}), declared {}{}, unmeasured {}{}; listing {}{window}",
         c.total,
         c.listed_only,
         c.measured,
