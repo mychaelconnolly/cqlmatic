@@ -855,15 +855,7 @@ fn empty_or_budget_exhausted_discovery_never_yields_an_active_candidate() {
 
 fn cli(args: &[&str], input: &[u8]) -> std::process::Output {
     let mut command = cli_support::isolated_command();
-    let mut child = command
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(input).unwrap();
-    child.wait_with_output().unwrap()
+    cli_support::run_with_input(command.args(args), input)
 }
 #[test]
 fn jsonl_recovers_after_malformed_and_oversized_records() {

@@ -19,6 +19,7 @@ use std::{collections::BTreeSet, net::IpAddr, ops::Range};
 mod arguments;
 mod commands;
 pub(super) mod filter_scope;
+pub(super) mod names;
 
 pub(super) use arguments::{ArgumentForm, argument_form};
 
@@ -36,7 +37,10 @@ pub(super) fn amend_step_failure(input: &str, stage: usize, mut failure: Failure
     }
     if let Some(tail) = input.get(stage..) {
         let len = command_stage_length(tail);
-        if recognizes_step(input, stage..stage + len)
+        if let Some(message) = names::indexed_split(input, stage..stage + len) {
+            failure.diagnostic.message = message;
+            failure.diagnostic.span = Some(Box::new(span(input, stage, stage + len)));
+        } else if recognizes_step(input, stage..stage + len)
             && let Some(ranges) = command_stage_ranges(input, stage)
             && let Some(message) = repair_failure(input, stage, &ranges)
         {
@@ -1869,8 +1873,14 @@ impl<'a> Reader<'a> {
             if let Step::Call(call) | Step::Filter(Filter::Call(call)) = step {
                 let range = start + 1 + call.start..start + 1 + call.end;
                 if filter_scope::foreign_predicate(&call.name) {
-                    let mut message = foreign_repair(inside, call, false, false, None)
-                        .or_else(|| foreign_function(inside, call, false, false))?;
+                    let site = names::FunctionSite {
+                        query: inside,
+                        stage: None,
+                        assigned: None,
+                        scalar: false,
+                        nested: false,
+                    };
+                    let mut message = names::unknown(&site, call);
                     filter_scope::predicate_message(
                         self.input,
                         self.stage,
@@ -2709,6 +2719,7 @@ fn borrowed_argument(spec: &Function, name: &str, value: &mut Value) -> Option<&
     let name = normalized_name(name);
     let key = match (spec.name, name.as_str()) {
         ("correlate", "on" | "by" | "key" | "keys" | "join") => "globalConstraints",
+        ("groupBy", "groupby") => "field",
         ("timeChart", "by" | "on" | "key" | "keys" | "group" | "fields" | "field") => "series",
         (
             "groupBy" | "sort" | "top" | "join" | "match" | "count" | "bucket",
@@ -3128,14 +3139,9 @@ pub(super) fn sort_order(value: &Value) -> Option<String> {
 /// the arguments. A filter or a step has no value, so `scalar` places get none.
 fn counterpart(name: &str, scalar: bool) -> Option<(&'static str, &'static str)> {
     Some(match name {
-        "tolower" | "lcase" => ("lower({0})", "lower(a)"),
-        "toupper" | "ucase" => ("upper({0})", "upper(a)"),
-        "strlen" | "len" | "charlength" => ("length({0})", "length(a)"),
         "substr" | "substring" | "mid" | "left" | "right" => {
             ("", "text:substring(a, begin=2, end=5)")
         }
-        "ltrim" => ("text:trim({0}, mode=start)", "text:trim(a, mode=start)"),
-        "rtrim" => ("text:trim({0}, mode=end)", "text:trim(a, mode=end)"),
         "strftime" => ("", "formatTime(\"%H:%M\", field=@timestamp, as=time)"),
         "strptime" | "totimestamp" | "todatetime" | "dateparse" => (
             "",
@@ -3149,11 +3155,9 @@ fn counterpart(name: &str, scalar: bool) -> Option<(&'static str, &'static str)>
         "splitpart" => ("", "splitString(a, by=\",\", index=0)"),
         "base64decode" => ("base64Decode({0})", "base64Decode(a)"),
         "urldecode" => ("urlDecode({0})", "urlDecode(a)"),
-        "currenttimestamp" | "getdate" => ("now()", "now()"),
         "unixtimestamp" => ("", "clock := now() / 1000 | clock := math:floor(clock)"),
         "datediff" => ("", "elapsed := end - start"),
         "dateadd" => ("", "later := start + 3600000"),
-        "iff" | "iif" => ("if({0}, then={1}, else={2})", "if(a > 5, then=1, else=0)"),
         "strcat" => ("", "format(\"%s%s\", field=[a, b])"),
         "ago" => ("", "test(@timestamp > now() - 3600000)"),
         _ if scalar => return None,
@@ -3171,22 +3175,6 @@ fn counterpart(name: &str, scalar: bool) -> Option<(&'static str, &'static str)>
             "selectFromMin(field=@timestamp, include=[{0}])",
             "selectFromMin(field=@timestamp, include=[a])",
         ),
-        "argmax" => (
-            "selectFromMax(field={0}, include=[{1}])",
-            "selectFromMax(field=t, include=[a])",
-        ),
-        "argmin" => (
-            "selectFromMin(field={0}, include=[{1}])",
-            "selectFromMin(field=t, include=[a])",
-        ),
-        "maxby" => (
-            "selectFromMax(field={1}, include=[{0}])",
-            "selectFromMax(field=t, include=[a])",
-        ),
-        "minby" => (
-            "selectFromMin(field={1}, include=[{0}])",
-            "selectFromMin(field=t, include=[a])",
-        ),
         "makeset" | "collectset" => ("", "collect(a)"),
         "makelist" | "collectlist" | "arrayagg" | "groupconcat" | "stringagg" | "listagg" => {
             ("", "collect(a)")
@@ -3197,39 +3185,14 @@ fn counterpart(name: &str, scalar: bool) -> Option<(&'static str, &'static str)>
             ("", "percentile(a, percentiles=[95])")
         }
         "p99" => ("", "percentile(a, percentiles=[99])"),
-        "isnull" => ("not {0}=*", "not a=*"),
         "zn" => (
             "default(field={0}, value=\"0\")",
             "default(field=a, value=\"0\")",
         ),
-        "isnotnull" => ("{0}=*", "a=*"),
-        "isempty" => ("(not {0}=* or {0}=\"\")", "(not a=* or a=\"\")"),
-        "isnotempty" => ("({0}=* {0}!=\"\")", "(a=* a!=\"\")"),
-        "cidrmatch" => (
-            "cidr({1}, subnet={0})",
-            "cidr(src_ip, subnet=\"10.0.0.0/8\")",
-        ),
-        "ipv4isinrange" => (
-            "cidr({0}, subnet={1})",
-            "cidr(address, subnet=\"192.0.2.0/24\")",
-        ),
-        "ipv4isprivate" => (
-            "cidr({0}, subnet=[\"10.0.0.0/8\", \"172.16.0.0/12\", \"192.168.0.0/16\"])",
-            "cidr(src_ip, subnet=[\"10.0.0.0/8\", \"172.16.0.0/12\", \"192.168.0.0/16\"])",
-        ),
-        "limit" | "take" => ("head({0})", "head(10)"),
-        "bin" => (
-            "bucket(span={0}, function=count())",
-            "bucket(span=1h, function=count())",
-        ),
-        "where" => ("{0}", "a>5"),
         "case" => ("", "case { a>5 | x := \"x\"; * | x := \"y\" }"),
         "mvexpand" => ("split({0})", "split(a)"),
         "unnest" | "explode" => ("split({0})", "split(a)"),
         "endswith" | "startswith" | "contains" | "like" => ("", "a=\"*pier*\""),
-        "matches" | "regexplike" | "regexmatch" => {
-            ("regex({1}, field={0})", "regex(\"pier.*\", field=a)")
-        }
         "regexpextract" => ("", "regex(\"(?<code>[0-9]+)\", field=a, strict=false)"),
         "datetrunc" | "startofday" | "startofhour" | "floortime" => {
             ("", "bucket(span=1h, function=count())")
@@ -3261,12 +3224,13 @@ fn counterpart(name: &str, scalar: bool) -> Option<(&'static str, &'static str)>
 }
 
 pub(super) fn is_foreign_function(name: &str) -> bool {
-    counterpart(&normalized_name(name), false).is_some()
+    names::is_foreign_function(name)
 }
 
-pub(super) fn foreign_repair(
+fn foreign_repair(
     query: &str,
     call: &Call,
+    name: &str,
     scalar: bool,
     nested: bool,
     assigned: Option<&str>,
@@ -3274,21 +3238,11 @@ pub(super) fn foreign_repair(
     let (_, raw) = query.get(call.start..call.end)?.split_once('(')?;
     let raw = raw.strip_suffix(')')?;
     let mut args = parts(raw);
-    let name = normalized_name(&call.name);
     let mut without_alias = call.clone();
     let mut alias = None;
     if matches!(
-        name.as_str(),
-        "median"
-            | "countdistinct"
-            | "distinctcount"
-            | "approxcountdistinct"
-            | "dcount"
-            | "dc"
-            | "estdc"
-            | "uniq"
-            | "nunique"
-            | "countif"
+        name,
+        "countif"
             | "sumif"
             | "avgif"
             | "p50"
@@ -3354,29 +3308,11 @@ pub(super) fn foreign_repair(
             .or_else(|| (!scalar && !default.is_empty()).then_some(default))
             .map_or_else(String::new, |name| format!(", as={name}"))
     };
-    let (cql, why) = match (name.as_str(), args.as_slice()) {
-        ("median", [input]) => (
-            format!("percentile({input}, percentiles=[50]{})", output("")),
-            "Use the 50th percentile for the median.",
-        ),
-        (
-            "countdistinct"
-            | "distinctcount"
-            | "approxcountdistinct"
-            | "dcount"
-            | "dc"
-            | "estdc"
-            | "uniq"
-            | "nunique",
-            [input],
-        ) if !scalar => (
-            format!("count({input}, distinct=true{})", output("")),
-            "count() takes a distinct option.",
-        ),
+    let (cql, why) = match (name, args.as_slice()) {
         (
             "values" | "list" | "makeset" | "collectset" | "dedup" | "distinct" | "unique",
             [input],
-        ) if !scalar && (nested || !matches!(name.as_str(), "dedup" | "distinct" | "unique")) => {
+        ) if !scalar && (nested || !matches!(name, "dedup" | "distinct" | "unique")) => {
             let collect = format!("collect({input})");
             let cql = if let Some(alias) = &alias {
                 let input = catalog::static_field_name(&without_alias.args.first()?.value)?;
@@ -3389,7 +3325,7 @@ pub(super) fn foreign_repair(
             } else {
                 collect
             };
-            let explanation = if matches!(name.as_str(), "dedup" | "distinct" | "unique") {
+            let explanation = if matches!(name, "dedup" | "distinct" | "unique") {
                 "Use collect() for distinct values. For their number, use count() with distinct=true."
             } else {
                 "Use collect() to gather field values."
@@ -3476,28 +3412,11 @@ pub(super) fn foreign_repair(
             return foreign_conditional(
                 query,
                 &without_alias,
-                &name,
+                name,
                 alias.as_deref(),
                 nested,
                 assigned,
             );
-        }
-        ("p50" | "p90" | "p95" | "p99" | "perc95" | "percentile95", [input]) if !scalar => {
-            let number = name.trim_start_matches(|ch: char| ch.is_ascii_alphabetic());
-            (
-                format!("percentile({input}, percentiles=[{number}]{})", output("")),
-                "Use percentile() with the requested percentage.",
-            )
-        }
-        ("quantile" | "approxquantile" | "approxpercentile", [input, fraction]) if !scalar => {
-            let percentile = fraction_to_percentile(fraction)?;
-            (
-                format!(
-                    "percentile({input}, percentiles=[{percentile}]{})",
-                    output("")
-                ),
-                "percentile() takes a percentage from 0 to 100.",
-            )
         }
         ("nvl" | "ifnull" | "isnull" | "fillnull", [input, _]) => {
             let value = &call.args.get(1)?.value;
@@ -3725,7 +3644,7 @@ pub(super) fn foreign_repair(
         ),
         ("round2", [input]) => (format!("round({input})"), "Use round() to round a field."),
         ("greatest" | "least" | "math:max" | "math:min", [a, b]) if !nested => (
-            compare_fields(&name, a, b),
+            compare_fields(name, a, b),
             "Use if() to choose between two field values.",
         ),
         ("antijoin", [query, _]) if !scalar && !nested => (
@@ -3765,13 +3684,7 @@ pub(super) fn foreign_repair(
             format!("array:eval({raw})"),
             "Use array:eval() to compute a value for each element.",
         ),
-        _ => {
-            let qualified = catalog::qualified_function_name(&call.name)?;
-            (
-                format!("{qualified}({raw})"),
-                "This function needs its namespace.",
-            )
-        }
+        _ => return None,
     };
     let probe = if scalar {
         format!("result := {cql}")
@@ -4225,14 +4138,7 @@ pub(super) fn computed_field(
     {
         return None;
     }
-    let expression = match value {
-        value if super::validate::sum_has_text(value) => super::validate::joined_text(value)?,
-        Value::Binary {
-            range: Some(range), ..
-        } => query.get(range.clone())?.trim().to_owned(),
-        Value::Call(call) => query.get(call.start..call.end)?.to_owned(),
-        _ => value.render(),
-    };
+    let expression = computed_expression(query, value)?;
     let temporary = "calculated_value";
     if query.contains(temporary) || expression.is_empty() {
         return None;
@@ -4270,14 +4176,25 @@ pub(super) fn computed_field(
     passes(&probe).then(|| format!("Assign the value to a field first. Write {cql}."))
 }
 
+fn computed_expression(query: &str, value: &Value) -> Option<String> {
+    Some(match value {
+        value if super::validate::sum_has_text(value) => super::validate::joined_text(value)?,
+        Value::Binary {
+            range: Some(range), ..
+        } => query.get(range.clone())?.trim().to_owned(),
+        Value::Call(call) => query.get(call.start..call.end)?.to_owned(),
+        _ => value.render(),
+    })
+}
+
 /// The advice for a function that CQL does not have, as the end of a message.
-pub(super) fn foreign_function(
+fn foreign_function(
     query: &str,
     call: &Call,
+    name: &str,
     scalar: bool,
     nested: bool,
 ) -> Option<String> {
-    let name = normalized_name(&call.name);
     if let Some((name, method)) = call.name.rsplit_once('.').filter(|_| !scalar) {
         let [
             Arg {
@@ -4288,6 +4205,9 @@ pub(super) fn foreign_function(
         else {
             return None;
         };
+        if text.contains(['*', '?', '\\']) {
+            return None;
+        }
         let pattern = match method.to_ascii_lowercase().as_str() {
             "contains" => format!("*{text}*"),
             "startswith" => format!("{text}*"),
@@ -4300,7 +4220,7 @@ pub(super) fn foreign_function(
         );
         return Some(format!(" For text inside a field, write {cql}."));
     }
-    let lead = match name.as_str() {
+    let lead = match name {
         "datediff" => " Epoch timestamps are in milliseconds. To subtract two such fields,",
         "dateadd" => " To add a fixed span to an epoch timestamp, use milliseconds.",
         "unixtimestamp" => " now() returns epoch milliseconds. For whole seconds,",
@@ -4327,7 +4247,7 @@ pub(super) fn foreign_function(
     } else {
         lead.into()
     };
-    let (own, general) = counterpart(&name, scalar)?;
+    let (own, general) = counterpart(name, scalar)?;
     let (_, arguments) = query.get(call.start..call.end)?.split_once('(')?;
     let mut own = own.to_owned();
     for (index, argument) in parts(arguments.strip_suffix(')')?).iter().enumerate() {

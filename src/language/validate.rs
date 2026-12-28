@@ -7,6 +7,7 @@ use std::{
     cell::Cell,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
 };
 
 #[derive(Debug)]
@@ -94,6 +95,62 @@ pub(super) fn ready_for_advice(pipeline: &Pipeline, query: &str) -> bool {
             .diagnostics
             .iter()
             .any(crate::app::is_unanswered_blocking)
+}
+
+/// The replacement must clear this span without introducing a blocker elsewhere.
+pub(super) fn replacement_for_advice(
+    pipeline: &Pipeline,
+    repaired: &str,
+    original: &str,
+    range: Range<usize>,
+    replacement_len: usize,
+) -> bool {
+    let blocks = |diagnostic: &&Diagnostic| {
+        diagnostic.severity == Severity::Error || crate::app::is_unanswered_blocking(diagnostic)
+    };
+    let after = check(pipeline, repaired, Evidence::default(), false, None);
+    let mut remaining = after.diagnostics.iter().filter(blocks).peekable();
+    if remaining.peek().is_none() {
+        return true;
+    }
+    let repaired_end = range.start + replacement_len;
+    let original_span = |diagnostic: &Diagnostic| {
+        let span = diagnostic.span.as_ref()?;
+        if span.end <= range.start {
+            Some((span.start, span.end))
+        } else if span.start >= repaired_end {
+            Some((
+                range.end + (span.start - repaired_end),
+                range.end + (span.end - repaired_end),
+            ))
+        } else {
+            None
+        }
+    };
+    if remaining
+        .clone()
+        .any(|diagnostic| original_span(diagnostic).is_none())
+    {
+        return false;
+    }
+    let Some(original_pipeline) = super::parser::read_query(original) else {
+        return false;
+    };
+    let before = check(
+        &original_pipeline,
+        original,
+        Evidence::default(),
+        false,
+        None,
+    );
+    remaining.all(|diagnostic| {
+        before.diagnostics.iter().filter(blocks).any(|old| {
+            old.code == diagnostic.code
+                && old.severity == diagnostic.severity
+                && old.message == diagnostic.message
+                && old.span.as_ref().map(|span| (span.start, span.end)) == original_span(diagnostic)
+        })
+    })
 }
 
 pub(super) struct CommandInput<'a> {
@@ -799,27 +856,22 @@ impl Checker<'_> {
         before.strip_suffix(":=").map(str::trim)
     }
 
+    fn function_site(&self, call: &Call, scalar: bool) -> advice::names::FunctionSite<'_> {
+        advice::names::FunctionSite {
+            query: self.query,
+            stage: self.stage_range,
+            assigned: self.assignment_target(call),
+            scalar,
+            nested: self.direct_aggregate_argument(call),
+        }
+    }
+
     fn unknown_function(&self, call: &Call, scalar: bool) -> String {
-        let suffix = if self.advises {
-            let nested = self.direct_aggregate_argument(call);
-            if let Some(message) = advice::foreign_repair(
-                self.query,
-                call,
-                scalar,
-                nested,
-                self.assignment_target(call),
-            ) {
-                return message;
-            }
-            advice::foreign_function(self.query, call, scalar, nested).unwrap_or_default()
+        if self.advises {
+            advice::names::unknown(&self.function_site(call, scalar), call)
         } else {
-            String::new()
-        };
-        catalog::unknown_function(
-            &call.name,
-            &suffix,
-            !advice::is_foreign_function(&call.name),
-        )
+            catalog::unknown_function(&call.name, "", false)
+        }
     }
     fn ordering_advice(&self, before: &[Step], consumer: &Call, kind: &str) -> Option<String> {
         if !self.advises {
@@ -1708,13 +1760,20 @@ impl Checker<'_> {
                                             self.aggregate_input,
                                         )
                                     } else {
-                                        advice::borrowed_call(
-                                            spec,
-                                            self.query,
+                                        advice::names::known(
+                                            &self.function_site(call, true),
                                             call,
-                                            true,
-                                            self.aggregate_input,
+                                            spec,
                                         )
+                                        .or_else(|| {
+                                            advice::borrowed_call(
+                                                spec,
+                                                self.query,
+                                                call,
+                                                true,
+                                                self.aggregate_input,
+                                            )
+                                        })
                                     }
                                 })
                                 .flatten();
@@ -4087,13 +4146,15 @@ impl Checker<'_> {
                     "CQL_ARGUMENT_COUNT" | "CQL_ARGUMENT_UNKNOWN"
                 )
             }) {
-            advice::borrowed_call(
-                spec,
-                self.query,
-                c,
-                self.assignment_target(c).is_some(),
-                self.aggregate_input,
-            )
+            advice::names::known(&self.function_site(c, scalar), c, spec).or_else(|| {
+                advice::borrowed_call(
+                    spec,
+                    self.query,
+                    c,
+                    self.assignment_target(c).is_some(),
+                    self.aggregate_input,
+                )
+            })
         } else {
             None
         };
@@ -4201,7 +4262,11 @@ impl Checker<'_> {
                                     self.assignment_target(c),
                                 )
                             });
-                        if let Some(message) = conditional {
+                        if advice::names::grouping_argument(spec, name) {
+                            let site = self.function_site(c, scalar);
+                            diagnostic.message = advice::names::grouping(&site, c, spec.name)
+                                .unwrap_or_else(|| format!("{}() has no '{name}' argument. Put grouping keys in groupBy() and the aggregate in function=.", spec.name));
+                        } else if let Some(message) = conditional {
                             diagnostic.message = message;
                             repaired.insert("field");
                         } else if let Some((message, arguments)) =
@@ -5474,9 +5539,12 @@ impl Checker<'_> {
                 } else {
                     Self::emit
                 };
-                let advice = (self.advises && spec.name == "sort" && name == "field")
-                    .then(|| advice::sort_order(value))
+                let advice = (self.advises && spec.name == "count" && name == "distinct")
+                    .then(|| advice::names::known(&self.function_site(c, scalar), c, spec))
                     .flatten()
+                    .or_else(|| (self.advises && spec.name == "sort" && name == "field")
+                    .then(|| advice::sort_order(value))
+                    .flatten())
                     .or_else(|| {
                         if !self.advises || !matches!(spec.name, "sum" | "count") || name != "field"
                         {
@@ -12505,7 +12573,7 @@ const REGEX_REPETITION_LIMIT_MESSAGE: &str = "CQLmatic checks repetition counts 
 pub struct RegexAnalysis {
     pub captures: BTreeSet<String>,
     output_names: BTreeSet<String>,
-    capture_count: usize,
+    pub(super) capture_count: usize,
     pub(crate) shifted_captures: BTreeMap<String, CaptureShift>,
     /// Nonempty captures on every successful path within the supported regex profile;
     /// backend materialization remains scoped evidence.

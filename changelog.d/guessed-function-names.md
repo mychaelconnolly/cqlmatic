@@ -1,0 +1,2 @@
+- Check shows CQL forms for function calls written with familiar names, guessed namespaces, or methods on fields, including replacements for assignments and grouped aggregates.
+- Check directs aggregate grouping keys to groupBy(), timeChart() or bucket() and avoids suggesting array functions for event filters and subqueries.

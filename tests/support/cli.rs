@@ -3,9 +3,10 @@
 use std::{
     ffi::OsStr,
     fs,
+    io::Write,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -24,6 +25,23 @@ pub fn guard_check(command: &mut Command) -> Output {
         output = command.output().unwrap();
     }
     output
+}
+
+/// Drain the response while writing requests, since JSONL responds before input reaches EOF.
+pub fn run_with_input(command: &mut Command, input: &[u8]) -> Output {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(input));
+        let output = child.wait_with_output().unwrap();
+        writer.join().unwrap().unwrap();
+        output
+    })
 }
 
 /// Environment variables that select a user profile, local data, state, or config root.
