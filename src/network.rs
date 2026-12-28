@@ -740,6 +740,16 @@ impl FalconClient {
                                 && let Some(after) = after
                             {
                                 diagnostic.message.push_str(&after.reset_advice());
+                                if let Some(seconds) = response
+                                    .headers()
+                                    .get("Retry-After")
+                                    .and_then(|value| value.to_str().ok())
+                                    .and_then(|value| value.parse::<u64>().ok())
+                                {
+                                    diagnostic.message.push_str(&format!(
+                                        " The server asked for a wait of {seconds} seconds. If this is LogScale before 1.270, it may have sent milliseconds in Retry-After, so try the command again."
+                                    ));
+                                }
                             }
                             return Err(diagnostic);
                         }
@@ -2438,28 +2448,56 @@ mod tests {
     }
 
     #[test]
-    fn an_over_budget_retry_after_is_still_seconds() {
-        let (base, requests, server) = run_loopback_mock(vec![MockReply::Retry(
-            429,
-            "1".into(),
-            "Retry-After: 1500\r\n".into(),
-        )]);
+    fn only_an_over_budget_numeric_retry_after_reports_seconds_and_the_unit_caveat() {
+        let future = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let date = future.format(HTTP_DATE_FORMAT).unwrap();
+        let (base, requests, server) = run_loopback_mock(vec![
+            MockReply::Retry(429, "1".into(), "Retry-After: 1500\r\n".into()),
+            MockReply::Retry(429, "1".into(), format!("Retry-After: {date}\r\n")),
+            MockReply::Retry(429, future.unix_timestamp().to_string(), String::new()),
+            MockReply::Retry(429, "1".into(), "Retry-After: 0\r\n".into()),
+            MockReply::Json(200, json!({})),
+        ]);
         let mut client =
             FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(10));
         client.token = Some((
             "synthetic-token".into(),
             Instant::now() + Duration::from_secs(3600),
         ));
-        let failure = client
+        for (reports_seconds, reports_reset) in [(true, false), (false, false), (false, true)] {
+            let failure = client
+                .poll(
+                    "search-all",
+                    "example-job",
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .unwrap_err();
+            assert_eq!(failure.code, "HTTP_DEADLINE");
+            assert_eq!(
+                failure.message.contains("1500 seconds"),
+                reports_seconds,
+                "{failure:?}"
+            );
+            assert_eq!(
+                failure.message.contains("LogScale before 1.270"),
+                reports_seconds,
+                "{failure:?}"
+            );
+            assert_eq!(
+                failure.message.contains("Retry at or after"),
+                reports_reset,
+                "{failure:?}"
+            );
+        }
+        client
             .poll(
                 "search-all",
                 "example-job",
                 Instant::now() + Duration::from_secs(5),
             )
-            .unwrap_err();
+            .unwrap();
         server.join().unwrap();
-        assert_eq!(failure.code, "HTTP_DEADLINE");
-        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(requests.lock().unwrap().len(), 5);
     }
 
     #[test]
