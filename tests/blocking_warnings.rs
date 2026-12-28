@@ -535,6 +535,16 @@ const CASES: &[(&str, &str, &str)] = &[
         "kind=a | count()",
     ),
     (
+        "CQL_UNNAMED_LIST_OPTION",
+        "top(account, 10)",
+        "top(account, limit=10)",
+    ),
+    (
+        "CQL_CONCAT_SEPARATOR",
+        "concat([account, \"-\", region])",
+        "_concat := format(\"%s-%s\", field=[account, region])",
+    ),
+    (
         "CQL_BARE_COMMAND_WORD",
         "kind=a | limit 20",
         "kind=a | head(20)",

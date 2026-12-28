@@ -682,6 +682,8 @@ pub const BLOCKING_DEFECT_CODES: &[&str] = &[
     "CQL_FIELD_COMPARE_LITERAL",
     "CQL_FILTER_GLUED_TEXT",
     "CQL_BARE_FUNCTION_NAME",
+    "CQL_UNNAMED_LIST_OPTION",
+    "CQL_CONCAT_SEPARATOR",
     "CQL_BARE_COMMAND_WORD",
     "CQL_EMPTY_STAGE",
     "CQL_UNMAPPED_FIELD",
@@ -853,6 +855,7 @@ fn finish(
     (result.grounding, dropped, unmapped) =
         ground(pipeline, query, context, pack, evidence, prevalidated);
     let samples = OnceCell::new();
+    let mapped_fields = OnceCell::new();
     let bound_pack = pack.filter(|_| result.grounding.conflicting.is_empty());
     let observed = |field: &str, pattern, any_source| {
         samples
@@ -866,11 +869,33 @@ fn finish(
                 kinds.contains(&(pattern, true)) || any_source && kinds.contains(&(pattern, false))
             })
     };
-    let report = if result.interpretation.path == "check" {
-        language::validate::validate_with_pattern_samples(pipeline, query, Some(&observed))
-    } else {
-        language::validate::validate(pipeline, query)
+    let mapped = |name: &str| {
+        bound_pack.is_some_and(|pack| {
+            mapped_fields
+                .get_or_init(|| {
+                    pack.data
+                        .fields
+                        .iter()
+                        .filter_map(|field| {
+                            let path = field["path"].as_str()?;
+                            let tag = field["is_tag"] == true || path.starts_with('#');
+                            Some((environment::canonical_field_path(path, tag), tag))
+                        })
+                        .collect::<HashSet<_>>()
+                })
+                .contains(&environment::measured_field_identity(name))
+        })
     };
+    let report = language::validate::validate_with_evidence(
+        pipeline,
+        query,
+        if result.interpretation.path == "check" {
+            Some(&observed)
+        } else {
+            None
+        },
+        Some(&mapped),
+    );
     result.validation.status = report.status.clone();
     result.diagnostics = report.diagnostics;
     let capability_evidence = evidence.and_then(|e| e.capabilities).filter(|e| {
@@ -980,7 +1005,14 @@ fn finish(
         });
     }
     for (field, diagnostic) in dropped {
-        if !report.dropped.contains(&field) {
+        if !report.dropped.contains(&field)
+            && !diagnostic.span.as_ref().is_some_and(|span| {
+                report
+                    .option_reads
+                    .get(&(span.start, span.end))
+                    .is_some_and(|fields| fields.contains(&field))
+            })
+        {
             result.diagnostics.push(diagnostic);
         }
     }

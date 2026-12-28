@@ -494,7 +494,7 @@ fn function_call(name: &str, args: &[Argument], depth: usize) -> Result<Call> {
             format!("Function '{name}' is not in the bundled coverage profile."),
         ));
     };
-    let args = args
+    let mut args: Vec<Arg> = args
         .iter()
         .map(|a| {
             Ok(Arg {
@@ -503,6 +503,35 @@ fn function_call(name: &str, args: &[Argument], depth: usize) -> Result<Call> {
             })
         })
         .collect::<Result<_>>()?;
+    let unnamed_count = args.iter().filter(|arg| arg.name.is_none()).count();
+    if unnamed_count > 1 && f.unnamed_list().is_some() {
+        // Older plans could supply multiple resources and all-unnamed projections.
+        if f.name != "readFile" && !(f.name == "select" && unnamed_count == args.len()) {
+            let mut call = Call::new(f.name, args);
+            let query = call.render();
+            call.end = query.len();
+            return Err(Diagnostic::error(
+                "CQL_ARGUMENT_COUNT",
+                super::advice::unnamed_arguments(f, &query, &call, true),
+            ));
+        }
+        let mut values = Vec::with_capacity(unnamed_count);
+        let mut named = Vec::new();
+        for arg in args {
+            match arg {
+                arg @ Arg { name: Some(_), .. } => named.push(arg),
+                Arg {
+                    value: Value::Array(items),
+                    ..
+                } if f.name == "readFile" => {
+                    values.extend(items);
+                }
+                Arg { value, .. } => values.push(value),
+            }
+        }
+        args = vec![unnamed(Value::Array(values))];
+        args.extend(named);
+    }
     Ok(Call::new(f.name, args))
 }
 fn count(field: &Option<String>, distinct: bool, alias: &str) -> Call {

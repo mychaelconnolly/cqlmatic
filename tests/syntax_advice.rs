@@ -363,28 +363,7 @@ const CHECKED: &[Row] = &[
         "only condition can stand",
         "if(a > 5, then=\"x\", else=\"y\")",
     ),
-    (
-        "top(user, 10)",
-        "only field can stand",
-        "top(user, limit=10)",
-    ),
-    (
-        "sort(_count, desc)",
-        "only field can stand",
-        "sort(_count, order=desc)",
-    ),
-    (
-        "sort(a, b, desc)",
-        "only field can stand",
-        "sort([a, b], order=desc)",
-    ),
     ("rename(a, b)", "only field can stand", "rename(a, as=b)"),
-    ("drop(a, b)", "only fields can stand", "drop([a, b])"),
-    (
-        "concat(a, b, as=c)",
-        "only field can stand",
-        "concat([a, b], as=c)",
-    ),
     (
         "groupBy(a, b, count())",
         "only field can stand",
@@ -715,10 +694,10 @@ fn one_message_covers_all_the_unnamed_arguments_of_a_call() {
     let counted = result.diagnostics.iter();
     let counted = counted.filter(|diagnostic| diagnostic.code == "CQL_ARGUMENT_COUNT");
     assert_eq!(counted.count(), 1, "{:?}", result.diagnostics);
-    let message = first_error("groupBy(a, b, function=[\n count()])").message;
+    let message = first_error("groupBy(a, limit=5, b)").message;
     assert_eq!(
         message,
-        "In groupBy(), only field can stand without a name. Write several as one list, as in groupBy([a, b])."
+        "In groupBy(), only field can stand without a name. Write groupBy([a, b], limit=5)."
     );
     // default() gets its two arguments in either order, so the message cannot tell which is which.
     let message = first_error("default(a, b)").message;

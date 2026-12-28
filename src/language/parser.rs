@@ -1,6 +1,6 @@
 //! Context-sensitive recursive descent: filters deliberately give OR higher precedence.
 use super::ast::*;
-use crate::catalog::ArgumentRole;
+use crate::catalog::{self, ArgumentRole};
 use crate::contracts::{Diagnostic, MAX_DEPTH, MAX_NODES, MAX_QUERY_UTF16};
 use std::ops::Range;
 
@@ -511,6 +511,7 @@ enum ExpressionContext {
     Field,
     /// A position that takes a field name and no calculation.
     Name,
+    ListField,
     Value,
     Compared,
     Aggregate,
@@ -1242,6 +1243,7 @@ impl Parser<'_> {
                 start,
                 end: self.pos,
                 field_binding: None,
+                plain_fields: None,
             }));
         }
         self.rewind(start);
@@ -2113,8 +2115,11 @@ impl Parser<'_> {
             p.pos += 1;
             let mut args = Vec::new();
             let mut positional = 0;
+            let spec = catalog::function(&name);
+            let list = spec.and_then(catalog::Function::unnamed_list);
+            let mut field_items = Vec::new();
+            let mut plain_fields = None;
             if !p.eat(")") {
-                let spec = crate::catalog::function(&name);
                 loop {
                     p.space();
                     let before = p.pos;
@@ -2142,7 +2147,7 @@ impl Parser<'_> {
                             spec.positional
                                 .get(positional)
                                 .copied()
-                                .or_else(|| (spec.name == "select").then_some("fields"))
+                                .or_else(|| list.map(|(name, _)| name))
                         })
                     });
                     let context = spec.map_or(ExpressionContext::Value, |spec| match parameter {
@@ -2158,6 +2163,9 @@ impl Parser<'_> {
                         Some(arg) if spec.argument_kind(arg) == Some("g") => {
                             ExpressionContext::Aggregate
                         }
+                        Some(arg) if matches!(list, Some((name, "F" | "A")) if name == arg) => {
+                            ExpressionContext::ListField
+                        }
                         Some(arg) => match spec.argument_role(arg) {
                             ArgumentRole::Value => ExpressionContext::Text,
                             ArgumentRole::Expression => ExpressionContext::Field,
@@ -2165,7 +2173,21 @@ impl Parser<'_> {
                         },
                         None => ExpressionContext::Value,
                     });
+                    p.space();
                     let value_start = p.pos;
+                    let unnamed = argname.is_none();
+                    if unnamed
+                        && parentheses == 0
+                        && matches!(list, Some((_, "g")))
+                        && let Some(named) = p.aggregate_alias()?
+                    {
+                        let message = format!(
+                            "An output name before ':=' works only in a bracketed list. Write {}, or put brackets around the whole list.",
+                            named.render()
+                        );
+                        p.pos = value_start;
+                        return p.fail(&message, false);
+                    }
                     let mut value = if parameter == Some("format")
                         && let Some(format) = p.bare_format()
                     {
@@ -2213,10 +2235,47 @@ impl Parser<'_> {
                     ) {
                         p.mark_compared_string(&value, value_start);
                     }
+                    if matches!(context, ExpressionContext::ListField) {
+                        p.join_signed_field_number(value_start, &mut value);
+                    }
+                    if unnamed && matches!(context, ExpressionContext::ListField) {
+                        let token = match &value {
+                            Value::Word(text) | Value::Number(text) => Some(text.as_str()),
+                            Value::Bool(true) => Some("true"),
+                            Value::Bool(false) => Some("false"),
+                            _ => None,
+                        };
+                        let text = p.input[value_start..p.pos].trim_end_matches(query_space);
+                        let item = if let Some(token) = token.filter(|_| !text.starts_with('?')) {
+                            let end = if text.starts_with(token) {
+                                token.len()
+                            } else {
+                                text.len()
+                            };
+                            PlainField::Bare(value_start..value_start + end)
+                        } else if matches!(value, Value::String(_)) {
+                            let start = p.probe(value_start, |p| {
+                                while p.eat("(") {}
+                                p.pos
+                            });
+                            p.strings
+                                .last()
+                                .filter(|quoted| quoted.range.start == start)
+                                .map_or(PlainField::Other, |quoted| {
+                                    PlainField::Quoted(quoted.range.clone())
+                                })
+                        } else {
+                            PlainField::Other
+                        };
+                        field_items.push(item);
+                    }
+                    if matches!(context, ExpressionContext::ListField) {
+                        normalize_list_field(&mut value);
+                    }
                     for _ in 0..parentheses {
                         p.expect(")")?;
                     }
-                    positional += usize::from(argname.is_none());
+                    positional += usize::from(unnamed);
                     args.push(Arg {
                         name: argname,
                         value,
@@ -2227,11 +2286,27 @@ impl Parser<'_> {
                     p.expect(",")?;
                 }
             }
-            if name.eq_ignore_ascii_case("select") && args.len() > 1 && positional == args.len() {
-                args = vec![Arg {
-                    name: None,
-                    value: Value::Array(args.into_iter().map(|arg| arg.value).collect()),
-                }];
+            if positional > 1
+                && let Some((_, kind)) = list
+                && args[..positional]
+                    .iter()
+                    .all(|arg| arg.name.is_none() && plain_list_item(&arg.value, kind))
+            {
+                if matches!(kind, "F" | "A") {
+                    plain_fields = Some(Box::new(PlainFields {
+                        items: field_items,
+                        named_count: args.len() - positional,
+                    }));
+                }
+                let items = args.drain(..positional).map(|arg| arg.value).collect();
+                let value = Value::Array(items);
+                p.nested(|p| {
+                    if p.depth + value_depth(&value) > MAX_DEPTH {
+                        return p.fail("CQL nesting or node budget exceeded.", true);
+                    }
+                    Ok(())
+                })?;
+                args.insert(0, Arg { name: None, value });
             }
             p.last_call = start..p.pos;
             Ok(Call {
@@ -2240,6 +2315,7 @@ impl Parser<'_> {
                 start,
                 end: p.pos,
                 field_binding: None,
+                plain_fields,
             })
         })
     }
@@ -2404,6 +2480,12 @@ impl Parser<'_> {
         Ok(attributes)
     }
     fn aggregate_list_item(&mut self) -> Result<Value> {
+        match self.aggregate_alias()? {
+            Some(alias) => Ok(alias),
+            None => self.expression(0),
+        }
+    }
+    fn aggregate_alias(&mut self) -> Result<Option<Value>> {
         self.space();
         let start = self.pos;
         if let Ok(alias) = self.identifier()
@@ -2419,7 +2501,7 @@ impl Parser<'_> {
                     name: Some("as".into()),
                     value: Value::String(alias),
                 });
-                return Ok(Value::Call(call));
+                return Ok(Some(Value::Call(call)));
             }
             self.space();
             return self.fail(
@@ -2428,7 +2510,7 @@ impl Parser<'_> {
             );
         }
         self.rewind(start);
-        self.expression(0)
+        Ok(None)
     }
     fn mark_compared_string(&mut self, value: &Value, start: usize) {
         if matches!(value, Value::String(_))
@@ -2443,6 +2525,23 @@ impl Parser<'_> {
     fn expression_in_context(&mut self, min: u8, context: ExpressionContext) -> Result<Value> {
         self.expression_with_word_negation(min, context)
             .map(|(value, _)| value)
+    }
+    fn join_signed_field_number(&mut self, start: usize, value: &mut Value) {
+        if let Value::Unary { op, value: operand } = &*value
+            && op == "-"
+            && let Value::Number(number) = operand.as_ref()
+        {
+            let start = self.probe(start, |p| {
+                while p.eat("(") {}
+                p.pos
+            });
+            if self.input[start..self.pos]
+                .strip_prefix('-')
+                .is_some_and(|text| text.starts_with(number))
+            {
+                *value = Value::Number(format!("-{number}"));
+            }
+        }
     }
     fn expression_not(&mut self) -> bool {
         let start = self.pos;
@@ -2470,6 +2569,7 @@ impl Parser<'_> {
             ExpressionContext::Aggregate | ExpressionContext::InlineCondition => {
                 ExpressionContext::Value
             }
+            ExpressionContext::ListField => ExpressionContext::Name,
             _ => context,
         };
         self.nested(|p| {
@@ -2531,7 +2631,7 @@ impl Parser<'_> {
             } else if p.rest().starts_with('+') {
                 p.positive_atom(context)?
             } else if p.eat("(") {
-                let paren_context = if matches!(context, ExpressionContext::InlineCondition) {
+                let paren_context = if matches!(context, ExpressionContext::InlineCondition | ExpressionContext::ListField) {
                     context
                 } else {
                     inner_context
@@ -2544,11 +2644,17 @@ impl Parser<'_> {
                 let mut xs = Vec::new();
                 if !p.eat("]") {
                     loop {
-                        xs.push(if matches!(context, ExpressionContext::Aggregate) {
+                        let start = p.pos;
+                        let mut item = if matches!(context, ExpressionContext::Aggregate) {
                             p.aggregate_list_item()?
                         } else {
                             p.expression_in_context(0, inner_context)?
-                        });
+                        };
+                        if matches!(context, ExpressionContext::ListField) {
+                            p.join_signed_field_number(start, &mut item);
+                            normalize_list_field(&mut item);
+                        }
+                        xs.push(item);
                         if p.eat("]") {
                             break;
                         }
@@ -2635,6 +2741,7 @@ impl Parser<'_> {
                     context,
                     ExpressionContext::Field
                         | ExpressionContext::Name
+                        | ExpressionContext::ListField
                         | ExpressionContext::Value
                 ) && word.contains('%')
                 {
@@ -2652,7 +2759,7 @@ impl Parser<'_> {
                     p.advise_modulo_name(
                         before,
                         &word,
-                        !matches!(context, ExpressionContext::Name),
+                        !matches!(context, ExpressionContext::Name | ExpressionContext::ListField),
                     );
                 }
                 if matches!(context, ExpressionContext::Aggregate) && p.eat(":=") {
@@ -2739,6 +2846,24 @@ impl Parser<'_> {
             Ok((left, word_negation))
         })
     }
+}
+
+fn plain_list_item(value: &Value, kind: &str) -> bool {
+    match kind {
+        "F" | "A" => matches!(
+            value,
+            Value::Word(_) | Value::String(_) | Value::Parameter(_)
+        ),
+        _ => !matches!(value, Value::Array(_)),
+    }
+}
+
+fn normalize_list_field(value: &mut Value) {
+    *value = match value {
+        Value::Number(number) => Value::Word(std::mem::take(number)),
+        Value::Bool(value) => Value::Word(value.to_string()),
+        _ => return,
+    };
 }
 
 fn coerce_quoted_number(value: &mut Value) {
