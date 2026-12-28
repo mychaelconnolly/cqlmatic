@@ -1126,7 +1126,7 @@ fn a_plus_sign_in_an_interval_endpoint_is_refused_and_not_read_as_a_field() {
 }
 
 #[test]
-fn signed_numbers_are_read_like_unsigned_numbers() {
+fn signed_numeric_arguments_keep_their_values() {
     for query in [
         r#"x := formatTime("%Y", field=+1400000000000, unit=milliseconds)"#,
         "bitfield:extractFlags(field=a, output=[[+0,b]])",
@@ -1134,6 +1134,15 @@ fn signed_numbers_are_read_like_unsigned_numbers() {
         ready(query);
     }
     let result = check("x := +5 | groupBy(x)");
+    assert_eq!(result.outcome, Outcome::NeedsFix);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNARY_PLUS"),
+        "{result:?}"
+    );
+    let result = check("x := 5 | groupBy(x)");
     assert_eq!(result.grounding.basis["*:*:x"], "query-produced");
     ready("x := math:mod(a, divisor=+2)");
 }

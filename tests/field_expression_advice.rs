@@ -370,10 +370,15 @@ fn a_date_compared_with_the_timestamp_becomes_epoch_milliseconds() {
         "CQL_TIMESTAMP_SECONDS",
     );
     assert!(message.ends_with("For 2026-01-01 in UTC, write 1767225600000."));
+    let message = expect(
+        "test(@timestamp > 2026-1-1)",
+        Outcome::NeedsFix,
+        "CQL_FIELD_LITERAL",
+    );
+    assert!(message.contains("epoch milliseconds"));
     for query in [
         r#"@timestamp := formatTime("%F", field=@timestamp) | test(@timestamp > "2026-01-01")"#,
         r#"test(created > "2026-01-01T10:00:00Z")"#,
-        "test(@timestamp > 2026-1-1)",
     ] {
         quiet(query, "CQL_TIMESTAMP_SECONDS");
     }
