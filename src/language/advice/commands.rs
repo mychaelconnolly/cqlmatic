@@ -50,6 +50,7 @@ pub(in crate::language) fn message(
         advice.forms[0] = sort("sort", body, bucketed, None, "max");
     }
     match_count_name(&mut advice, source, &query[range.end..]);
+    keep_rounded_name(&mut advice, source, &query[range.end..]);
     if let Some(form) = advice.forms[0].as_deref()
         && source.split_whitespace().next().is_some_and(|word| {
             word.eq_ignore_ascii_case("having") || word.eq_ignore_ascii_case("where")
@@ -383,15 +384,10 @@ fn suggestion(source: &str, after_pipe: bool, bucketed: bool) -> Option<Suggesti
         "bin" | "bucket" if after_pipe => {
             let (input, span) = bin_arguments(&arguments)?;
             if event_time_name(input) {
-                let source = if input.eq_ignore_ascii_case("_time") {
-                    "@timestamp"
-                } else {
-                    input
-                };
                 let own = plan::duration_millis(span)
                     .filter(|millis| *millis > 0)
-                    .map(|millis| format!("{input} := {source} - {source} % {millis}"));
-                let why = "Round epoch milliseconds down to a fixed boundary for timestamps at or after the epoch. This keeps every event.";
+                    .map(|millis| format!("@timestamp := @timestamp - @timestamp % {millis}"));
+                let why = "Round the event time down to the start of its interval. This keeps every event.";
                 return Some(Suggestion {
                     why,
                     intro: [why, why],
@@ -808,6 +804,29 @@ fn match_count_name(advice: &mut Suggestion, source: &str, suffix: &str) {
     }
 }
 
+/// Borrowed steps after `bin` are rewritten to read @timestamp. A step that is CQL already keeps the name from `bin`.
+fn keep_rounded_name(advice: &mut Suggestion, source: &str, suffix: &str) {
+    let (command, body) = command_parts(source);
+    if !["bin", "bucket"]
+        .iter()
+        .any(|name| command.eq_ignore_ascii_case(name))
+    {
+        return;
+    }
+    if let Some(form) = &mut advice.forms[0]
+        && let Some((input, _)) = bin_arguments(&words(body))
+        && input != "@timestamp"
+        && suffix.split('|').any(|step| {
+            suggestion(step.trim(), true, false).is_none()
+                && step
+                    .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                    .any(|word| word == input)
+        })
+    {
+        form.push_str(&format!(" | {input} := @timestamp"));
+    }
+}
+
 fn follows_bucket(query: &str, ranges: &[Range<usize>], index: usize) -> bool {
     index
         .checked_sub(1)
@@ -1196,6 +1215,7 @@ fn repair(query: &str, ranges: &[Range<usize>]) -> Option<Vec<RepairedStep>> {
         } else {
             add_initial_search(&mut advice, source, &query[..range.start]);
             match_count_name(&mut advice, source, &query[range.end..]);
+            keep_rounded_name(&mut advice, source, &query[range.end..]);
             let mut forms: Vec<_> = advice
                 .forms
                 .into_iter()

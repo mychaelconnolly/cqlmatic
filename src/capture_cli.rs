@@ -400,7 +400,7 @@ fn silent_cap(diagnostic: &Diagnostic) -> bool {
         && !app::is_accepted_blocking(diagnostic)
         && (diagnostic.code == "CQL_DEFAULT_ROW_LIMIT"
             || diagnostic.code == "CQL_GROUPBY_LIMIT"
-                && diagnostic.message == validate::GROUPBY_DEFAULT_LIMIT)
+                && diagnostic.message != validate::GROUPBY_MAX_LIMIT)
 }
 
 fn note(analysis: &Analysis, inspect: Option<&str>) -> Option<String> {

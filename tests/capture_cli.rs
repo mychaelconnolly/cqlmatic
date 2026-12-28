@@ -3241,9 +3241,20 @@ fn guard_answers_each_client_and_call_shape_before_the_search() {
                     cqlmatic::language::validate::GROUPBY_DEFAULT_LIMIT
                 )
             );
+            let capped = note(dir.ask(
+                client,
+                gateway,
+                "third-party",
+                "#type=synthetic | groupBy([alpha_field], limit=50) | sort(_count, limit=50)",
+            ));
+            assert!(
+                capped.starts_with(&format!(
+                    "{NOTE_HEADING}\n- CQL_GROUPBY_LIMIT at line 1, column 19: groupBy(limit=50) keeps at most 50 groups, not the largest ones,"
+                )),
+                "{capped}"
+            );
             for informational_only in [
                 "#type=synthetic | head(5)",
-                "#type=synthetic | groupBy([alpha_field], limit=50)",
                 "#type=synthetic | groupBy([alpha_field], limit=max)",
                 "#type=synthetic | x := \"v\" | series(x, memlimit=\"1kb\") | count()",
             ] {

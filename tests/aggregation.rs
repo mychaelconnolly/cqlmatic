@@ -165,7 +165,7 @@ fn group_by_limit_is_informational_for_every_limit() {
         ),
         (
             "groupBy([user], function=count(), limit=100)",
-            "groupBy can discard groups",
+            "groupBy(limit=100) keeps at most 100 groups, not the largest ones, and drops the rest without a warning. Use limit=max.",
         ),
     ] {
         let result = check(query, false);

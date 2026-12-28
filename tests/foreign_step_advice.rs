@@ -822,13 +822,13 @@ fn supported_foreign_forms_fit_their_whole_query() {
             "kind=sample | ",
             "bin _time span=5m",
             "",
-            "_time := @timestamp - @timestamp % 300000",
+            "@timestamp := @timestamp - @timestamp % 300000",
         ),
         (
             "kind=sample | ",
             "bin span=5m _time",
             "",
-            "_time := @timestamp - @timestamp % 300000",
+            "@timestamp := @timestamp - @timestamp % 300000",
         ),
         (
             "kind=sample | ",
@@ -1325,6 +1325,40 @@ fn adjacent_sort_limits_and_time_groups_share_a_single_step() {
         ),
         "bucket(span=20m, field=[rack], function=count(), limit=500)"
     );
+}
+
+#[test]
+fn steps_after_a_rounded_time_read_the_rounded_value() {
+    for (rounding, reading, form) in [
+        (
+            "bin _time span=5m",
+            "table _time, rack",
+            "table([@timestamp, rack], limit=max)",
+        ),
+        (
+            "bin span=5m _time",
+            "sort - _time",
+            "sort(@timestamp, order=desc, limit=10000)",
+        ),
+        (
+            "bin timestamp span=5m",
+            "fields timestamp, rack",
+            "select([@timestamp, rack])",
+        ),
+        (
+            "bin TimeGenerated span=5m",
+            "eval seen = TimeGenerated",
+            "seen := @timestamp",
+        ),
+    ] {
+        let (forms, repaired) =
+            repair_pipeline("#type=alpha | ", &[rounding.into(), reading.into()]);
+        assert_eq!(
+            forms,
+            ["@timestamp := @timestamp - @timestamp % 300000", form],
+            "{repaired}"
+        );
+    }
 }
 
 #[test]
