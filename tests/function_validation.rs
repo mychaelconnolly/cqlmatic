@@ -1267,7 +1267,7 @@ fn an_interval_endpoint_in_epoch_seconds_is_reported() {
 
 #[test]
 fn top_rest_accepts_boolean_spellings_as_labels() {
-    for value in ["true", r#""true""#, "others"] {
+    for value in ["true", r#""true""#, "others", r#""other values""#] {
         ready(&format!("top(user,rest={value})"));
     }
     for value in ["false", r#""false""#] {
