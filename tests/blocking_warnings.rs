@@ -190,6 +190,7 @@ fn network_and_regex_text_warn_unless_the_map_observed_that_form() {
             "cmd=/^powershell/",
         ),
         (r#"in(FileName, values=["/^cmd/i"])"#, "FileName=/^cmd/i"),
+        (r#"in(FileName, values="/^cmd/i")"#, "FileName=/^cmd/i"),
         // The other values of a list stay in the suggested form.
         (
             r#"in(FileName, values=["a.exe", "/^cmd/i", "b*"])"#,

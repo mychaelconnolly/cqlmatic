@@ -4424,9 +4424,10 @@ impl Checker<'_> {
             && spec.name == "in"
             && !args.values().any(|value| has_parameter(value))
             && let Some(name) = args.get("field").and_then(|value| value.text())
-            && let Some(Value::Array(values)) = args.get("values")
+            && let Some(values) = args.get("values")
         {
-            let values: Vec<_> = values.iter().filter_map(Value::string_value).collect();
+            let values = values.items().iter().filter_map(Value::string_value);
+            let values: Vec<_> = values.collect();
             let ignore_case =
                 args.get("ignoreCase").and_then(|value| value.boolean()) == Some(true);
             self.check_text_patterns(name, &values, negated, ignore_case, Some(c), None);

@@ -1,0 +1,1 @@
+- `in()` with one quoted regex or network and no brackets, such as `in(FileName, values="/^cmd/i")`, now gets `CQL_PATTERN_AS_TEXT` like the same value in a list. The search compares the text, so it finds nothing.
