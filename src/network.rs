@@ -845,6 +845,15 @@ impl FalconClient {
         limit: u32,
         deadline: Instant,
     ) -> Result<Value, Diagnostic> {
+        self.parser_page(offset, limit, false, deadline)
+    }
+    pub fn parser_page(
+        &mut self,
+        offset: u32,
+        limit: u32,
+        pending_updates: bool,
+        deadline: Instant,
+    ) -> Result<Value, Diagnostic> {
         if limit == 0 || limit > 100 || offset > 9999 {
             return Err(Diagnostic::error(
                 "PARSER_BUDGET",
@@ -856,6 +865,10 @@ impl FalconClient {
             .append_pair("limit", &limit.to_string())
             .append_pair("offset", &offset.to_string())
             .append_pair("repository", "parsers-repository");
+        if pending_updates {
+            url.query_pairs_mut()
+                .append_pair("update_available", "true");
+        }
         self.request(Method::GET, url, None, deadline, true)
     }
     pub fn parser(
@@ -1904,6 +1917,53 @@ mod tests {
             bodies
                 .iter()
                 .all(|body| body.get("extraLogFields").is_none())
+        );
+    }
+
+    #[test]
+    fn parser_list_filters_only_the_pending_update_request() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                requests.push(line);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .unwrap();
+            }
+            requests
+        });
+        let mut client =
+            FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(10));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        client.token = Some(("synthetic-token".into(), deadline));
+        client.list_parsers(0, 100, deadline).unwrap();
+        client.parser_page(100, 100, true, deadline).unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests,
+            [
+                "GET /ngsiem-content/queries/parsers/v1?limit=100&offset=0&repository=parsers-repository HTTP/1.1\r\n",
+                "GET /ngsiem-content/queries/parsers/v1?limit=100&offset=100&repository=parsers-repository&update_available=true HTTP/1.1\r\n",
+            ]
         );
     }
 
