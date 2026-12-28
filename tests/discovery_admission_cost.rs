@@ -1552,6 +1552,123 @@ fn value_fields_reuse_complete_kind_evidence_over_the_same_window() {
     let direct = Source::live(&["#type"]).a(&[("#type", 100)]);
     assert_eq!(searches(&both, &World::of(&[("pinned", direct)])), 5);
 }
+
+/// A search that runs later can see an event the earlier ones did not.
+#[test]
+fn values_that_arrive_after_the_count_are_left_out_without_failing_the_run() {
+    let r = short(request(&["synthetic"], json!({"value_fields":["user"]})));
+    // `user` is either missing from the field listing, or listed and then counted as absent.
+    for listing in [&["host"][..], &["host", "user"]] {
+        let source = Source::live(listing).w(&[("host", 100)]);
+        let late = source.clone().values("user", &[("late", 1)]);
+        let (before, expected, quiet) = witness(&r, &World::of(&[("synthetic", source)]));
+        let (after, pack, report) = witness(&r, &World::of(&[("synthetic", late)]));
+        assert_eq!(kinds(&after), kinds(&before));
+        assert_eq!(pack.data.fields, expected.data.fields);
+        assert!(pack.data.values.is_empty());
+        let notices = |report: &discovery::DiscoverReport| {
+            report
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "DISCOVERY_VALUES_NOT_APPLIED" && d.message.contains("user"))
+                .count()
+        };
+        assert_eq!((notices(&quiet), notices(&report)), (0, 1), "{listing:?}");
+    }
+}
+/// Runs the relay as an agent does, one answer at a time, and returns its last reply. The runs in
+/// one folder share a map.
+fn relay(dir: &Temp, name: &str, r: &DiscoverRequest, world: &World) -> mcp::StepOutput {
+    let [state, receipt] =
+        ["state", "receipt"].map(|kind| dir.path(&format!("{name}-{kind}.json")));
+    let mut step = mcp::init(r.clone(), &state, &dir.path("pack.json"), &receipt).unwrap();
+    while step.status == "needs-probes" {
+        let wire = step.probes[0].clone();
+        let file = answer_file(dir, json!(world.rows(r, &wire_probe(&wire))));
+        let id = wire["probe_id"].as_str().unwrap().to_string();
+        step = mcp::step(&state, &[(id, file)]).unwrap();
+    }
+    step
+}
+/// One source can be finished while another still needs searches. A warning about the finished
+/// one must not end the run.
+#[test]
+fn a_warning_does_not_end_a_run_that_needs_more_searches() {
+    let ready = Source::live(&["host"]).w(&[("host", 100)]);
+    let late = ready.clone().values("user", &[("late", 1)]);
+    let mut wide = ready.clone();
+    wide.sample = (0..4001).map(|n| format!("f{n:04}")).collect();
+    let targeted = |name: &str| json!({"source":{"repo":name},"fields":["host"]});
+    for (code, extra, first) in [
+        (
+            "DISCOVERY_LISTING_UNKNOWN",
+            json!({"partial_listing":true,"population_fields":[targeted("one"),targeted("two")]}),
+            &ready,
+        ),
+        (
+            "DISCOVERY_PARTIAL_LISTING",
+            json!({"partial_listing":true,"max_population_fields_per_source":20}),
+            &wide,
+        ),
+        (
+            "DISCOVERY_VALUES_NOT_APPLIED",
+            json!({"value_fields":["user","host"]}),
+            &late,
+        ),
+        (
+            "DISCOVERY_VALUES_NOT_APPLIED",
+            json!({"value_fields":["host","user"]}),
+            &late,
+        ),
+    ] {
+        let r = short(request(&["one", "two"], extra));
+        let world = World::of(&[("one", first.clone()), ("two", ready.clone())]);
+        let dir = Temp::new();
+        let step = relay(&dir, "run", &r, &world);
+        assert_eq!(step.status, "complete", "{code}: {:?}", step.diagnostics);
+        assert!(step.diagnostics.iter().any(|d| d.code == code), "{code}");
+        let pack = storage::read_pack(&dir.path("pack.json")).unwrap();
+        assert_eq!(pack.data.sources.len(), 2, "{code}");
+    }
+}
+/// The later count decides whether the field was seen. A value the other run found stays.
+#[test]
+fn two_runs_leave_the_same_field_and_values_in_either_order() {
+    let source = |listed: &[&str], users| {
+        Source::live(listed)
+            .full(strings(listed))
+            .w(&[("host", 100), ("user", users)])
+    };
+    let seen = source(&["host", "user"], 50).values("user", &[("word", 50)]);
+    let seen = World::of(&[("one", seen)]);
+    let gone = World::of(&[("one", source(&["host"], 0))]);
+    let extra = json!({"value_fields":["user"],
+        "population_fields":[{"source":{"repo":"one"},"fields":["host","user"]}]});
+    let later = short(request(&["one"], extra));
+    let mut earlier = later.clone();
+    earlier.start = "2026-01-01T00:00:00Z".into();
+    earlier.end = "2026-01-01T00:15:00Z".into();
+    let user = |order: [(&str, &DiscoverRequest, &World); 2]| {
+        let dir = Temp::new();
+        for (name, r, world) in order {
+            assert_eq!(relay(&dir, name, r, world).status, "complete");
+        }
+        let data = storage::read_pack(&dir.path("pack.json")).unwrap().data;
+        let user = data.fields.iter().find(|f| f["path"] == "user").unwrap();
+        let values = data.values.iter().filter(|v| v["field_id"] == user["id"]);
+        let values: Vec<_> = values.map(|v| v["value"].clone()).collect();
+        (
+            user["coverage"].clone(),
+            user["observation_window"].clone(),
+            values,
+        )
+    };
+    let (first, second) = (("earlier", &earlier, &seen), ("later", &later, &gone));
+    let (coverage, window, values) = user([first, second]);
+    assert_eq!(coverage["observed"], false);
+    assert_eq!(values, ["word"]);
+    assert_eq!(user([second, first]), (coverage, window, values));
+}
 fn wire_probe(wire: &Value) -> Probe {
     let args = &wire["mcp"]["arguments"];
     Probe {

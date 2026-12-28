@@ -1089,6 +1089,60 @@ fn native_full_then_native_sources_only_census_retains_complete_listing_and_done
 }
 
 #[test]
+fn relay_keeping_a_map_measurement_can_promote_and_start_the_next_inventory_run() {
+    let ws = Workspace::new("relay-keeps-measurement");
+    ws.confirm_full_selected();
+    let old = unproven_pack_with_measured_field(3, 4, "user");
+    ws.import_plain_pack("initial.json", &old);
+
+    let earlier = ws.finish_relay_full(1, 2, &["user", "earlier_only"]);
+    let relay = &earlier["action"]["relay"];
+    let warning = relay["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "FIELD_MEASUREMENT_NOT_APPLIED")
+        .unwrap();
+    let poll = ws.call(json!({
+        "kind":"discovery-step","run_index":earlier["action"]["run_index"],"answers":[]
+    }));
+    assert!(
+        poll["action"]["relay"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .contains(warning)
+    );
+    let saved = read_json(&ws.state());
+    let active: Pack =
+        serde_json::from_slice(&fs::read(saved["active_pack"]["path"].as_str().unwrap()).unwrap())
+            .unwrap();
+    assert!(active.data.fields.contains(&old.data.fields[0]));
+    assert!(
+        active
+            .data
+            .fields
+            .iter()
+            .any(|f| f["path"] == "earlier_only")
+    );
+
+    let later = ws.finish_relay_full(5, 6, &["user", "earlier_only"]);
+    assert_eq!(later["action"]["relay"]["status"], "complete");
+    let saved = read_json(&ws.state());
+    let active: Pack =
+        serde_json::from_slice(&fs::read(saved["active_pack"]["path"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let user = active
+        .data
+        .fields
+        .iter()
+        .find(|f| f["path"] == "user")
+        .unwrap();
+    assert_eq!(user["coverage"]["rate"], 1.0);
+    assert_eq!(saved["discovery_runs"][0]["status"], "complete");
+    assert_eq!(saved["discovery_runs"][1]["status"], "complete");
+}
+
+#[test]
 fn completed_relay_then_native_sources_only_import_preserves_full_proof() {
     let ws = Workspace::new("relay-then-native-census");
     ws.confirm_full_selected();

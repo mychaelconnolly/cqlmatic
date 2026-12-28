@@ -100,6 +100,15 @@ fn wide_batch(dir: &Path, state: &Path, mut progress: StepOutput) -> StepOutput 
     progress
 }
 fn answer_batch(dir: &Path, state: &Path, progress: &StepOutput) -> StepOutput {
+    answer_batch_with(dir, state, progress, |_, _| {})
+}
+/// Answers a batch from the fixtures after `edit` has changed the answer to each probe kind.
+fn answer_batch_with(
+    dir: &Path,
+    state: &Path,
+    progress: &StepOutput,
+    edit: impl Fn(&str, &mut Value),
+) -> StepOutput {
     let answers = progress
         .probes
         .iter()
@@ -108,8 +117,10 @@ fn answer_batch(dir: &Path, state: &Path, progress: &StepOutput) -> StepOutput {
             assert_eq!(probe["mcp"]["tool"], "falcon_search_ngsiem");
             let id = probe["probe_id"].as_str().unwrap();
             let kind = probe["kind"].as_str().unwrap();
+            let mut answer = serde_json::from_str(fixture(kind, probe["field"].as_str())).unwrap();
+            edit(kind, &mut answer);
             let path = dir.join(format!("answer-{i}.json"));
-            fs::write(&path, fixture(kind, probe["field"].as_str())).unwrap();
+            fs::write(&path, serde_json::to_vec(&answer).unwrap()).unwrap();
             (id.to_string(), path)
         })
         .collect::<Vec<_>>();
@@ -250,12 +261,22 @@ fn source_only_activation_recovers_an_undated_negative_only_after_its_snapshot()
             assert!(receipt.exists());
         } else {
             assert_eq!(output.status, "complete");
+            let warning = output
+                .diagnostics
+                .iter()
+                .find(|d| d.code == "SOURCE_MEASUREMENT_NOT_APPLIED")
+                .unwrap();
+            assert!(warning.message.contains("Map window: undated"));
             assert!(
-                output
-                    .diagnostics
+                warning
+                    .message
+                    .contains(&format!("Run window: {start}/{end}"))
+            );
+            let poll = mcp::step(&state, &[]).unwrap();
+            assert!(
+                poll.diagnostics
                     .iter()
-                    .any(|d| d.code == "SOURCE_MEASUREMENT_NOT_APPLIED"),
-                "{output:?}"
+                    .any(|d| d.code == warning.code && d.message == warning.message)
             );
             let retained = storage::read_pack(&pack).unwrap();
             assert_eq!(
@@ -265,6 +286,144 @@ fn source_only_activation_recovers_an_undated_negative_only_after_its_snapshot()
             assert!(receipt.exists());
         }
     }
+}
+
+#[test]
+fn held_field_measurements_complete_relay_and_one_shot_activation() {
+    for undated in [false, true] {
+        let dir = Temp::new();
+        let (state, pack, receipt) = paths(dir.path());
+        let mut later = request();
+        later.start = "2026-01-05T00:00:00Z".into();
+        later.end = "2026-01-05T01:00:00Z".into();
+        let mut step = mcp::init(later, &state, &pack, &receipt).unwrap();
+        while step.status == "needs-probes" {
+            step = answer_batch(dir.path(), &state, &step);
+        }
+        assert_eq!(step.status, "complete", "{step:?}");
+        let mut old = storage::read_pack(&pack).unwrap();
+        let user = old
+            .data
+            .fields
+            .iter_mut()
+            .find(|f| f["path"] == "user")
+            .unwrap();
+        user["coverage"]["rate"] = json!(0.9);
+        if undated {
+            user["observation_window"] = Value::Null;
+        }
+        let retained = user.clone();
+        old.content_digest = old.digest().unwrap();
+        storage::Writer::acquire(&pack)
+            .unwrap()
+            .commit(&old)
+            .unwrap();
+
+        let next_state = dir.path().join("next-state.json");
+        let next_receipt = dir.path().join("next-receipt.json");
+        let mut earlier = request();
+        earlier.value_fields.clear();
+        let mut step = mcp::init(earlier, &next_state, &pack, &next_receipt).unwrap();
+        while step.status == "needs-probes" {
+            step = answer_batch_with(dir.path(), &next_state, &step, |kind, answer| {
+                if undated && kind == "population" {
+                    answer["result"][0]["c0"] = json!("0");
+                }
+            });
+        }
+        assert_eq!(step.status, "complete", "{step:?}");
+        assert!(step.active_pack_updated);
+        let after = storage::read_pack(&pack).unwrap();
+        assert_ne!(after.content_digest, old.content_digest);
+        assert!(after.data.fields.contains(&retained));
+        let warning = step
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "FIELD_MEASUREMENT_NOT_APPLIED")
+            .unwrap();
+        assert_eq!(warning.message.contains("Only the map saw user."), undated);
+        let poll = mcp::step(&next_state, &[]).unwrap();
+        assert_eq!(poll.status, "complete");
+        assert!(
+            poll.diagnostics
+                .iter()
+                .any(|d| d.code == warning.code && d.message == warning.message)
+        );
+        let receipt: Value = serde_json::from_slice(&fs::read(next_receipt).unwrap()).unwrap();
+        assert!(
+            receipt["diagnostics"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(warning))
+        );
+
+        let saved = recorded(&next_state);
+        let mut backend = FakeApi {
+            answers: saved.answers,
+            starts: vec![],
+            active: None,
+            stops: 0,
+        };
+        let (candidate, mut report) = discovery::execute(&saved.request, &mut backend);
+        let one_shot_pack = dir.path().join("one-shot.json");
+        let writer = storage::Writer::acquire(&one_shot_pack).unwrap();
+        writer.commit(&old).unwrap();
+        let pred = sha256_hex(&fs::read(&one_shot_pack).unwrap());
+        let committed = mcp::apply_one_shot_merge(
+            &writer,
+            &one_shot_pack,
+            Some(&old),
+            Some(&pred),
+            &candidate.unwrap(),
+            false,
+            &mut report,
+        )
+        .unwrap_or_else(|| panic!("{:?}", report.diagnostics));
+        assert_eq!(report.status, "complete");
+        assert!(report.active_pack_updated);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == warning.code && d.message == warning.message)
+        );
+        assert!(committed.data.fields.contains(&retained));
+    }
+}
+
+#[test]
+fn values_from_a_late_event_are_left_out_and_reported_by_the_relay() {
+    let dir = Temp::new();
+    let (state, pack, receipt) = paths(dir.path());
+    let mut step = mcp::init(request(), &state, &pack, &receipt).unwrap();
+    while step.status == "needs-probes" {
+        // The count finds no `user`. The value search, which runs later, does.
+        step = answer_batch_with(dir.path(), &state, &step, |kind, answer| {
+            if kind == "population" {
+                answer["result"][0]["c0"] = json!("0");
+            }
+        });
+    }
+    assert_eq!(step.status, "complete", "{step:?}");
+    assert!(step.active_pack_updated);
+    for output in [step, mcp::step(&state, &[]).unwrap()] {
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "DISCOVERY_VALUES_NOT_APPLIED" && d.message.contains("user")),
+            "{output:?}"
+        );
+    }
+    let pack = storage::read_pack(&pack).unwrap();
+    let user = pack
+        .data
+        .fields
+        .iter()
+        .find(|f| f["path"] == "user")
+        .unwrap();
+    assert_eq!(user["coverage"]["observed"], false);
+    assert!(pack.data.values.iter().all(|v| v["field_id"] != user["id"]));
 }
 
 #[test]

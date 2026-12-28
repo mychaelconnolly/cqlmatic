@@ -2618,10 +2618,11 @@ pub fn run_native(path: &Path, backend: &mut impl SearchBackend) -> Result<StepO
             None => activate_no_change(&writer, &mut state, report),
         };
     }
+    // What stopped the run comes last, after warnings about sources that are finished.
     let diagnostic = report
         .diagnostics
         .into_iter()
-        .next()
+        .next_back()
         .unwrap_or_else(|| error("DISCOVERY_EVIDENCE", "Native discovery did not complete."));
     fail_state(&writer, &mut state, diagnostic)
 }

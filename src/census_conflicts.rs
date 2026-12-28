@@ -99,8 +99,8 @@ pub fn no_change_notice(skipped_count: usize) -> Diagnostic {
 
 /// Plan a merge of `candidate` into `old`, optionally skipping only recognized local selector
 /// restriction conflicts (such as a broader census selector against `event_family` or a distinct
-/// `sourcetype`). Corrupt packs, environment mismatches, timestamp regressions, broken references,
-/// invalid source statuses and non-selector merge conflicts remain strict errors.
+/// `sourcetype`). Corrupt packs, environment mismatches, timestamp regressions, broken references
+/// and invalid source statuses remain strict errors.
 pub fn plan_merge(
     old: Option<&Pack>,
     candidate: &Pack,

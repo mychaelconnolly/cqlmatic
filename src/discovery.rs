@@ -3433,14 +3433,11 @@ impl<B: SearchBackend> Run<'_, B> {
                 if rows.is_empty() {
                     continue;
                 }
-                let Some(field_record) = data.fields.iter().find(|v| v["id"] == fid) else {
-                    return Err(fail(
-                        "Requested value field was not observed or declared in this source.",
-                    ));
-                };
-                let field_allows_values = field_record["coverage"]["observed"]
-                    != Value::Bool(false)
-                    || field_record["coverage"]["declared"] == Value::Bool(true);
+                let field_allows_values = data.fields.iter().any(|v| {
+                    v["id"] == fid
+                        && (v["coverage"]["observed"] != Value::Bool(false)
+                            || v["coverage"]["declared"] == Value::Bool(true))
+                });
                 let proof = self.provenance(capture);
                 let pid = proof["id"].clone();
                 let count_field = facet_count_field(&f);
@@ -3455,9 +3452,14 @@ impl<B: SearchBackend> Run<'_, B> {
                         continue;
                     }
                     if !field_allows_values {
-                        return Err(fail(
-                            "Requested value field was not observed or declared in this source.",
+                        // An event can arrive between the count and this later search.
+                        self.report.diagnostics.push(Diagnostic::warning(
+                            "DISCOVERY_VALUES_NOT_APPLIED",
+                            format!(
+                                "Source {sid} field {f}: the value search found values, but the earlier searches of this run did not see the field. The map leaves the values out. Run discovery again to measure the field. If `population_fields` leaves the field out for this source, add it there, within `max_population_fields_per_source`."
+                            ),
                         ));
+                        break;
                     }
                     if let Some(tag) = crate::value_shapes::classify(value) {
                         crate::value_shapes::insert(&mut tags, tag);

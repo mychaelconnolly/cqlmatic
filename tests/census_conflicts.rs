@@ -560,7 +560,7 @@ fn plan_merge_filters_dependent_fields_values_annotations_and_exclusive_provenan
 }
 
 #[test]
-fn plan_merge_rejects_corrupt_packs_identity_mismatch_broken_refs_and_ordering_conflicts() {
+fn plan_merge_rejects_corrupt_packs_identity_mismatch_and_broken_refs() {
     let old = make_pack(
         OLD_CREATED,
         PackData {
@@ -692,7 +692,7 @@ fn plan_merge_rejects_corrupt_packs_identity_mismatch_broken_refs_and_ordering_c
         "PACK_INTEGRITY"
     );
 
-    // 6. Dated contradictory ordering conflict on compatible peer still fails strictly.
+    // 6. A compatible peer that the map measured later keeps its result. The merge still completes.
     let ordering_conflict = make_pack(
         NEW_CREATED,
         PackData {
@@ -716,12 +716,22 @@ fn plan_merge_rejects_corrupt_packs_identity_mismatch_broken_refs_and_ordering_c
             ..PackData::default()
         },
     );
+    let MergePlan::Updated {
+        pack,
+        notices,
+        skipped,
+    } = census_conflicts::plan_merge(Some(&old), &ordering_conflict, true).unwrap()
+    else {
+        panic!("Expected an updated pack");
+    };
+    assert_eq!(skipped.len(), 1);
     assert_eq!(
-        census_conflicts::plan_merge(Some(&old), &ordering_conflict, true)
-            .unwrap_err()
-            .code,
-        "PACK_INTEGRITY"
+        pack.data.sources[1]["evidence"],
+        old.data.sources[1]["evidence"]
     );
+    assert!(notices.iter().any(|notice| {
+        notice.code == "SOURCE_MEASUREMENT_NOT_APPLIED" && notice.message.contains("env:repo:peer")
+    }));
 }
 
 #[test]

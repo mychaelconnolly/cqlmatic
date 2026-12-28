@@ -1127,7 +1127,7 @@ fn source_not_applied_notice(
     boundary_str: &str,
     boundary_ts: time::OffsetDateTime,
     incoming_end: time::OffsetDateTime,
-    original_window: Option<&str>,
+    windows: (Option<&str>, &str),
     quiet_followup: bool,
 ) -> Result<Diagnostic, Diagnostic> {
     let status_label = if retained_observed == Some(false) && !stale {
@@ -1137,9 +1137,9 @@ fn source_not_applied_notice(
     } else {
         "retained stale or negative"
     };
-    let context = original_window
-        .map(|window| format!(" (original window {window} kept as context)"))
-        .unwrap_or_default();
+    let (held_window, run_window) = windows;
+    let held_window = held_window.unwrap_or("undated");
+    let context = format!("Map window: {held_window}. Run window: {run_window}.");
     let earliest = earliest_follow_up_start(boundary_ts)?;
     let recovery = match follow_up_window(boundary_ts, incoming_end)? {
         Some((start, end)) if !quiet_followup && start == earliest => format!(
@@ -1154,11 +1154,11 @@ fn source_not_applied_notice(
     };
     let message = if quiet_followup {
         format!(
-            "Quiet follow-up measurement for source {source_id}{context} recorded zero events and left {status_label} status unresolved. {recovery}"
+            "Quiet follow-up measurement for source {source_id} recorded zero events and left {status_label} status unresolved. {context} {recovery}"
         )
     } else {
         format!(
-            "Measurement for source {source_id}{context} did not start strictly after the {status_label} evidence boundary {boundary_str}; retained source evidence was kept while independently eligible fields were evaluated. {recovery}"
+            "Measurement for source {source_id} did not start strictly after the {status_label} evidence boundary {boundary_str}. The map kept its source evidence. {context} {recovery}"
         )
     };
     Ok(Diagnostic::warning(
@@ -3218,6 +3218,54 @@ enum FieldUpdate {
     Keep,
     Replace,
     Unapplied,
+    Held(&'static str),
+}
+
+fn held_measurement_reason(reason: &str) -> &'static str {
+    match reason {
+        "older-observation" => "the map has a later measurement",
+        "tied-observation" => "the measurements have the same window and retrieval time",
+        "unorderable-contradiction" => "the map holds an undated positive result",
+        _ => "the measurements cannot be put in order",
+    }
+}
+
+#[derive(Default)]
+struct HeldFields<'a> {
+    windows: BTreeSet<(Option<&'a str>, &'a str)>,
+    seen_by_run: BTreeSet<String>,
+    seen_by_map: BTreeSet<String>,
+    conflicting: BTreeSet<String>,
+    fill_rate: BTreeSet<String>,
+}
+
+impl HeldFields<'_> {
+    fn notice(self, source_id: &str, reason: &str) -> Diagnostic {
+        let mut message = format!(
+            "Kept field measurements for source {source_id} because {}.",
+            held_measurement_reason(reason)
+        );
+        for (held, incoming) in self.windows {
+            let held = held.unwrap_or("undated");
+            message.push_str(&format!(" Map window: {held}. Run window: {incoming}."));
+        }
+        for (what, names) in [
+            ("Only this run saw", self.seen_by_run),
+            ("Only the map saw", self.seen_by_map),
+            ("The map holds conflicting results for", self.conflicting),
+        ] {
+            if !names.is_empty() {
+                let names = names.into_iter().collect::<Vec<_>>().join(", ");
+                message.push_str(&format!(" {what} {names}."));
+            }
+        }
+        let count = self.fill_rate.len();
+        if count > 0 {
+            let noun = if count == 1 { "field" } else { "fields" };
+            message.push_str(&format!(" Only the fill rate differed for {count} {noun}."));
+        }
+        Diagnostic::warning("FIELD_MEASUREMENT_NOT_APPLIED", message)
+    }
 }
 
 fn field_update(
@@ -3236,13 +3284,9 @@ fn field_update(
     if incoming_observed.is_none() || (in_batch == Some(false) && incoming_measurement.is_none()) {
         return Ok(FieldUpdate::Keep);
     }
-    let retained_negative = retained.refresh_status.is_some()
-        || linked_stale(old, &retained.provenance_ids)
-        || retained
-            .coverage
-            .as_ref()
-            .and_then(|coverage| coverage.observed)
-            == Some(false);
+    let stale = retained.refresh_status.is_some() || linked_stale(old, &retained.provenance_ids);
+    let retained_observed = retained.coverage.as_ref().and_then(|c| c.observed);
+    let retained_negative = stale || retained_observed == Some(false);
     let after_undated_negative = retained_measurement.is_none()
         && retained_negative
         && incoming_measurement.is_some_and(|measurement| {
@@ -3280,6 +3324,29 @@ fn field_update(
         },
     ) && !(retained_negative
         && incoming_measurement.is_some_and(|measurement| measurement.observed));
+    if field_merge == FieldMerge::Canonical
+        && let Some(incoming) = incoming_measurement
+    {
+        let reason = keep_observation(
+            UpdatedRecord::Field,
+            &UpdateObservation {
+                key: Some(incoming.key()),
+                observed: incoming_observed,
+                stale: false,
+            },
+            &UpdateObservation {
+                key: retained_measurement.map(FieldMeasurement::key),
+                observed: retained_observed,
+                stale,
+            },
+            parse_time(&old.created_at)?,
+        );
+        return Ok(match reason {
+            Some(reason) if !compatible => FieldUpdate::Held(reason),
+            Some(_) => FieldUpdate::Keep,
+            None => FieldUpdate::Replace,
+        });
+    }
     match (retained_measurement, incoming_measurement) {
         (Some(previous), Some(incoming)) if incoming.key() <= previous.key() => {
             if !compatible {
@@ -3938,7 +4005,27 @@ fn merge_fields(
                 } else {
                     (old_clock, old.created_at.clone())
                 };
-            let ordered_source = if requires_boundary {
+            let decision = incoming_source
+                .filter(|_| field_merge == FieldMerge::Canonical)
+                .map(|key| {
+                    keep_observation(
+                        UpdatedRecord::Source,
+                        &UpdateObservation {
+                            key: Some(key),
+                            observed: incoming_observed,
+                            stale: false,
+                        },
+                        &UpdateObservation {
+                            key: retained_measurement,
+                            observed: retained_observed,
+                            stale,
+                        },
+                        boundary_ts,
+                    )
+                });
+            let ordered_source = if let Some(reason) = decision {
+                reason.is_none()
+            } else if requires_boundary {
                 incoming_source.is_some_and(|(_, start, _)| {
                     start > boundary_ts
                         && (field_merge == FieldMerge::Historical
@@ -3971,11 +4058,31 @@ fn merge_fields(
                         &boundary_str,
                         boundary_ts,
                         end,
-                        f.evidence
-                            .as_ref()
-                            .and_then(|e| e.observation_window.as_deref()),
+                        (
+                            prior["evidence"]["observation_window"].as_str(),
+                            fresh["evidence"]["observation_window"]
+                                .as_str()
+                                .expect("qualified source window"),
+                        ),
                         false,
                     )?);
+                } else if let Some(reason) = decision.flatten() {
+                    let held = prior["evidence"]["observation_window"].as_str();
+                    let held = held
+                        .filter(|_| retained_measurement.is_some())
+                        .unwrap_or("undated");
+                    let incoming = fresh["evidence"]["observation_window"]
+                        .as_str()
+                        .expect("qualified source window");
+                    let who = if incoming_observed == Some(true) {
+                        "this run"
+                    } else {
+                        "the map"
+                    };
+                    notices.push(Diagnostic::warning("SOURCE_MEASUREMENT_NOT_APPLIED", format!(
+                        "Kept the measurement for source {source_id} because {}. Map window: {held}. Run window: {incoming}. Only {who} saw events.",
+                        held_measurement_reason(reason)
+                    )));
                 } else {
                     return Err(invalid(&format!(
                         "Source measurement ordering conflict for source {}: contradictory source evidence cannot replace current evidence without a newer qualifying measurement.",
@@ -3997,14 +4104,18 @@ fn merge_fields(
                     &boundary_str,
                     boundary_ts,
                     end,
-                    f.evidence
-                        .as_ref()
-                        .and_then(|e| e.observation_window.as_deref()),
+                    (
+                        prior["evidence"]["observation_window"].as_str(),
+                        fresh["evidence"]["observation_window"]
+                            .as_str()
+                            .expect("qualified source window"),
+                    ),
                     true,
                 )?);
             }
-            let preserve_source = !ordered_source
-                && (negative || incoming_observed.is_none() || retained_measurement.is_some());
+            let preserve_source = decision.flatten().is_some()
+                || (!ordered_source
+                    && (negative || incoming_observed.is_none() || retained_measurement.is_some()));
             for key in ["name", "description", "parser_contract", "retained_context"] {
                 if prior.get(key).is_some()
                     && (fresh.get(key).is_none_or(Value::is_null)
@@ -4122,6 +4233,8 @@ fn merge_fields(
     let mut matched_fields = BTreeSet::new();
     let mut no_fold_matches = BTreeMap::new();
     let mut folded_fields = BTreeMap::new();
+    let mut held_fields = BTreeMap::<_, HeldFields<'_>>::new();
+    let mut undated_negatives = BTreeMap::<_, BTreeSet<_>>::new();
     let mut retained_fields: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for prior in &old.data.fields {
         let (source, path, is_tag) = record_field_parts(prior);
@@ -4178,7 +4291,7 @@ fn merge_fields(
             let mut unapplied = false;
             let mut newest = first;
             let mut newest_measurement = None;
-            for prior in matches {
+            for &prior in matches {
                 let retained = field(prior)?;
                 let prior_measurement = field_measurement(old, &retained);
                 let key = prior_measurement.map(FieldMeasurement::key);
@@ -4200,15 +4313,36 @@ fn merge_fields(
                         replace = false;
                         unapplied = true;
                     }
+                    FieldUpdate::Held(reason) => {
+                        replace = false;
+                        let held = held_fields.entry((source_id, reason)).or_default();
+                        let map_window = prior["observation_window"]
+                            .as_str()
+                            .filter(|_| prior_measurement.is_some());
+                        let run_window = record["observation_window"]
+                            .as_str()
+                            .expect("qualified field window");
+                        held.windows.insert((map_window, run_window));
+                        // An imported map can hold a tag twice, with and without its `#`.
+                        let map_says =
+                            |seen| matches.iter().any(|f| f["coverage"]["observed"] == seen);
+                        let names = match (record["coverage"]["observed"] == true, map_says(true)) {
+                            (true, false) => &mut held.seen_by_run,
+                            (false, true) => &mut held.seen_by_map,
+                            (true, true) if map_says(false) => &mut held.conflicting,
+                            _ => &mut held.fill_rate,
+                        };
+                        names.insert(name());
+                    }
                     FieldUpdate::Replace => {}
                 }
                 matched_fields.insert(id(prior));
             }
             if unapplied {
-                notices.push(Diagnostic::warning("FIELD_MEASUREMENT_NOT_APPLIED", format!(
-                    "Measurement for source {source_id} field {} did not start after the retained negative snapshot boundary {}.",
-                    name(), old.created_at
-                )));
+                undated_negatives
+                    .entry(source_id)
+                    .or_default()
+                    .insert(name());
             }
             if !replace {
                 if field_merge == FieldMerge::Canonical
@@ -4280,6 +4414,21 @@ fn merge_fields(
             }
         }
         fresh_fields.push(f);
+    }
+    for ((source_id, reason), held) in held_fields {
+        notices.push(held.notice(source_id, reason));
+    }
+    for (source_id, names) in undated_negatives {
+        let (measurement, field) = if names.len() == 1 {
+            ("Measurement", "field")
+        } else {
+            ("Measurements", "fields")
+        };
+        let names = names.into_iter().collect::<Vec<_>>().join(", ");
+        notices.push(Diagnostic::warning("FIELD_MEASUREMENT_NOT_APPLIED", format!(
+            "{measurement} for source {source_id} {field} {names} did not start after the retained negative snapshot boundary {}.",
+            old.created_at
+        )));
     }
     data.fields
         .retain(|prior| !folded_fields.contains_key(id(prior)));
