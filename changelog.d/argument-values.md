@@ -1,0 +1,13 @@
+- Require numeric literals for the divisor in `math:mod()` and exponent in `math:pow()`. Give calculation examples for field operands.
+- Explain how to replace `^`, `**`, `mod`, `div`, `<>` and `===` in calculations. Flag attached power operators that read a single field.
+- Warn when attached text or a quoted term becomes a separate filter.
+- Require an explicit unit for `slidingTimeWindow()` spans.
+- Flag `writeJson()` output names that match an input.
+- Check explicit variable names in `array:exists()`.
+- Check rate units in `bucket()` and `timeChart()`.
+- Check that the target of `unit:convert()` matches its explicit unit, including custom unit text.
+- Accept exact whole numbers written as decimals or with exponents, including quoted spellings.
+- Accept quoted bit numbers in `bitfield:` functions.
+- Accept a single boolean value in `in()`.
+- Treat `timezone` as an output field in `eval()`.
+- Show the field names written when a `splitString()` output prefix already contains empty brackets.
