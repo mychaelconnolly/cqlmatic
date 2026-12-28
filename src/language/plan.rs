@@ -1207,7 +1207,8 @@ fn foldable_top_limit(call: &Call) -> Option<u32> {
         Some(value) => u32::try_from(value.unsigned_integer()?).ok()?,
         None => super::validate::DEFAULT_TOP_LIMIT,
     };
-    row_limit_in_range("top", limit).then_some(limit)
+    (limit <= super::validate::DEFAULT_TOP_LIMIT_MAX && row_limit_in_range("top", limit))
+        .then_some(limit)
 }
 
 fn row_limit_in_range(function: &str, limit: u32) -> bool {

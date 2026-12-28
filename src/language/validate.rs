@@ -6066,7 +6066,9 @@ impl Checker<'_> {
                         Some(100.0),
                         Some("Percentiles must be between 0 and 100 inclusive."),
                     ),
-                    ("top", "limit") => (rule.minimum, Some(24_576.0), None),
+                    ("top", "limit") => {
+                        (rule.minimum, Some(f64::from(DEFAULT_TOP_LIMIT_MAX)), None)
+                    }
                     ("match", "nrows") => (Some(1.0), rule.maximum, None),
                     ("reverseDns", "limit") => (
                         rule.minimum,
@@ -9360,6 +9362,7 @@ pub(super) fn row_cap(call: &Call, default: Option<u64>) -> Option<u64> {
 
 const DEFAULT_ROW_LIMIT: u64 = 200;
 pub(super) const DEFAULT_TOP_LIMIT: u32 = 10;
+pub(super) const DEFAULT_TOP_LIMIT_MAX: u32 = 24_576;
 
 fn is_call(step: &Step, names: &[&str]) -> bool {
     let call = match step {
