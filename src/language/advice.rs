@@ -17,6 +17,7 @@ use crate::{
 use std::{collections::BTreeSet, net::IpAddr, ops::Range};
 
 mod arguments;
+mod brackets;
 mod commands;
 pub(super) mod filter_scope;
 pub(super) mod names;
@@ -168,10 +169,18 @@ const SIGNS: [(&str, &str, &str); 15] = [
     (">", ">", ">"),
 ];
 
-pub(super) fn slip_failure(input: &str, stop: &Stop) -> Option<Failure> {
-    if let Some(failure) = slips::comment_failure(input, stop) {
-        return Some(failure);
+pub(super) fn bracket_failure(input: &str, stop: &Stop) -> Option<Failure> {
+    if !matches!(
+        stop.failure.diagnostic.code.as_str(),
+        "CQL_SYNTAX" | "CQL_UNSUPPORTED_SYNTAX" | "CQL_RESERVED_WORD"
+    ) {
+        return None;
     }
+    let (range, message) = brackets::repair(input, stop)?;
+    Some(super::parser::syntax_failure(input, range, message))
+}
+
+pub(super) fn slip_failure(input: &str, stop: &Stop) -> Option<Failure> {
     let (range, mut message) = commands::slips::repair(input, stop)?;
     if stop.failure.diagnostic.message == AGGREGATE_ALIAS_LIST {
         message.insert_str(0, &format!("{AGGREGATE_ALIAS_LIST} "));
@@ -215,7 +224,10 @@ pub(super) fn explain(input: &str, stop: &Stop) -> Option<Failure> {
             .quoted_regex()
             .or_else(|| reader.slash(diagnostic.message == REGEX_LINES)),
         NO_NAME => reader.regex_argument(),
-        message if matches!(message, UNREAD | NO_VALUE) || message.starts_with("Expected '") => {
+        message
+            if matches!(message, UNREAD | parser::TRAILING | NO_VALUE)
+                || message.starts_with("Expected '") =>
+        {
             reader
                 .colon_filter()
                 .or_else(|| reader.quoted_regex())
@@ -1359,8 +1371,55 @@ impl<'a> Reader<'a> {
         };
         format!("A filter cannot calculate a time.{search} To compare the times, {test}")
     }
+    fn count_in_self_join(&self, call: &Call, c: &Comparison) -> Option<String> {
+        if call.name != "count" || !call.args.is_empty() || !short(self.input) {
+            return None;
+        }
+        let mut braces = Vec::new();
+        for (at, ch) in structure(self.text(0..self.stage)) {
+            match ch {
+                '(' | '[' | '{' => braces.push((at, ch)),
+                ')' | ']' | '}' => {
+                    braces.pop();
+                }
+                _ => {}
+            }
+        }
+        let function = braces.iter().rev().find_map(|&(at, ch)| {
+            let range = self.name_before(at);
+            (ch == '(' && matches!(self.text(range.clone()), "selfJoin" | "selfJoinFilter"))
+                .then_some(range)
+        })?;
+        let (_, editable) = self.edited(&function, c.left.start..c.right.end, "*")?;
+        let pipeline = parser::read_query(&editable)?;
+        let [Step::Call(outer)] = pipeline.steps.as_slice() else {
+            return None;
+        };
+        let resolved = catalog::resolve(outer)?;
+        let keys = resolved
+            .arguments
+            .get("field")?
+            .items()
+            .iter()
+            .map(|item| catalog::static_field_name(item).map(field))
+            .collect::<Option<Vec<_>>>()?;
+        let key = match keys.as_slice() {
+            [key] => key.clone(),
+            [] => return None,
+            _ => format!("[{}]", keys.join(", ")),
+        };
+        let compared = self.text(c.right.clone());
+        let form = format!("groupBy({key}, limit=max) | _count{}{compared}", c.filter);
+        passes(&form).then_some(format!(
+            "where= takes event filters. To count by the join key and filter the count, write {form}."
+        ))
+    }
+
     /// `count() > 5`: the result exists only in the next step.
     fn aggregate_result(&self, call: &Call, c: &Comparison) -> String {
+        if let Some(message) = self.count_in_self_join(call, c) {
+            return message;
+        }
         let only = |call: &Call| {
             let (outputs, _) = catalog::aggregate_outputs(call)?;
             outputs.into_iter().next()
@@ -2839,6 +2898,7 @@ pub(super) fn argument_repair(
         let next = match (spec.name, old) {
             ("join", "on") => "field",
             ("join", "type") => "mode",
+            ("sort", "sort" | "direction") => "order",
             ("array:eval", "as") => "asArray",
             ("array:dedup" | "array:sort", "as") => {
                 let spelling = arg.value.text()?;
@@ -3393,6 +3453,52 @@ pub(super) fn conditional_aggregate(
 
 pub(super) fn comparison_operator(op: &str) -> bool {
     matches!(op, "==" | "!=" | ">" | ">=" | "<" | "<=")
+}
+
+pub(super) fn bare_aggregate(name: &str, value: &Value) -> Option<String> {
+    let mut needs_field = false;
+    let calls = value
+        .items()
+        .iter()
+        .filter_map(|item| {
+            let text = match item {
+                Value::Word(text) | Value::String(text) => text,
+                _ => return None,
+            };
+            let spec = catalog::function(text).filter(|spec| spec.effect == Effect::Aggregate)?;
+            let args = spec
+                .required
+                .iter()
+                .map(|required| {
+                    matches!(spec.argument_kind(required), Some("f" | "F")).then(|| {
+                        if spec.required.len() == 1 && spec.positional.first() == Some(required) {
+                            "FIELD".into()
+                        } else {
+                            format!("{required}=FIELD")
+                        }
+                    })
+                })
+                .collect::<Option<Vec<String>>>()?;
+            let call = format!("{}({})", spec.name, args.join(", "));
+            if !ready(&call) {
+                return None;
+            }
+            needs_field |= !args.is_empty();
+            Some(format!("`{call}`"))
+        })
+        .collect::<Vec<_>>();
+    if calls.is_empty() {
+        return None;
+    }
+    let field_hint = if needs_field {
+        " Replace FIELD with the field to use."
+    } else {
+        ""
+    };
+    Some(format!(
+        "Argument '{name}' takes an aggregate call. Write {}.{field_hint}",
+        calls.join(" or "),
+    ))
 }
 
 /// `sort(-_count)`, `sort(desc(_count))`

@@ -17,7 +17,7 @@ fn check(query: &str) -> Analysis {
 }
 
 #[test]
-fn command_steps_show_a_checked_replacement_without_changing_the_outcome() {
+fn command_steps_show_a_checked_replacement() {
     for (written, outcome, expected) in [
         (
             r#"stats count as calls by dock"#,
@@ -58,7 +58,7 @@ fn command_steps_show_a_checked_replacement_without_changing_the_outcome() {
         ),
         (
             r#"stats sum(depth) as total by dock, route"#,
-            Outcome::Unsupported,
+            Outcome::Invalid,
             r#"groupBy([dock, route], function=sum(depth, as=total), limit=max)"#,
         ),
         (
@@ -204,7 +204,7 @@ fn command_steps_show_a_checked_replacement_without_changing_the_outcome() {
         ),
         (
             r#"fillnull /* for the report */ value=0 dock, tide"#,
-            Outcome::Unsupported,
+            Outcome::Invalid,
             r#"default(field=[dock, tide], value=0)"#,
         ),
         (

@@ -156,12 +156,7 @@ fn square_brackets_in_text_filters_need_quotes() {
         let message = &result.diagnostics[0].message;
         assert!(message.contains(form), "{query}: {message}");
     }
-    for query in [
-        "CommandLine=*[Convert]::FromBase64String*",
-        "p=x[0]",
-        "x[y",
-        "x]",
-    ] {
+    for query in ["CommandLine=*[Convert]::FromBase64String*", "p=x[0]"] {
         let result = check(query);
         assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
         let diagnostic = &result.diagnostics[0];
@@ -172,6 +167,18 @@ fn square_brackets_in_text_filters_need_quotes() {
             diagnostic.span.as_ref().unwrap().start,
             query.find(['[', ']']).unwrap()
         );
+    }
+    for (query, advice) in [("x[y", "opening bracket"), ("x]", "has nothing to close")] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        let diagnostic = &result.diagnostics[0];
+        assert!(
+            diagnostic.message.contains(advice),
+            "{query}: {diagnostic:?}"
+        );
+        let at = query.find(['[', ']']).unwrap();
+        let span = diagnostic.span.as_ref().unwrap();
+        assert_eq!(span.start..span.end, at..at + 1);
     }
     for query in [
         r#"CommandLine="*[Convert]::FromBase64String*""#,

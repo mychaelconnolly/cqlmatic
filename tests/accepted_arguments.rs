@@ -517,7 +517,7 @@ fn parentheses_around_a_named_argument_change_nothing() {
     }
     for (query, code) in [
         ("count((as=n)", "CQL_SYNTAX"),
-        ("count((as=n)))", "CQL_UNSUPPORTED_SYNTAX"),
+        ("count((as=n)))", "CQL_SYNTAX"),
         ("count((as=n), (as=m))", "CQL_DUPLICATE_ARGUMENT"),
         ("count((as==n))", "CQL_UNSUPPORTED_ARGUMENT_EXPRESSION"),
         // The name is no argument of the function, so this is a condition in parentheses.
