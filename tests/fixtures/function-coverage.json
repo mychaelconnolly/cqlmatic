@@ -5155,7 +5155,7 @@
     },
     {
       "id": "computed-field-target",
-      "query": "setField(target=target, value=1)",
+      "query": "target := \"destination\" | setField(target=target, value=1)",
       "outcome": "ready",
       "typed": true
     },

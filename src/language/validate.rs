@@ -10,6 +10,8 @@ use std::{
     ops::Range,
 };
 
+mod silent_functions;
+
 #[derive(Debug)]
 pub struct Report {
     pub status: Acceptance,
@@ -285,6 +287,7 @@ fn check(
         synthetic_input: false,
         timestamp_written: false,
         times: TimeFields::default(),
+        silent: silent_functions::Outputs::default(),
         time_samples,
         track_times: SENSOR_TIME_FIELDS.iter().any(|name| query.contains(name))
             || query.contains("@ingesttimestamp"),
@@ -706,6 +709,7 @@ struct PipelineState {
     timestamp_written: bool,
     implicit_time: bool,
     times: TimeFields,
+    silent: silent_functions::Outputs,
     /// Fields that the events hold, as far as the steps so far tell.
     held: BTreeSet<String>,
     /// How many events can arrive at most.
@@ -743,6 +747,7 @@ impl PipelineState {
             ProjectionOrigin::Projected
         };
         for branch in branches {
+            merged.silent.merge(&branch.silent);
             merged
                 .times
                 .changed
@@ -849,6 +854,7 @@ struct Checker<'a> {
     synthetic_input: bool,
     timestamp_written: bool,
     times: TimeFields,
+    silent: silent_functions::Outputs,
     time_interval_seen: bool,
     bucket_window_ms: Option<u128>,
     in_branch: bool,
@@ -1503,6 +1509,7 @@ impl Checker<'_> {
             removed: self.removed_input.clone(),
             timestamp_written: self.timestamp_written,
             times: self.times.clone(),
+            silent: self.silent.clone(),
             ..PipelineState::default()
         }
     }
@@ -1594,6 +1601,8 @@ impl Checker<'_> {
         let enclosing_after_aggregate = self.after_aggregate;
         let enclosing_timestamp_written = self.timestamp_written;
         let enclosing_times = std::mem::replace(&mut self.times, std::mem::take(&mut state.times));
+        let enclosing_silent =
+            std::mem::replace(&mut self.silent, std::mem::take(&mut state.silent));
         let enclosing_reads = std::mem::take(&mut self.reads);
         let enclosing_option_reads = std::mem::take(&mut self.option_reads);
         let enclosing_regex_typos = std::mem::take(&mut self.regex_typos);
@@ -1618,6 +1627,7 @@ impl Checker<'_> {
             mut timestamp_written,
             mut implicit_time,
             times: _,
+            silent: _,
             mut held,
             rows,
         } = state.clone();
@@ -1632,7 +1642,7 @@ impl Checker<'_> {
             && self.aggregate_parents.is_empty();
         let mut order = own_stages.then(StageOrder::default);
         let enclosing_range = self.stage_range;
-        let mut lower = None::<(&Call, &str, bool)>;
+        let mut unused = Vec::<silent_functions::UnusedOutput>::new();
         let mut regex_typos = Vec::<(String, usize)>::new();
         let mut seen_case = false;
         for (index, original_step) in p.steps.iter().enumerate() {
@@ -1858,6 +1868,20 @@ impl Checker<'_> {
                 _ => filter_facts.clear(),
             }
             self.texts_never_written(&p.steps[..index], step);
+            match step {
+                Step::Filter(filter) => self.silent_filter(filter),
+                Step::Match { field, arms } => {
+                    let texts = arms
+                        .iter()
+                        .filter_map(|(pattern, _)| match pattern {
+                            Pattern::Text(text) => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    self.silent_texts(field, &texts);
+                }
+                _ => {}
+            }
             match step {
                 Step::Filter(f) => {
                     let previous = std::mem::take(&mut self.fields);
@@ -2105,6 +2129,7 @@ impl Checker<'_> {
                             timestamp_written,
                             implicit_time,
                             times: self.times.clone(),
+                            silent: self.silent.clone(),
                             ..PipelineState::default()
                         },
                     );
@@ -2133,6 +2158,7 @@ impl Checker<'_> {
                     timestamp_written = merged.timestamp_written;
                     implicit_time = merged.implicit_time;
                     self.times = merged.times;
+                    self.silent = merged.silent;
                 }
                 Step::Match { field, arms } => {
                     // The parser has already reported an unquoted `true` in front of other arms.
@@ -2212,6 +2238,7 @@ impl Checker<'_> {
                             timestamp_written,
                             implicit_time,
                             times: self.times.clone(),
+                            silent: self.silent.clone(),
                             ..PipelineState::default()
                         },
                     );
@@ -2235,6 +2262,7 @@ impl Checker<'_> {
                     timestamp_written = merged.timestamp_written;
                     implicit_time = merged.implicit_time;
                     self.times = merged.times;
+                    self.silent = merged.silent;
                 }
                 Step::Link { field, target } => {
                     self.field(field);
@@ -2260,7 +2288,8 @@ impl Checker<'_> {
                 }
                 Step::Call(c) => {
                     let Some(spec) = catalog::function(&c.name) else {
-                        lower = None;
+                        unused.clear();
+                        self.silent.opaque("");
                         if c.is_saved_query() {
                             self.saved_query_step(c);
                             self.dynamic_table_name = true;
@@ -2566,6 +2595,7 @@ impl Checker<'_> {
                                 present: present.clone(),
                                 timestamp_written,
                                 times: self.times.clone(),
+                                silent: self.silent.clone(),
                                 ..PipelineState::default()
                             },
                         );
@@ -3094,38 +3124,54 @@ impl Checker<'_> {
                     self.times.seconds_durations.retain(|name| !missing(name));
                     self.times.sensor_aliases.retain(|name, _| !missing(name));
                 }
-                if let Some(outputs) = lookup_outputs {
+                if let Some(outputs) = &lookup_outputs {
                     for output in outputs {
-                        self.times.write(&output);
+                        self.times.write(output);
                     }
                 } else {
                     self.times.write_unknown("");
                 }
             }
-            if let Some((_, input, read_input)) = &mut lower {
-                if self.opaque_reads || self.reads.contains("_lower") {
-                    lower = None;
-                } else {
-                    *read_input |= self.reads.contains(*input) && uses_letter_case(step, input);
-                    if !*read_input && overwrites_lower_input(step, input) {
-                        lower = None;
-                    }
+            if self.projected_input.is_none() {
+                let missing = self
+                    .reads
+                    .iter()
+                    .filter(|name| {
+                        name.starts_with('_')
+                            && bare_field(name)
+                            && !self.removed_input.contains(*name)
+                            && !self.known_field(name)
+                            && !self
+                                .listed_reads
+                                .and_then(|reads| reads.get(&self.stage_range))
+                                .is_some_and(|fields| fields.contains(*name))
+                    })
+                    .filter_map(|name| {
+                        self.silent
+                            .missing_default(name, self.aggregate_input)
+                            .filter(|_| !steps_write(&p.steps[index + 1..], name, false))
+                    })
+                    .collect::<Vec<_>>();
+                for message in missing {
+                    self.emit("CQL_DEFAULT_OUTPUT", message, None, true);
                 }
             }
+            self.silent.record(step, lookup_outputs.as_ref(), |name| {
+                removed.contains(name)
+                    || projected
+                        .as_ref()
+                        .is_some_and(|fields| !projection_has(fields, name))
+            });
+            unused.retain_mut(|output| output.observe(&self.reads, self.opaque_reads, step));
             implicit_time &= projected
                 .as_ref()
                 .is_some_and(|fields| fields.contains(catalog::SELECT_IMPLICIT_TIMESTAMP));
             if own_stages
                 && !self.in_branch
                 && let Step::Call(call) = original_step
-                && call.name.eq_ignore_ascii_case("lower")
-                && let Some(resolved) = catalog::resolve(call)
-                && !resolved.arguments.contains_key("as")
-                && let Some(Value::Word(input) | Value::String(input)) =
-                    resolved.arguments.get("field")
-                && input != "_lower"
+                && let Some(output) = silent_functions::UnusedOutput::new(call)
             {
-                lower = Some((call, input, false));
+                unused.push(output);
             }
             if let Some(function) = match step {
                 Step::Call(call)
@@ -3142,23 +3188,8 @@ impl Checker<'_> {
                 has_input = true;
             }
         }
-        if let Some((call, input, read_input)) = lower
-            && matches!(
-                projected_origin,
-                ProjectionOrigin::Projected | ProjectionOrigin::ReadPersistedAggregation
-            )
-            && projected.as_ref().is_some_and(|fields| {
-                (read_input || !removed.contains(input) && projection_has(fields, input))
-                    && (removed.contains("_lower") || !projection_has(fields, "_lower"))
-            })
-        {
-            let input = field(input);
-            self.emit(
-                "CQL_UNUSED_LOWER",
-                format!("lower() writes _lower, but the later steps read {input} and discard _lower. To lowercase {input} in place, use {input} := lower({input})."),
-                Some(call),
-                true,
-            );
+        for output in unused {
+            output.report(self, projected.as_ref(), &removed, projected_origin);
         }
         self.nesting -= 1;
         self.stage_range = enclosing_range;
@@ -3173,6 +3204,7 @@ impl Checker<'_> {
         self.after_aggregate = enclosing_after_aggregate;
         self.timestamp_written = enclosing_timestamp_written;
         let times = std::mem::replace(&mut self.times, enclosing_times);
+        let silent = std::mem::replace(&mut self.silent, enclosing_silent);
         self.reads = enclosing_reads;
         self.option_reads = enclosing_option_reads;
         self.regex_typos = enclosing_regex_typos;
@@ -3199,6 +3231,7 @@ impl Checker<'_> {
             timestamp_written,
             implicit_time,
             times,
+            silent,
             held,
             rows,
         };
@@ -4220,6 +4253,14 @@ impl Checker<'_> {
                     }
                 }
                 if comparison {
+                    if let Value::Word(field) = left.as_ref() {
+                        self.silent_test(field, op, right);
+                    } else if let Value::Word(field) = right.as_ref() {
+                        let reversed = match op.as_str() {
+                            "<" => ">", ">" => "<", "<=" => ">=", ">=" => "<=", _ => op,
+                        };
+                        self.silent_test(field, reversed, left);
+                    }
                     match (left.as_ref(), right.as_ref()) {
                         (Value::Word(field), Value::Number(literal))
                         | (Value::Number(literal), Value::Word(field))
@@ -4279,6 +4320,7 @@ impl Checker<'_> {
                 } else {
                     None
                 };
+                let has_text_advice = text_advice.is_some();
                 if let Some(message) = text_advice {
                     let mut diagnostic = Diagnostic::warning("CQL_TEXT_ARITHMETIC", message);
                     diagnostic.span = range
@@ -4286,10 +4328,18 @@ impl Checker<'_> {
                         .map(|r| Box::new(span(self.query, r.start, r.end)));
                     self.diagnostics.push(diagnostic);
                 }
+                if !comparison && matches!(op.as_str(), "+" | "-" | "*" | "/" | "%") && !has_text_advice {
+                    self.silent_arithmetic(&[left, right]);
+                }
                 self.scalar_operand(left, tables, sum);
                 self.scalar_operand(right, tables, sum);
             }
-            Value::Unary { value, .. } => self.scalar_value(value, tables),
+            Value::Unary { op, value } => {
+                if matches!(op.as_str(), "+" | "-") {
+                    self.silent_arithmetic(&[value]);
+                }
+                self.scalar_value(value, tables);
+            }
             Value::Array(_) => self.emit(
                 "CQL_ARGUMENT_TYPE",
                 "An expression takes one value, not a list. To compare a field with several values, use in(field=..., values=[...]).",
@@ -4556,6 +4606,9 @@ impl Checker<'_> {
                 .is_none()
                 .then_some((name.as_str(), *value))
         });
+        if resolved.diagnostics.is_empty() && !negated {
+            self.silent_call(c, spec, &resolved.arguments);
+        }
         for mut diagnostic in resolved.diagnostics {
             match diagnostic.code.as_str() {
                 "CQL_ARGUMENT_UNKNOWN" | "CQL_ARGUMENT_COUNT" if borrowed.is_some() => {
@@ -5777,6 +5830,8 @@ impl Checker<'_> {
             let timestamp_written = self.timestamp_written;
             let time_input =
                 (scalar || !self.aggregate_parents.is_empty()).then(|| self.times.clone());
+            let silent_input =
+                (scalar || !self.aggregate_parents.is_empty()).then(|| self.silent.clone());
             let mut written = BTreeSet::new();
             for (name, value) in &ordered {
                 self.output_field(name, Some(c));
@@ -5786,6 +5841,7 @@ impl Checker<'_> {
                     .as_mut()
                     .map(|input| std::mem::take(&mut input.keys));
                 self.assigned_value(name, value, tables);
+                self.silent.assign(name, value);
                 if self.track_times {
                     self.assign_time(name, value);
                 }
@@ -5805,6 +5861,9 @@ impl Checker<'_> {
                 self.timestamp_written |= name == "@timestamp";
             }
             self.timestamp_written = timestamp_written;
+            if let Some(silent_input) = silent_input {
+                self.silent = silent_input;
+            }
             if let Some(time_input) = time_input {
                 self.times = time_input;
             }
@@ -7981,6 +8040,7 @@ impl Checker<'_> {
                     removed: self.removed_input.clone(),
                     timestamp_written: self.timestamp_written,
                     times: self.times.clone(),
+                    silent: self.silent.clone(),
                     held: self.held_input.clone(),
                     rows: self.rows_input,
                     ..PipelineState::default()
@@ -8840,8 +8900,12 @@ pub(crate) fn object_eval_without_mapping(args: &BTreeMap<String, &Value>) -> bo
         .is_some_and(|(output, function)| inline_filter_writes(function, output) == Some(false))
 }
 
-fn pipeline_writes(pipeline: &Pipeline, output: &str, mut written: bool) -> bool {
-    for original_step in &pipeline.steps {
+fn pipeline_writes(pipeline: &Pipeline, output: &str, written: bool) -> bool {
+    steps_write(&pipeline.steps, output, written)
+}
+
+fn steps_write(steps: &[Step], output: &str, mut written: bool) -> bool {
+    for original_step in steps {
         let semantic_step = original_step.semantic();
         let step = semantic_step.as_ref();
         match step {
