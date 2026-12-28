@@ -1629,10 +1629,8 @@ fn earlier_discovery_expiry_is_recorded_once_with_the_guarded_action() {
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(reply["status"]["counts"]["discovery_recovery"], 0);
     assert_eq!(reply["status"]["counts"]["discovery_unfinished"], 1);
-    assert_eq!(
-        reply["status"]["refresh"]["blocker"],
-        "recorded-discovery-unfinished"
-    );
+    // The run is over and holds no search, so only the prepared census is left to wait for.
+    assert_eq!(reply["status"]["refresh"]["blocker"], "pending-scouting");
     assert_eq!(reply["status"]["notices"][0]["severity"], "info");
     assert_eq!(
         reply["action"]["notices"],

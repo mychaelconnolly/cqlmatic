@@ -556,8 +556,8 @@ fn repo_only_checks_and_typos_stay_out_of_pending_and_keep_reconciliation_digest
         assert_eq!(code, 0, "{repeat}");
         assert_eq!(fs::read(&state_path).unwrap(), bytes_before);
 
-        // A real new #type on an already represented repo DOES create new-source work,
-        // without putting query-only field typos into pending_inventory.fields.
+        // A type that the map does not have is no evidence that the type exists. The check says so
+        // and queues nothing.
         let (code, new_type) = dir.run_json(&[
             "check",
             "#repo=rep #type=beta | beta_typo=* | count()",
@@ -567,8 +567,23 @@ fn repo_only_checks_and_typos_stay_out_of_pending_and_keep_reconciliation_digest
         ]);
         assert_eq!(code, 1, "{new_type}");
         assert!(diagnostic(&new_type, "CQL_UNMAPPED_SOURCE"));
-        assert!(diagnostic(&new_type, "CQL_INVENTORY_PENDING"), "{new_type}");
+        assert!(
+            !diagnostic(&new_type, "CQL_INVENTORY_PENDING"),
+            "{new_type}"
+        );
         let mut with_beta = read_state(&state_path);
+        assert!(with_beta.pending_inventory.is_empty());
+
+        // A search that returned rows for it creates new-source work.
+        with_beta
+            .record_inventory_hints(
+                &environment(),
+                vec![InventoryHint {
+                    source: scope(Some("rep"), Some("beta")),
+                    fields: vec![],
+                }],
+            )
+            .unwrap();
         assert_eq!(with_beta.pending_inventory.len(), 1);
         let beta_work = &with_beta.pending_inventory[0];
         assert_eq!(beta_work.source, scope(Some("rep"), Some("beta")));
@@ -1521,4 +1536,60 @@ fn discovery_activation_reevaluates_stored_mixed_leads_and_keeps_notices_in_sync
             .acknowledge_inventory_notice_with_pack(&snap.snapshot_sha256, true, Some(&active_pack))
             .is_err()
     );
+}
+
+#[test]
+fn a_map_with_more_sources_than_pending_work_holds_names_a_way_on() {
+    let dir = Temp::new();
+    let types: Vec<_> = (0..1_002).map(|n| format!("type_{n}")).collect();
+    let sources: Vec<(&str, &str, &[&str])> = types
+        .iter()
+        .map(|type_| ("synthetic_repo", type_.as_str(), &["user"][..]))
+        .collect();
+    let pack = dir.0.join("wide-pack.json");
+    fs::write(&pack, serde_json::to_vec(&pack_for(&sources)).unwrap()).unwrap();
+    let act = |action: Value| {
+        let request = dir.0.join("request.json");
+        fs::write(
+            &request,
+            json!({"schema_version":1,"action":action}).to_string(),
+        )
+        .unwrap();
+        cli_support::command_in(&dir.0)
+            .args(["env", "inventory", "--json", "--state"])
+            .arg(dir.state_path())
+            .arg("--request")
+            .arg(request)
+            .output()
+            .unwrap()
+    };
+    let confirm = |types: &[String]| {
+        let expected: Vec<_> = types
+            .iter()
+            .map(|type_| scope(Some("synthetic_repo"), Some(type_)))
+            .collect();
+        let output = act(json!({"kind":"confirm-target","environment":environment(),
+            "scope":"selected-sources","context":"Synthetic wide map",
+            "expected_sources":expected}));
+        assert!(output.status.success(), "{output:?}");
+    };
+    let import = json!({"kind":"import-pack","pack_file":pack});
+
+    confirm(&types[..1]);
+    let refused = act(import.clone());
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    let message = String::from_utf8(refused.stderr).unwrap();
+    assert!(
+        message.contains("confirm-target with every source of this step in expected_sources"),
+        "{message}"
+    );
+
+    confirm(&types);
+    let imported = act(import);
+    assert!(imported.status.success(), "{imported:?}");
+    confirm(&types[..1]);
+    let state = read_state(&dir.state_path());
+    assert!(state.active_pack.is_some());
+    assert!(state.pending_inventory.is_empty());
+    assert_eq!(state.sources.iter().filter(|s| s.expected).count(), 1);
 }

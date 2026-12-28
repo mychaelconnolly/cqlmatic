@@ -351,6 +351,32 @@ fn running_capture(state: &Path) -> Writer {
     writer
 }
 
+/// Runs a check beside a running capture, and `change` while the check waits. On a busy machine the
+/// check can stop waiting first. It says so, and after `undo` the attempt is repeated.
+fn check_during_a_capture(
+    home: &Home,
+    state: &Path,
+    args: &[&str],
+    change: impl Fn(),
+    undo: impl Fn(),
+) -> Value {
+    for attempt in 1.. {
+        let capture = running_capture(state);
+        let checked = std::thread::scope(|scope| {
+            let check = scope.spawn(|| home.json(args));
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            change();
+            drop(capture);
+            check.join().unwrap()
+        });
+        if attempt == 5 || !checked.to_string().contains("CQL_CAPTURE_PENDING") {
+            return checked;
+        }
+        undo();
+    }
+    unreachable!("the last attempt returns its answer")
+}
+
 fn make_default() -> Value {
     json!({"kind":"make-default"})
 }
@@ -564,6 +590,106 @@ fn an_unfinished_map_can_be_chosen_and_the_reply_says_what_is_open() {
             .contains("restore-default"),
         "{here}"
     );
+}
+
+/// Starts a run in the inventory at the default location. With `search`, its first search waits.
+fn open_run(home: &Home, max_seconds: u32, search: bool) -> Value {
+    home.act(
+        None,
+        json!({"kind":"prepare-discovery","start":"2026-12-10T00:00:00Z",
+            "end":"2026-12-11T00:00:00Z","max_queries":60,"max_seconds":max_seconds}),
+    );
+    if !search {
+        return Value::Null;
+    }
+    home.act(None, json!({"kind":"next-probe"}))["action"]["probe"].clone()
+}
+
+#[test]
+fn a_switch_waits_for_a_search_whose_answer_would_reach_the_wrong_inventory() {
+    let home = Home::new();
+    let new = home.new_state();
+    home.build(None, "search-all", &["old-parser"]);
+    home.build(Some(&new), "search-all", &["new-parser"]);
+    let probe = open_run(&home, 900, true);
+    let id = probe["probe_id"].as_str().unwrap();
+    let message = home.refused(Some(&new), make_default());
+    for part in [
+        "run_index 0",
+        id,
+        "next-probe",
+        "settle-cancelled-discovery",
+    ] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert!(!home.choice().exists());
+
+    // No events for the one source end the run.
+    let answer = home.0.join("answer.json");
+    fs::write(&answer, r#"{"result":[{"total":0}]}"#).unwrap();
+    let ended = home.act(
+        None,
+        json!({"kind":"next-probe","run_index":0,
+            "answer":{"probe_id":id,"result_file":answer}}),
+    );
+    assert_eq!(ended["action"]["state"], "failed", "{ended}");
+    let reply = home.act(Some(&new), make_default());
+    assert_eq!(reply["action"]["changed"], true, "{reply}");
+    let message = reply["action"]["message"].as_str().unwrap();
+    assert!(!message.contains("run_index"), "{message}");
+}
+
+#[test]
+fn a_switch_finds_the_waiting_search_behind_a_run_that_cannot_be_read() {
+    let home = Home::new();
+    let new = home.new_state();
+    home.build(None, "search-all", &["old-parser"]);
+    home.build(Some(&new), "search-all", &["new-parser"]);
+    let paused = home.act(
+        None,
+        json!({"kind":"prepare-discovery","start":"2026-12-08T00:00:00Z",
+            "end":"2026-12-09T00:00:00Z","max_queries":60,"max_seconds":900}),
+    );
+    home.act(None, json!({"kind":"pause-discovery","run_index":0}));
+    let probe = open_run(&home, 900, true);
+    let checkpoint = &paused["status"]["discovery_runs"][0]["state_path"];
+    fs::remove_file(checkpoint.as_str().unwrap()).unwrap();
+    let message = home.refused(Some(&new), make_default());
+    for part in ["run_index 1", probe["probe_id"].as_str().unwrap()] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert!(!home.choice().exists());
+}
+
+#[test]
+fn a_switch_names_an_open_run_and_does_not_wait_for_a_search_past_its_time_limit() {
+    let home = Home::new();
+    let new = home.new_state();
+    home.build(None, "search-all", &["old-parser"]);
+    home.build(Some(&new), "search-all", &["new-parser"]);
+    open_run(&home, 900, false);
+    let reply = home.act(Some(&new), make_default());
+    let message = reply["action"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("discovery run_index 0 is not finished"),
+        "{message}"
+    );
+
+    let home = Home::new();
+    let new = home.new_state();
+    home.build(None, "search-all", &["old-parser"]);
+    home.build(Some(&new), "search-all", &["new-parser"]);
+    assert!(open_run(&home, 5, true)["probe_id"].is_string());
+    let mut waited = 0;
+    while !home
+        .act_with(Some(&new), make_default(), &["--json"])
+        .status
+        .success()
+    {
+        waited += 1;
+        assert!(waited < 60, "the time limit of the run never passes");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 }
 
 #[test]
@@ -1014,15 +1140,11 @@ fn actions_at_the_default_location_change_the_chosen_inventory() {
         json!({"state":new,"replaces":default}),
         "{reply}"
     );
-    // A check of an unmapped source records its pending work where the map came from.
-    home.run(&["check", OLD, "--json"]);
+    // A check of an unmapped field records its suggestion where the map came from.
+    home.run(&["check", "#type=new-parser usr=* | head(5)", "--json"]);
     let saved: Value = serde_json::from_slice(&fs::read(&new).unwrap()).unwrap();
     assert_eq!(saved["refresh_settings"]["lookback"], "7d", "{saved}");
-    assert_eq!(
-        saved["pending_inventory"].as_array().unwrap().len(),
-        1,
-        "{saved}"
-    );
+    assert_eq!(saved["unverified_leads"][0]["field"], "usr", "{saved}");
     // A check waits for a capture that is being saved into the chosen inventory only.
     for (state, waits) in [(&default, false), (&new, true)] {
         let _capture = running_capture(state);
@@ -1629,15 +1751,15 @@ fn a_check_reads_the_chosen_inventory_after_a_running_capture_is_saved() {
     home.act(Some(&new), make_default());
     let saved = fs::read(&new).unwrap();
     // Whoever reads before the capture is saved finds no usable file, and does not wait later.
-    fs::write(&new, "{").unwrap();
-    let capture = running_capture(&new);
-    let checked = std::thread::scope(|scope| {
-        let check = scope.spawn(|| home.json(&["check", NEW, "--json"]));
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        fs::write(&new, &saved).unwrap();
-        drop(capture);
-        check.join().unwrap()
-    });
+    let cut = || fs::write(&new, "{").unwrap();
+    cut();
+    let checked = check_during_a_capture(
+        &home,
+        &new,
+        &["check", NEW, "--json"],
+        || fs::write(&new, &saved).unwrap(),
+        cut,
+    );
     assert_eq!(checked["outcome"], "ready", "{checked}");
     assert_eq!(
         checked["grounding"]["pack_id"],
@@ -1660,15 +1782,14 @@ fn a_check_that_waited_names_a_chosen_inventory_that_is_gone() {
         vec!["--pack", pack.to_str().unwrap()],
         vec!["--inventory-state", new.to_str().unwrap()],
     ] {
-        let capture = running_capture(&new);
         let args = [&["check", NEW, "--json"], source.as_slice()].concat();
-        let checked = std::thread::scope(|scope| {
-            let check = scope.spawn(|| home.json(&args));
-            std::thread::sleep(std::time::Duration::from_millis(400));
-            fs::rename(&new, &moved).unwrap();
-            drop(capture);
-            check.join().unwrap()
-        });
+        let checked = check_during_a_capture(
+            &home,
+            &new,
+            &args,
+            || fs::rename(&new, &moved).unwrap(),
+            || fs::rename(&moved, &new).unwrap(),
+        );
         assert_eq!(checked["outcome"], "needs-context", "{args:?}: {checked}");
         let diagnostics = checked["diagnostics"].to_string();
         assert!(

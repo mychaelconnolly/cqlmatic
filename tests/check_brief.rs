@@ -481,6 +481,9 @@ fn check_brief_jsonl_renders_invariant_context_once_and_reemits_when_changed() {
         json!({"schema_version": 1, "id": "q1", "query": "#repo=wide_cloudtrail | user=* | count()"}),
         json!({"schema_version": 1, "id": "q2", "query": "#repo=wide_cloudtrail | user=\"alice\" | count()"}),
         json!({"schema_version": 1, "id": "q3", "query": "#repo=brand_new_repo | user=* | sort(user) | head(5)"}),
+        json!({"schema_version": 1, "id": "q4", "query": "#repo=wide_cloudtrail | user=* | count()",
+            "context": {"environment": {"cloud": "us1", "tenant": SYNTHETIC_TENANT, "view": "other-view"}}}),
+        json!({"schema_version": 1, "id": "q5", "query": "#repo=wide_cloudtrail | user=* | count()"}),
     ]
     .iter()
     .map(|v| v.to_string())
@@ -492,7 +495,7 @@ fn check_brief_jsonl_renders_invariant_context_once_and_reemits_when_changed() {
     assert_eq!(code, 1); // q3 has CQL_SORT_HEAD -> needs-fix
     let text = String::from_utf8(stdout).unwrap();
     assert!(!text.contains(SYNTHETIC_TENANT), "{text}");
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 5);
     assert_eq!(rows[0]["id"], "q1");
     assert!(rows[0].get("context").is_some());
     assert!(rows[0].get("context_unchanged").is_none());
@@ -501,11 +504,16 @@ fn check_brief_jsonl_renders_invariant_context_once_and_reemits_when_changed() {
     assert_eq!(rows[1]["context_unchanged"], true);
     assert!(rows[1].get("context").is_none());
 
-    // Row 3 adds a new unverified lead/pending source so pending_inventory changes -> re-emits context.
+    // Row 3 names a repository that the map lacks. That adds no pending work, so nothing changes.
     assert_eq!(rows[2]["id"], "q3");
     assert_eq!(rows[2]["outcome"], "needs-fix");
-    assert!(rows[2].get("context").is_some());
-    assert_eq!(rows[2]["context"]["pending_inventory"]["sources"], 2);
+    assert_eq!(rows[2]["context_unchanged"], true);
+    assert!(rows[2].get("context").is_none());
+
+    // Row 4 asks about another view, so row 5 gives the context of the inventory again.
+    assert_ne!(rows[3]["context"], rows[0]["context"]);
+    assert!(rows[4].get("context_unchanged").is_none());
+    assert_eq!(rows[4]["context"], rows[0]["context"]);
 }
 
 #[test]

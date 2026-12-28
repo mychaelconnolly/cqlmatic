@@ -69,6 +69,7 @@ pub const MANUAL_REFRESH_SECONDS: u64 = 600;
 pub const AUTOMATIC_REFRESH_AVAILABLE: bool = false;
 const REFRESH_REMINDER_DAYS: i64 = 30;
 const MAX_PENDING_WORK: usize = 1000;
+const MAX_LEADS: usize = 1000;
 // shortcut: retain 200 refresh attempts per state, add protected archival for longer histories.
 const MAX_REFRESH_ATTEMPTS: usize = 200;
 
@@ -1686,6 +1687,9 @@ pub struct InventoryStatus {
     /// The retained discovery run that blocks another search, when the caller checked it.
     #[serde(skip)]
     pub(crate) retained_run_blocker: Option<RetainedRun>,
+    /// The failed runs whose work is done or no longer wanted, by index.
+    #[serde(skip)]
+    pub(crate) settled_failures: BTreeSet<usize>,
 }
 
 /// The state file chosen as the default inventory and the default location it stands in for.
@@ -2523,10 +2527,13 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
     let mut discovery_work: Vec<_> = status
         .discovery_runs
         .iter()
-        .filter(|run| {
+        .enumerate()
+        .filter(|(index, run)| {
             run.pruned_at.is_none()
                 && !matches!(run.status.as_str(), "complete" | "superseded" | "paused")
+                && !failed_run_is_settled(status, *index)
         })
+        .map(|(_, run)| run)
         .collect();
     discovery_work.sort_by_key(|run| {
         (
@@ -2538,6 +2545,9 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
         .iter()
         .filter(|run| matches!(run.status.as_str(), "cancel-requested" | "cleanup-pending"))
         .count();
+    // A failed run stops a refresh only if its checkpoint still holds a search or is lost.
+    let discovery_blocks = discovery_work.iter().any(|run| run.status != "failed")
+        || status.retained_run_blocker.is_some();
     let blocker = if status.capability_blocked {
         "capability-termination-unresolved"
     } else {
@@ -2564,9 +2574,7 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
             {
                 "recorded-discovery-recovery-required"
             }
-            None if !discovery_work.is_empty() || status.retained_run_blocker.is_some() => {
-                "recorded-discovery-unfinished"
-            }
+            None if discovery_blocks => "recorded-discovery-unfinished",
             None if status
                 .completion_detail
                 .as_ref()
@@ -2607,8 +2615,14 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
         notices.push(json!({"code":"DISCOVERY_RECOVERY_RECORDED","severity":"warning",
             "message":"Discovery has recorded unresolved termination or cleanup. Reconcile the saved attempt before another search; recorded state does not prove live execution. 0.1.6/0.1.7 runs are rechecked from their saved checkpoints on the next search."}));
     } else if !discovery_work.is_empty() {
-        notices.push(json!({"code":"DISCOVERY_UNFINISHED_RECORDED","severity":"info",
-            "message":"Discovery has recorded unfinished work. Inspect its exact saved checkpoint before preparing refresh; recorded state does not establish current execution readiness."}));
+        let message = if discovery_blocks {
+            "Discovery has recorded unfinished work. Inspect its exact saved checkpoint before preparing refresh; recorded state does not establish current execution readiness."
+        } else {
+            "A discovery run failed before it measured all its sources. It does not block a refresh. Measure those sources with a new run, record a quiet source with confirm-quiet-source, or send confirm-target without a source that does not exist; then this notice ends."
+        };
+        notices.push(
+            json!({"code":"DISCOVERY_UNFINISHED_RECORDED","severity":"info","message":message}),
+        );
     }
     if reminder.is_some_and(|reminder| reminder.show_startup_notice) {
         let message = if blocker == "manual-refresh-available" {
@@ -4375,7 +4389,7 @@ impl InventoryState {
         } else {
             if self.pending_inventory.len() >= MAX_PENDING_WORK {
                 return Err(fail(
-                    "Pending inventory work is limited to 1000 exact source identities.",
+                    "Pending inventory work is limited to 1000 sources. A confirmed source needs no entry there. Send confirm-target with every source of this step in expected_sources, then repeat the step. After an import, confirm-target takes the shorter list again.",
                 ));
             }
             self.pending_inventory.push(PendingInventoryWork {
@@ -5523,7 +5537,7 @@ impl InventoryState {
                 }
             }
         }
-        if self.unverified_leads.len() > 1000
+        if self.unverified_leads.len() > MAX_LEADS
             || self.query_observations.len() > 1000
             || self.captured_observations.len() > 1000
         {
@@ -6150,16 +6164,19 @@ impl InventoryState {
     pub fn add_unverified_leads(
         &mut self,
         leads: Vec<UnverifiedFieldLead>,
-    ) -> Result<(), Diagnostic> {
+    ) -> Result<usize, Diagnostic> {
         self.add_unverified_leads_with_pack(leads, None)
     }
 
+    /// Adds the leads that the map does not cover and returns how many were new. A full list
+    /// gives up its oldest entries, so that it never stops the record of a source.
     pub fn add_unverified_leads_with_pack(
         &mut self,
         leads: Vec<UnverifiedFieldLead>,
         active_pack: Option<&Pack>,
-    ) -> Result<(), Diagnostic> {
+    ) -> Result<usize, Diagnostic> {
         let mut candidate = self.clone();
+        let before = candidate.unverified_leads.len();
         for lead in leads {
             if candidate.field_hint_is_covered(active_pack, &lead.source, &lead.field) {
                 continue;
@@ -6168,9 +6185,12 @@ impl InventoryState {
                 candidate.unverified_leads.push(lead);
             }
         }
+        let added = candidate.unverified_leads.len() - before;
+        let oldest = candidate.unverified_leads.len().saturating_sub(MAX_LEADS);
+        candidate.unverified_leads.drain(..oldest);
         candidate.validate()?;
         *self = candidate;
-        Ok(())
+        Ok(added)
     }
     /// Whether later-ranked captures from the same source and family already show every field
     /// with every value shape the candidate saw.
@@ -7519,7 +7539,7 @@ fn assess_inner_indexed(
             &parser_lookup,
             include_quiet_census.then_some(&census),
             zeros.get(source.id.as_str()),
-            quiet_steps.get(&source.id).copied(),
+            quiet_steps.get(&source.id).map(String::as_str),
         ));
     }
     let reconciliation = if let Some(expected) = state.reconciled_evidence_sha256.as_deref() {
@@ -7634,6 +7654,7 @@ fn assess_inner_indexed(
         )
         .residual_action;
     }
+    let settled_failures = settled_failures(state, &sources);
     let mut status = InventoryStatus {
         schema_version: 1,
         blank_canvas: target.is_none()
@@ -7755,6 +7776,7 @@ fn assess_inner_indexed(
         active_pack: state.active_pack.clone(),
         default_inventory: None,
         retained_run_blocker: None,
+        settled_failures,
     };
     if let Some(completion) = status.known_quiet_completion() {
         let mut text = completion;
@@ -7765,6 +7787,47 @@ fn assess_inner_indexed(
     }
     advise(state, &mut status, None);
     Ok(status)
+}
+
+/// Whether a failed run leaves nothing to do, also in its checkpoint.
+pub fn failed_run_is_settled(status: &InventoryStatus, index: usize) -> bool {
+    let retained = matches!(
+        status.retained_run_blocker,
+        Some(
+            RetainedRun::Settle(blocking)
+                | RetainedRun::Unreadable(blocking)
+                | RetainedRun::ProducerMismatch(blocking)
+                | RetainedRun::OwnerMismatch(blocking)
+        ) if blocking == index
+    );
+    !retained && status.settled_failures.contains(&index)
+}
+
+/// The failed runs that leave nothing to do. For each source of such a run a later run or import
+/// counted events and asked for at least as much, or the source is recorded as known quiet or no
+/// longer selected.
+fn settled_failures(state: &InventoryState, sources: &[SourceStatus]) -> BTreeSet<usize> {
+    let settled = |index: usize, run: &DiscoveryRun, id: &String| {
+        let mut statuses = sources.iter().filter(|source| source.source_id == *id);
+        let mut later = state.discovery_runs[index + 1..].iter();
+        let mut imports = state.native_runs.iter().filter(|n| index < n.after_relay);
+        statuses.any(|source| !source.expected || source.is_known_quiet())
+            || later.any(|later| {
+                later.status == "complete"
+                    && later.depth() >= run.depth()
+                    && later.with_events().any(|counted| counted == id)
+            })
+            || imports.any(|import| {
+                import.sources.get(id).is_some_and(|counted| {
+                    counted.depth == discovery::DiscoveryDepth::Full || run.depth() == 0
+                })
+            })
+    };
+    let runs = state.discovery_runs.iter().enumerate();
+    runs.filter(|(_, run)| run.status == "failed")
+        .filter(|(index, run)| run.source_ids.iter().all(|id| settled(*index, run, id)))
+        .map(|(index, _)| index)
+        .collect()
 }
 
 /// The saved search-all censuses, oldest first, and whether any of them qualifies.
@@ -7782,6 +7845,8 @@ fn full_census(state: &InventoryState) -> (Vec<&ScoutEvidence>, bool) {
     });
     (census, qualifies)
 }
+
+const UNLISTED_SOURCE: &str = "Pending work names a source that this inventory does not list. If the source exists, add it to expected_sources with confirm-target. If it does not, for example because of a wrong spelling in a query, remove its entry with exclude-inventory-work. pending_inventory in the JSON status holds its id and revision.";
 
 /// Status and reconcile settle blockers and guide initial scouting before asking for
 /// the expected sources. Full review informs field selection. While a blocker is open
@@ -7894,9 +7959,22 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
         let unclassified = format!(
             "{map}Bind or explicitly exclude every unclassified parser snapshot; parser-name similarity is not evidence."
         );
-        let reconcile =
-            "Reconcile after completing the applicable source measurements and parser reviews.";
-        let reconciled = status.reconciliation == Progress::Done;
+        // Sources that an imported map or a census listed can wait. This one is only a name.
+        let unlisted = status.pending_inventory.iter().any(|work| {
+            work.new_source && !state.sources.iter().any(|source| source.id == work.id)
+        });
+        let unlisted = unlisted.then(|| UNLISTED_SOURCE.to_owned());
+        // Broader work that the mode does not require comes later in the list.
+        let reconcile = |steps: &mut Vec<String>| {
+            if status.reconciliation != Progress::Done {
+                steps.push(match (steps.is_empty(), quick) {
+                    (true, true) => "Reconcile with reviewed_at to finish the Quick scope. It needs no parser review.",
+                    (true, false) => "Reconcile with reviewed_at. No other step is left before it.",
+                    (false, true) => "Then reconcile with reviewed_at. The Quick scope needs no parser review.",
+                    (false, false) => "Reconcile after completing the applicable source measurements and parser reviews.",
+                }.into());
+            }
+        };
         if quick || selected_full {
             // The confirmed mode and scope require these; reconcile follows them.
             if !quick && open.interpretation_review > 0 {
@@ -7906,9 +7984,8 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
                 steps.push(parser.clone());
             }
             steps.extend(measure_after_review());
-            if !reconciled {
-                steps.push(reconcile.into());
-            }
+            steps.extend(unlisted);
+            reconcile(&mut steps);
             // Broader work that the confirmed mode and scope do not require.
             if quick && open.interpretation_review > 0 {
                 steps.push(review);
@@ -7957,9 +8034,8 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
                 steps.push("Use confirm-target to confirm the known source selectors within the target scope before completing a full environment map.".into());
             }
             steps.extend(measure_after_review());
-            if !reconciled {
-                steps.push(reconcile.into());
-            }
+            steps.extend(unlisted);
+            reconcile(&mut steps);
         }
     }
 
@@ -8121,6 +8197,21 @@ impl DiscoveryRun {
         self.source_ids.iter().filter(move |id| {
             !self.quiet_source_ids.contains(id) && (complete || self.events_source_ids.contains(id))
         })
+    }
+
+    /// Whether an accepted answer of this run counted the events of the source, or their absence.
+    fn has_counted(&self, source_id: &str) -> bool {
+        let mut quiet = self.quiet_source_ids.iter();
+        quiet.any(|id| id == source_id) || self.with_events().any(|id| id == source_id)
+    }
+
+    /// How much this run asked for: only a count, the fields that Quick needs, or everything.
+    fn depth(&self) -> u8 {
+        match (self.mode, self.quick_depth) {
+            (DiscoveryMode::Full, _) => 2,
+            (DiscoveryMode::Quick, QuickDepth::SourcesAndFields) => 1,
+            (DiscoveryMode::Quick, QuickDepth::SourcesOnly) => 0,
+        }
     }
 
     pub fn record_field_measurements(
@@ -8304,6 +8395,28 @@ fn assess_source(
         .filter(|(_, r)| r.source_ids.contains(&source.id))
         .collect();
     let runs: Vec<_> = indexed.iter().map(|(_, r)| *r).collect();
+    // A run that only asked for presence decides whether the source is quiet (`zero`). The field
+    // work stays as the last run that asked for fields left it.
+    let field_run = indexed.iter().rev().copied().find(|(_, r)| {
+        r.mode == DiscoveryMode::Full || r.quick_depth == QuickDepth::SourcesAndFields
+    });
+    let presence_since =
+        field_run.is_some_and(|(index, _)| indexed.last().is_some_and(|(last, _)| *last > index));
+    let measuring = if state.discovery_mode == DiscoveryMode::Full
+        || state.quick_depth == QuickDepth::SourcesAndFields
+    {
+        field_run
+    } else {
+        indexed.last().copied()
+    };
+    let has_result = |r: &DiscoveryRun| {
+        r.status == "complete"
+            && !r.quiet_source_ids.contains(&source.id)
+            && state
+                .packs
+                .iter()
+                .any(|p| p.discovery_run.as_ref() == Some(&r.state_path))
+    };
     let receipts: Vec<_> = state
         .native_runs
         .iter()
@@ -8318,10 +8431,7 @@ fn assess_source(
     let current_native = receipts
         .iter()
         .filter(|(run, _)| {
-            zero.is_none()
-                && indexed
-                    .last()
-                    .is_none_or(|(index, _)| *index < run.after_relay)
+            zero.is_none() && measuring.is_none_or(|(index, _)| index < run.after_relay)
         })
         .max_by_key(|(_, c)| {
             (
@@ -8347,21 +8457,10 @@ fn assess_source(
     let measurement_excused = known_quiet.as_ref().is_some_and(|known| known.active)
         && zero.is_some_and(|zero| zero.finished)
         && !runs.iter().any(|run| run.is_open());
-    let quick_run = state.discovery_mode == DiscoveryMode::Quick
-        && runs.last().is_some_and(|r| {
-            r.mode == DiscoveryMode::Quick
-                && (r.quick_depth == QuickDepth::SourcesAndFields
-                    || state.quick_depth == QuickDepth::SourcesOnly)
-        });
-    let relay_measured = runs.last().is_some_and(|r| {
-        r.status == "complete"
-            && !r.quiet_source_ids.contains(&source.id)
-            && (r.mode == DiscoveryMode::Full || quick_run)
-            && state
-                .packs
-                .iter()
-                .any(|p| p.discovery_run.as_ref() == Some(&r.state_path))
-    });
+    // A Full run asks for everything that Quick discovery needs.
+    let quick_run = state.discovery_mode == DiscoveryMode::Quick && measuring.is_some();
+    let relay_measured = measuring
+        .is_some_and(|(_, r)| has_result(r) && (r.mode == DiscoveryMode::Full || quick_run));
     for run in &runs {
         let quiet_run = run.quiet_source_ids.contains(&source.id);
         for name in &run.value_fields {
@@ -8414,16 +8513,22 @@ fn assess_source(
         field_coverage::resolve_field_listing(pack_listing, native_measurement.as_ref());
     // Inventory-owned Full discovery always includes a field listing. A later
     // census or population-only refresh can omit that listing without replacing it.
-    let full_relay = relay_measured && runs.last().is_some_and(|r| r.mode == DiscoveryMode::Full);
-    if listing == FieldListingStatus::Unknown && full_relay {
+    let full_relay =
+        relay_measured && measuring.is_some_and(|(_, r)| r.mode == DiscoveryMode::Full);
+    let listed_before = presence_since && field_run.is_some_and(|(_, r)| has_result(r));
+    if listing == FieldListingStatus::Unknown && (full_relay || listed_before) {
         listing = FieldListingStatus::Complete;
     }
     // A later import can add fields outside the relay's verified output.
+    let imported = |p: &PackReference| p.discovery_run.is_none();
     let imported_after_relay = full_relay
-        && state
-            .active_pack
-            .as_ref()
-            .is_some_and(|p| p.discovery_run.is_none());
+        && (state.active_pack.as_ref().is_some_and(imported)
+            || presence_since
+                && measuring.is_some_and(|(_, r)| {
+                    let mut packs = state.packs.iter();
+                    packs.any(|p| p.discovery_run.as_ref() == Some(&r.state_path))
+                        && packs.any(imported)
+                }));
     if !quick && (native_measurement.is_some() || imported_after_relay) {
         let mut credited = BTreeSet::new();
         for (_, coverage) in &receipts {
