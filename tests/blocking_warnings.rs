@@ -449,6 +449,41 @@ const CASES: &[(&str, &str, &str)] = &[
         "user := lower(user) | groupBy(user, limit=max)",
     ),
     (
+        "CQL_UNUSED_TRANSFORM",
+        "text:trim(label) | groupBy(label, limit=max)",
+        "text:trim(label) | groupBy(_trim, limit=max)",
+    ),
+    (
+        "CQL_PARSEINT_RADIX",
+        "parseInt(port)",
+        "parseInt(port, radix=10)",
+    ),
+    (
+        "CQL_TEXT_AGGREGATE",
+        "formatDuration(elapsed) | avg(elapsed)",
+        "avg(elapsed)",
+    ),
+    (
+        "CQL_DISTANCE_CAP",
+        r#"text:editDistance(label,reference="test",maxDistance=2) | _distance<=2"#,
+        r#"text:editDistance(label,reference="test",maxDistance=3) | _distance<=2"#,
+    ),
+    (
+        "CQL_DYNAMIC_FIELD_TARGET",
+        "setField(target=dest, value=label)",
+        r#"setField(target="dest", value=label)"#,
+    ),
+    (
+        "CQL_DEFAULT_OUTPUT",
+        "base64Decode(payload) | _decoded=*",
+        "base64Decode(payload) | _base64Decode=*",
+    ),
+    (
+        "CQL_ARGUMENT_RANGE",
+        r#"text:positionOf(label,character="x",occurrence=0)"#,
+        r#"text:positionOf(label,character="x",occurrence=1)"#,
+    ),
+    (
         "CQL_UNEXPORTED_FIELD",
         "correlate(first: { kind=a }, second: { kind=b | select([@id]) | user <=> first.user }, within=5m)",
         "correlate(first: { kind=a }, second: { kind=b | select([@id, user]) | user <=> first.user }, within=5m)",
@@ -1278,4 +1313,576 @@ fn caveat_warnings_keep_a_query_ready() {
         assert_eq!(result.exit_code(false), 0);
         assert_eq!(result.exit_code(true), 1);
     }
+}
+
+fn silent_warning(query: &str, code: &str, message: &str) {
+    let result = check(query);
+    assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+    let warnings = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == code)
+        .collect::<Vec<_>>();
+    assert_eq!(warnings.len(), 1, "{query}: {result:?}");
+    assert_eq!(warnings[0].severity, Severity::Warning);
+    assert!(
+        warnings[0].message.contains(message),
+        "{query}: {}",
+        warnings[0].message
+    );
+}
+
+fn silent_ready(queries: &[&str]) {
+    for query in queries {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+}
+
+#[test]
+fn silent_radix_and_array_length() {
+    silent_warning(
+        "n := parseInt(port)",
+        "CQL_PARSEINT_RADIX",
+        "443 becomes 1091",
+    );
+    silent_warning(
+        r#"length("parts[]")"#,
+        "CQL_ARRAY_NO_OUTPUT",
+        r#"array:length("parts[]")"#,
+    );
+    silent_ready(&[
+        "n := parseInt(port, radix=10)",
+        "parseInt(id, radix=16)",
+        "parseInt(id, radix=?{base=16})",
+        r#"line=/key=(?<n>[0-9A-Fa-f]+)/ | parseInt(n)"#,
+        r#"line=/key=(?<n>0x[0-9a-f]+)/ | parseInt(n)"#,
+        r#"n := "12be" | parseInt(n)"#,
+        r#"array:length("parts[]") | _length=*"#,
+        "length(label) | _length=*",
+    ]);
+    silent_warning(
+        r#"line=/key=(?<n>[0-9A-Fa-f]+)/ | n := "443" | parseInt(n)"#,
+        "CQL_PARSEINT_RADIX",
+        "radix=10",
+    );
+}
+
+#[test]
+fn silent_written_names_and_subnets() {
+    for (query, expected) in [
+        ("time:dayOfWeekName(as=day) | day=MONDAY", "Monday"),
+        (
+            "day := time:dayOfWeekName() | in(day, values=[Mon])",
+            "Monday",
+        ),
+        (
+            r#"time:dayOfWeekName() | test(_dayOfWeekName == "sat")"#,
+            "Saturday",
+        ),
+        ("time:dayOfWeekName(as=day) | case { day=Fri; * }", "Friday"),
+        (
+            "time:monthName(as=month) | month match { DEC => *; * => * }",
+            "December",
+        ),
+        (
+            r#"subnet(address,bits=24) | _subnet="203.0.113.0/24""#,
+            "203.0.113.0",
+        ),
+    ] {
+        silent_warning(query, "CQL_TEXT_NEVER_WRITTEN", expected);
+    }
+    let localized = check(r#"time:dayOfWeekName(locale="en-US",as=day) | day=MONDAY"#);
+    assert!(
+        !localized
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_TEXT_NEVER_WRITTEN")
+    );
+    silent_ready(&[
+        "time:dayOfWeekName(as=day) | day=Monday",
+        "day := time:dayOfWeekName() | in(day, values=[Monday])",
+        "time:dayOfWeekName() | _dayOfWeekName=/^mon/i",
+        "time:dayOfWeekName() | _dayOfWeekName=Mon*",
+        "time:dayOfWeekName() | in(_dayOfWeekName, values=[MONDAY], ignoreCase=true)",
+        r#"time:dayOfWeekName(as=day) | test(day == "Saturday")"#,
+        "time:dayOfWeekName(as=day) | case { day=Friday; * }",
+        "time:monthName(as=month) | month match { December => *; * => * }",
+        r#"subnet(address,bits=24) | _subnet="203.0.113.0""#,
+        r#"time:dayOfWeekName(as=day) | day := "MONDAY" | day=MONDAY"#,
+        r#"time:dayOfWeekName(as=day) | parseJson() | day=MONDAY"#,
+    ]);
+}
+
+#[test]
+fn silent_text_used_as_a_number() {
+    for consumer in ["avg", "min", "max", "sum", "percentile", "stdDev", "range"] {
+        silent_warning(
+            &format!("formatDuration(elapsed) | {consumer}(elapsed)"),
+            "CQL_TEXT_AGGREGATE",
+            "Aggregate first",
+        );
+    }
+    for (query, code, hint) in [
+        (
+            r#"formatTime("%F %T", as=stamp) | avg(stamp)"#,
+            "CQL_TEXT_AGGREGATE",
+            "formatTime()",
+        ),
+        (
+            r#"size := format("%s MB", field=[n]) | sum(size)"#,
+            "CQL_TEXT_AGGREGATE",
+            "format()",
+        ),
+        (
+            r#"format("%,.0f", field=n, as=size) | max(size)"#,
+            "CQL_TEXT_AGGREGATE",
+            "format()",
+        ),
+        (
+            "time:dayOfWeekName(as=day) | sum(day)",
+            "CQL_TEXT_AGGREGATE",
+            "time:dayOfWeekName()",
+        ),
+        (
+            "formatDuration(elapsed) | sort(elapsed,limit=5)",
+            "CQL_TEXT_AGGREGATE",
+            "Sort the numeric duration",
+        ),
+        (
+            "formatDuration(elapsed) | total := elapsed * 2",
+            "CQL_TEXT_ARITHMETIC",
+            "Calculate first",
+        ),
+        (
+            "formatDuration(elapsed) | elapsed>500",
+            "CQL_TEXT_AGGREGATE",
+            "Compare the original number",
+        ),
+        (
+            "formatDuration(elapsed) | groupBy(route,function=avg(elapsed))",
+            "CQL_TEXT_AGGREGATE",
+            "Aggregate first",
+        ),
+    ] {
+        silent_warning(query, code, hint);
+    }
+    silent_warning(
+        "eval(elapsed=formatDuration(elapsed), total=elapsed*2)",
+        "CQL_TEXT_ARITHMETIC",
+        "Calculate first",
+    );
+    silent_ready(&[
+        "formatDuration(elapsed) | eval(elapsed=10, total=elapsed*2)",
+        "avg(elapsed)",
+        "sort(elapsed,limit=5) | formatDuration(elapsed)",
+        "total := elapsed * 2 | formatDuration(total)",
+        "formatDuration(elapsed,as=shown) | elapsed>500",
+        "formatDuration(elapsed,as=shown) | avg(elapsed)",
+        "formatDuration(elapsed) | elapsed := 500 | avg(elapsed)",
+        "formatDuration(elapsed) | parseJson() | avg(elapsed)",
+        "formatDuration(elapsed) | count(elapsed)",
+        "formatDuration(elapsed) | collect(elapsed)",
+        "formatDuration(elapsed) | selectLast(elapsed)",
+        "formatDuration(elapsed) | groupBy(elapsed)",
+        r#"formatTime("%F %T",as=stamp) | sort(stamp,type=string,limit=5)"#,
+        r#"formatTime("%s",as=stamp) | avg(stamp)"#,
+        r#"formatTime("%H",as=stamp) | avg(stamp)"#,
+        r#"formatTime("%Y",as=stamp) | avg(stamp)"#,
+        r#"formatTime("%Y%m%d",as=stamp) | avg(stamp)"#,
+        r#"format("%.2f",field=n,as=size) | avg(size)"#,
+        r#"format("%d%s",field=[n,m],as=size) | avg(size)"#,
+        r#"format("%d",field=n,as=size) | avg(size)"#,
+    ]);
+}
+
+#[test]
+fn silent_distance_cap_and_position_bounds() {
+    for query in [
+        r#"text:editDistance(key,reference="alpha",maxDistance=2) | _distance<=2"#,
+        r#"text:editDistance(key,reference="alpha",maxDistance=2,as=d) | d<3"#,
+        r#"d := text:editDistance(key,reference="alpha",maxDistance=2) | test(d<=2)"#,
+        r#"text:editDistanceAsArray(key,references=["alpha","beta"],maxDistance=2) | split(_distance) | _distance.distance<=2"#,
+        r#"text:editDistanceAsArray(key,references=["alpha","beta"],maxDistance=2,asArray="matches[]") | matches[0].distance<=2"#,
+    ] {
+        silent_warning(query, "CQL_DISTANCE_CAP", "maxDistance=3");
+    }
+    for query in [
+        r#"text:positionOf(label,character="x") | _position=-1"#,
+        r#"p := text:positionOf(label,character="x") | test(p == -1)"#,
+        r#"text:positionOf(label,character="x",as=p) | p<0"#,
+    ] {
+        silent_warning(query, "CQL_TEXT_NEVER_WRITTEN", "!=*");
+    }
+    let result = check(r#"text:positionOf(label,character="x") | _position>0"#);
+    assert_eq!(result.outcome, Outcome::Ready);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|diag| diag.code == "CQL_POSITION_START"
+                && diag.severity == Severity::Info
+                && diag.message.contains("_position>=0"))
+    );
+    silent_ready(&[
+        r#"text:editDistance(key,reference="alpha",maxDistance=3) | _distance<=2"#,
+        r#"text:editDistance(key,reference="alpha",maxDistance=2) | _distance<2"#,
+        r#"text:editDistance(key,reference="alpha",maxDistance=2) | _distance := other | _distance<=2"#,
+        r#"text:editDistanceAsArray(key,references=["alpha","beta"],maxDistance=3) | split(_distance) | _distance.distance<=2"#,
+        r#"text:positionOf(label,character="x") | _position!=*"#,
+        r#"text:positionOf(label,character="x") | _position>=0"#,
+        r#"text:positionOf(label,character="x") | _position := other | _position<0"#,
+    ]);
+}
+
+#[test]
+fn silent_default_and_dynamic_outputs() {
+    for (query, output) in [
+        ("base64Decode(payload) | _decoded=*", "_base64Decode"),
+        (r#"array:length("parts[]") | _array_length>2"#, "_length"),
+        ("crypto:md5(payload) | _hash=*", "_md5"),
+        ("urlDecode(payload) | _decoded=*", "_urldecode"),
+        (r#"format("%s",field=payload) | _formatted=*"#, "_format"),
+        ("round(value) | _round=*", "value"),
+        ("findTimestamp(field=source) | _timestamp=*", "@timestamp"),
+        ("parseInt(port,radix=10) | _parseInt=*", "port"),
+        (
+            "sort(@timestamp,order=asc,limit=max) | neighbor(value) | _neighbor_value=*",
+            "_neighbor.value",
+        ),
+    ] {
+        silent_warning(query, "CQL_DEFAULT_OUTPUT", output);
+    }
+    silent_warning(
+        "setField(target=dest, value=payload)",
+        "CQL_DYNAMIC_FIELD_TARGET",
+        r#"target="dest""#,
+    );
+    silent_ready(&[
+        "base64Decode(payload) | _base64Decode=*",
+        r#"array:length("parts[]") | _length>2"#,
+        "crypto:md5(payload) | _md5=*",
+        "urlDecode(payload) | _urldecode=*",
+        r#"format("%s",field=payload) | _format=*"#,
+        "round(value) | value=*",
+        r#"findTimestamp(field=source) | @timestamp=*"#,
+        "parseInt(port,radix=10) | port=*",
+        "sort(@timestamp,order=asc,limit=max) | neighbor(value) | _neighbor.value=*",
+        r#"setField(target="dest", value=payload)"#,
+        "setField(target=entries[0].key, value=entries[0].value)",
+        "base64Decode(payload) | groupBy(_base64Decode) | _base64Decode=*",
+        r#"dest := "destination" | setField(target=dest, value=payload)"#,
+        "base64Decode(payload) | _decoded := other | _decoded=*",
+        "base64Decode(payload) | _decoded=* | _decoded := other",
+        "parseJson() | base64Decode(payload) | _decoded=*",
+        "kvParse() | base64Decode(payload) | _decoded=*",
+        r#"base64Decode(payload) | regex("(?<_decoded>[a-z]+)") | _decoded=*"#,
+        r#"base64Decode(payload) | match(file="labels.csv",field=key) | _decoded=*"#,
+    ]);
+    let map = pack();
+    let result = check_with("setField(target=user, value=src_ip)", Some(&map), false);
+    assert!(
+        !result
+            .diagnostics
+            .iter()
+            .any(|diag| diag.code == "CQL_DYNAMIC_FIELD_TARGET")
+    );
+}
+
+#[test]
+fn silent_unused_output_and_units() {
+    silent_warning(
+        r#"upper(label) | label="ALPHA""#,
+        "CQL_UNUSED_TRANSFORM",
+        "_upper",
+    );
+    silent_warning(
+        "text:trim(label) | groupBy(label, limit=max)",
+        "CQL_UNUSED_TRANSFORM",
+        "_trim",
+    );
+    for function in ["time:year", "time:hour", "time:dayOfWeekName"] {
+        silent_warning(
+            &format!("{function}(ContextTimeStamp)"),
+            "CQL_SENSOR_TIME_UNITS",
+            "* 1000",
+        );
+    }
+    silent_warning(
+        "gap := ProcessEndTime - ProcessStartTime | formatDuration(gap)",
+        "CQL_SENSOR_TIME_UNITS",
+        "from=s",
+    );
+    silent_ready(&[
+        r#"lower(label) | label="alpha""#,
+        r#"upper(label) | _upper="ALPHA""#,
+        "text:trim(label) | groupBy(_trim, limit=max)",
+        "upper(label,as=shown) | table([label,shown])",
+        "upper(label) | table([label,_upper])",
+        "time:year(@timestamp)",
+        "ms := ContextTimeStamp * 1000 | time:year(ms)",
+        "gap := ProcessEndTime - ProcessStartTime | formatDuration(gap,from=s)",
+    ]);
+    let result = check("sample(0.5)");
+    assert_eq!(result.outcome, Outcome::Ready);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_SAMPLE_PERCENT"
+                && d.severity == Severity::Info
+                && d.message.contains("0.5 percent")
+                && d.message.contains("sample(50)"))
+    );
+    for query in ["sample()", "sample(1)", "sample(50)"] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready);
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_SAMPLE_PERCENT")
+        );
+    }
+}
+
+#[test]
+fn generation_checks_the_same_function_result() {
+    let generate = |args| {
+        app::generate(
+            serde_json::from_value(json!({
+                "schema_version": 1, "input": {"mode": "plan", "plan": {
+                    "source": {"type": "synthetic"},
+                    "steps": [{"op": "call", "function": "parseInt", "args": args}]
+                }}
+            }))
+            .unwrap(),
+            None,
+        )
+    };
+    let field = json!({"value": {"kind": "field", "name": "port"}});
+    let result = generate(json!([field]));
+    assert_eq!(result.outcome, Outcome::NeedsFix, "{result:?}");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_PARSEINT_RADIX")
+    );
+    assert!(result.query.is_none());
+    let result =
+        generate(json!([field, {"name": "radix", "value": {"kind": "literal", "value": 10}}]));
+    assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+}
+
+#[test]
+fn sorting_decorated_numbers_warns_per_numeric_key() {
+    for query in [
+        r#"n := format("%,.0f", field=n) | sort(n, order=desc,limit=10)"#,
+        r#"n := format("%.1f s", field=n) | sort(n,type=number,limit=10)"#,
+        r#"n := format("%.1f%%", field=n) | sort([tag,n],type=[string,number],limit=10)"#,
+        r#"format("%,.0f", field=n,as=shown) | table([label,shown],sortby=[label,shown],type=[string,number])"#,
+        r#"n := format("%.1f s", field=n) | table([n],sortby=n)"#,
+    ] {
+        silent_warning(query, "CQL_TEXT_AGGREGATE", "Sort by the number first");
+    }
+    silent_ready(&[
+        r#"sort(n,limit=10) | n := format("%,.0f",field=n)"#,
+        r#"shown := format("%.1f s",field=n) | sort(n,limit=10)"#,
+        r#"n := format("%,.0f",field=n) | sort(n,type=string,limit=10)"#,
+        r#"n := format("%.1f s",field=n) | sort([tag,n],type=[number,string],limit=10)"#,
+        r#"n := format("%.2f",field=n) | sort(n,limit=10)"#,
+        r#"n := format("%d",field=n) | sort(n,limit=10)"#,
+        r#"n := format("%06d",field=n) | sort(n,limit=10)"#,
+        r#"n := format("n%06.0f",field=n) | sort(n,limit=10)"#,
+        r#"n := format("%s s",field=n) | sort(n,limit=10)"#,
+        r#"n := format("%1$,.0f %1$s",field=n) | sort(n,limit=10)"#,
+        r#"n := format("%.0f s",field=n) | n := original | sort(n,limit=10)"#,
+    ]);
+}
+
+#[test]
+fn silent_text_exclusions_use_the_written_form() {
+    for (query, hint) in [
+        (r#"time:dayOfWeekName(as=day) | day != "Sat""#, "Saturday"),
+        (
+            r#"time:dayOfWeekName(as=day) | not day = "Sat""#,
+            "Saturday",
+        ),
+        (
+            r#"time:dayOfWeekName(as=day) | !in(day,values=["Sat","Sun"])"#,
+            "Saturday",
+        ),
+        (
+            r#"day := time:dayOfWeekName() | test(day != "Sat")"#,
+            "Saturday",
+        ),
+        (r#"time:monthName(as=month) | month != "Jan""#, "January"),
+        (
+            r#"subnet(address,bits=24,as=n) | n != "203.0.113.0/24""#,
+            "203.0.113.0",
+        ),
+        (
+            r#"time:dayOfWeekName(as=day) | day!="Sat" day!="Sun""#,
+            "Saturday",
+        ),
+    ] {
+        silent_warning(query, "CQL_TEXT_NEVER_WRITTEN", hint);
+    }
+    silent_ready(&[
+        r#"time:dayOfWeekName(as=day) | day != "Saturday""#,
+        r#"time:dayOfWeekName(as=day) | not day = "Saturday""#,
+        r#"time:dayOfWeekName(as=day) | !in(day,values=["Saturday","Sunday"])"#,
+        r#"time:dayOfWeekName(as=day) | test(day != "Saturday")"#,
+        r#"time:dayOfWeekName(as=day) | !in(day,values=["SATURDAY"],ignoreCase=true)"#,
+        r#"time:monthName(as=month) | month != "January""#,
+        r#"subnet(address,bits=24,as=n) | n != "203.0.113.0""#,
+    ]);
+}
+
+#[test]
+fn position_filter_inequality_keeps_missing_rows() {
+    silent_warning(
+        r#"text:positionOf(label,character="x",as=p) | p != -1"#,
+        "CQL_TEXT_NEVER_WRITTEN",
+        "Write p=*",
+    );
+    silent_ready(&[
+        r#"text:positionOf(label,character="x",as=p) | test(p != -1)"#,
+        r#"text:positionOf(label,character="x",as=p) | p > -1"#,
+        r#"text:positionOf(label,character="x",as=p) | p >= 0"#,
+        r#"text:positionOf(label,character="x",as=p) | p = *"#,
+        r#"text:positionOf(label,character="x",as=p) | p = * | p != -1"#,
+        r#"text:positionOf(label,character="x",as=p) | p = * p != -1"#,
+    ]);
+}
+
+#[test]
+fn comparisons_above_the_edit_distance_cap_warn() {
+    let prefix = r#"d := text:editDistance(label,reference="oak",maxDistance=3)"#;
+    for comparison in ["d>3", "d>=4", "d=5", "test(4 <= d)", "test(d == 5)"] {
+        silent_warning(
+            &format!("{prefix} | {comparison}"),
+            "CQL_DISTANCE_CAP",
+            "never matches",
+        );
+    }
+    for comparison in ["d>=3", "d=3", "d!=3", "d<3", "test(d >= 3)"] {
+        silent_ready(&[&format!("{prefix} | {comparison}")]);
+    }
+    silent_ready(&[r#"d := text:editDistance(label,reference="oak",maxDistance=5) | d>3"#]);
+}
+
+#[test]
+fn expression_comparisons_use_the_written_letter_case() {
+    for (query, hint) in [
+        (r#"u := lower(label) | test(u == "ADMIN")"#, "admin"),
+        (r#"u := upper(label) | test(u != "admin")"#, "ADMIN"),
+        (
+            r#"u := lower(label) | flag := if(u != "ADMIN",then=1,else=0)"#,
+            "admin",
+        ),
+        (
+            r#"u := lower(label) | case { test("ADMIN" == u); * }"#,
+            "admin",
+        ),
+        (
+            r#"u := upper(label) | label match { * => test(u == "admin") }"#,
+            "ADMIN",
+        ),
+        (
+            r#"eval(u=lower(label), flag=if(u == "ADMIN",then=1,else=0))"#,
+            "admin",
+        ),
+    ] {
+        silent_warning(query, "CQL_TEXT_NEVER_WRITTEN", hint);
+    }
+    silent_ready(&[
+        r#"u := lower(label) | test(u == "admin")"#,
+        r#"u := upper(label) | test(u != "ADMIN")"#,
+        r#"u := lower(label) | flag := if(u != "admin",then=1,else=0)"#,
+        r#"u := lower(label) | case { test("admin" == u); * }"#,
+        r#"u := upper(label) | label match { * => test(u == "ADMIN") }"#,
+        r#"eval(u=lower(label), flag=if(u == "admin",then=1,else=0))"#,
+        r#"u := lower(label) | u := user | test(u == "ADMIN")"#,
+    ]);
+}
+
+#[test]
+fn radix_accepts_hexadecimal_field_name_words() {
+    silent_ready(&[
+        "parseInt(hex_value,as=code)",
+        "parseInt(errorHex)",
+        "parseInt(errorHEX)",
+        "parseInt(HEXValue)",
+        "parseInt(hexadecimalValue)",
+        "parseInt(payload.HEX_CODE)",
+        "parseInt(port,radix=10)",
+    ]);
+    for query in [
+        "parseInt(port)",
+        "parseInt(hexagon)",
+        "parseInt(hextet)",
+        "parseInt(chex)",
+    ] {
+        silent_warning(query, "CQL_PARSEINT_RADIX", "radix=10");
+    }
+}
+
+#[test]
+fn earlier_field_reads_suppress_guessed_output_advice() {
+    silent_ready(&[
+        "_decoded=* | base64Decode(payload) | _decoded=accepted",
+        "previous := _decoded | base64Decode(payload) | _decoded=accepted",
+        "_decoded match { accepted => base64Decode(payload) | _decoded=accepted; * => * }",
+        "_decoded match { accepted => *; * => base64Decode(payload) | previous := _decoded }",
+    ]);
+    for query in [
+        "payload=* | base64Decode(payload) | _decoded=accepted",
+        "_other match { accepted => base64Decode(payload) | _decoded=accepted; * => * }",
+        "_other match { accepted => *; * => base64Decode(payload) | previous := _decoded }",
+    ] {
+        silent_warning(query, "CQL_DEFAULT_OUTPUT", "_base64Decode");
+    }
+    silent_warning(
+        r#"_decoded=* | createEvents(["{\"payload\":\"YWJj\"}"]) | parseJson() | base64Decode(payload) | _decoded=accepted"#,
+        "CQL_DEFAULT_OUTPUT",
+        "_base64Decode",
+    );
+}
+
+#[test]
+fn position_presence_guards_are_local_to_their_alternatives() {
+    let prefix = r#"text:positionOf(label,character="x",as=p)"#;
+    silent_ready(&[
+        &format!("{prefix} | (p=* p!=-1) or kind=heartbeat"),
+        &format!("{prefix} | (p=* (p!=-1 or kind=heartbeat)) or kind=note"),
+    ]);
+    for filter in [
+        "p!=-1 or (p=* kind=heartbeat)",
+        "(other=* p!=-1) or kind=heartbeat",
+    ] {
+        silent_warning(
+            &format!("{prefix} | {filter}"),
+            "CQL_TEXT_NEVER_WRITTEN",
+            "Write p=*",
+        );
+    }
+}
+
+#[test]
+fn element_writes_invalidate_array_distance_caps() {
+    let prefix = r#"text:editDistanceAsArray(label,references=["fern","moss"],maxDistance=3,asArray="scores[]")"#;
+    silent_ready(&[
+        &format!(r#"{prefix} | "scores[0].distance" := 10 | scores[0].distance>3"#),
+        &format!(r#"{prefix} | "scores[0]" := replacement | scores[0].distance>3"#),
+        &format!(r#"{prefix} | "scores[1].reference" := "pine" | scores[0].distance>3"#),
+        &format!(r#"{prefix} | scores := replacement | scores[0].distance>3"#),
+        &format!(r#"{prefix} | "scores[0].distance" := 10 | split(scores) | scores.distance>3"#),
+    ]);
+    silent_warning(
+        &format!(r#"{prefix} | "other[0].distance" := 10 | scores[0].distance>3"#),
+        "CQL_DISTANCE_CAP",
+        "never matches",
+    );
 }

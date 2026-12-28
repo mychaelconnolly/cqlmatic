@@ -1,0 +1,7 @@
+- Warn when parseInt() relies on hexadecimal for inputs that are not identified as hexadecimal by their values or field names.
+- Flag impossible weekday, month, subnet and text-position comparisons including exclusions, and flag ineffective or impossible comparisons against capped edit distances.
+- Flag calculations, numeric aggregates and sorts that read formatted values instead of numbers.
+- Explain when length() receives an array name, setField() receives a bare target, or a later step reads the wrong default output name.
+- Flag discarded one-field transformations and time functions that consume known seconds as milliseconds.
+- Explain fractional sample() percentages and position filters that miss a match at the start.
+- Apply lowercase and uppercase comparison checks inside expressions.

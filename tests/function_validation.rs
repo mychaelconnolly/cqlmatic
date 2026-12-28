@@ -2601,7 +2601,7 @@ fn function_specific_literal_values_are_checked() {
         r#"unit:convert(x,to="MB/min")"#,
         r#"unit:convert(x,to="custom_unit")"#,
         r#"hashRewrite(field=user, salt="sample-salt_2.0")"#,
-        "parseInt(bytes, endian=little)",
+        "parseInt(bytes, endian=little, radix=16)",
         r#"parseUri(field=url, defaultBase="https://")"#,
         r#"parseUri(field=url, defaultBase="//")"#,
         "communityId(sourceip=src, destinationip=dst, proto=proto, sourceport=srcport, destinationport=dstport)",

@@ -1188,7 +1188,7 @@ impl Function {
                 .get("field")
                 .and_then(|v| v.text())
                 .unwrap_or("@rawstring"),
-            "parseTimestamp" => "@timestamp",
+            "findTimestamp" | "parseTimestamp" => "@timestamp",
             "percentage" => "_percentage",
             "range" => "_range",
             "start" => "_start",
