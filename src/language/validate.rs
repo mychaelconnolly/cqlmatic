@@ -12211,6 +12211,12 @@ fn ordered_comparison_after(mut joined: BTreeSet<String>, steps: &[Step]) -> Opt
     fn ordered(op: &str) -> bool {
         matches!(op, "<" | "<=" | ">" | ">=")
     }
+    fn literal_source<'a>(args: &BTreeMap<String, &'a Value>) -> Option<&'a String> {
+        match args.get("source") {
+            Some(Value::String(source)) => Some(source),
+            _ => None,
+        }
+    }
     fn joined_word<'a>(value: &'a Value, joined: &BTreeSet<String>) -> Option<&'a String> {
         match value {
             Value::Word(field) => joined.contains(field).then_some(field),
@@ -12218,6 +12224,10 @@ fn ordered_comparison_after(mut joined: BTreeSet<String>, steps: &[Step]) -> Opt
                 joined_word(left, joined).or_else(|| joined_word(right, joined))
             }
             Value::Unary { value, .. } => joined_word(value, joined),
+            Value::Call(call) if call.name.eq_ignore_ascii_case("getField") => {
+                let resolved = catalog::resolve(call)?;
+                literal_source(&resolved.arguments).filter(|field| joined.contains(*field))
+            }
             Value::Call(call) => call.args.iter().find_map(|a| joined_word(&a.value, joined)),
             Value::Array(values) => values.iter().find_map(|v| joined_word(v, joined)),
             _ => None,
@@ -12259,6 +12269,96 @@ fn ordered_comparison_after(mut joined: BTreeSet<String>, steps: &[Step]) -> Opt
             joined.remove(field);
         }
     }
+    fn transform(call: &Call, joined: &mut BTreeSet<String>) -> Option<()> {
+        if !row_preserving_transform(call) || call.args.iter().any(|arg| has_parameter(&arg.value))
+        {
+            return None;
+        }
+        let resolved = catalog::resolve(call)?;
+        let args = &resolved.arguments;
+        match resolved.function.name {
+            "eval" => {
+                for (field, value) in &resolved.ordered {
+                    assign(field, value, joined);
+                }
+            }
+            "default" => {}
+            "getField" => {
+                let copy = literal_source(args).is_some_and(|source| joined.contains(source));
+                let output = resolved.function.default_output(args)?;
+                if copy {
+                    joined.insert(output);
+                } else {
+                    joined.remove(&output);
+                }
+            }
+            "drop" => {
+                let drops = catalog::Drops::new(args);
+                joined.retain(|field| drops.takes(field) == Some(false));
+            }
+            "rename" => {
+                for (old, new) in catalog::rename_bindings(args) {
+                    if old != new {
+                        joined.remove(old);
+                        joined.remove(new);
+                    }
+                }
+            }
+            "select" => {
+                let fields = catalog::static_field_list(args.get("fields")?)?;
+                joined.retain(|field| {
+                    fields
+                        .iter()
+                        .any(|name| catalog::projection_matches(name, field))
+                });
+            }
+            "array:drop" | "array:rename" => {
+                let path = |name: &str| format!("{}[]", name.trim_end_matches("[]"));
+                let array = path(args.get("array")?.text()?);
+                let alias = args.get("asArray").and_then(|value| value.text()).map(path);
+                joined.retain(|field| {
+                    !crate::app::field_change_covers(&array, field)
+                        && !alias
+                            .as_ref()
+                            .is_some_and(|name| crate::app::field_change_covers(name, field))
+                });
+            }
+            "lowercase"
+                if args
+                    .get("include")
+                    .and_then(|value| value.text())
+                    .is_some_and(|mode| matches!(mode, "fields" | "both")) =>
+            {
+                return None;
+            }
+            "lowercase" => {}
+            _ => {
+                let writes = catalog::output_writes(call).filter(|writes| {
+                    writes.dynamic_prefix.is_none() && !writes.fields.is_empty()
+                })?;
+                let copy = resolved.ordered.iter().any(|(name, value)| {
+                    match resolved.function.argument_role(name) {
+                        catalog::ArgumentRole::InputField => {
+                            !catalog::fields(value).is_disjoint(joined)
+                        }
+                        catalog::ArgumentRole::Expression => joined_word(value, joined).is_some(),
+                        _ => false,
+                    }
+                });
+                // Replacing an included field ends tracking for its original value. An
+                // additional output that reads an included value carries it forward.
+                let copies = copy.then(|| &writes.fields - joined);
+                joined.retain(|field| {
+                    !writes
+                        .fields
+                        .iter()
+                        .any(|output| crate::app::field_change_covers(output, field))
+                });
+                joined.extend(copies.into_iter().flatten());
+            }
+        }
+        Some(())
+    }
     if joined.is_empty() {
         return None;
     }
@@ -12280,16 +12380,18 @@ fn ordered_comparison_after(mut joined: BTreeSet<String>, steps: &[Step]) -> Opt
                 }
             }
             Step::Call(call) if call.name.eq_ignore_ascii_case("test") => {}
-            Step::Assign { field, value } if !matches!(value, Value::Call(_)) => {
-                assign(field, value, &mut joined)
-            }
-            Step::Call(call) => {
-                let eval = catalog::resolve(call).filter(|r| r.function.name == "eval")?;
-                for (field, value) in &eval.ordered {
+            Step::Assign { field, value } => {
+                if matches!(value, Value::Call(_)) {
+                    transform(&catalog::aliased_call(field, value)?, &mut joined)?;
+                } else {
                     assign(field, value, &mut joined);
                 }
             }
+            Step::Call(call) => transform(call, &mut joined)?,
             _ => return None,
+        }
+        if joined.is_empty() {
+            return None;
         }
     }
     None

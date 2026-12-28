@@ -86,6 +86,32 @@ fn join_without_max_warns_before_a_comparison_of_a_joined_value() {
             ") | eval(seen = alert_at, gap = seen - login_at) | test(gap > 0)",
             "gap",
         ),
+        (
+            ") | user := lower(user) | test(alert_at > login_at)",
+            "alert_at",
+        ),
+        (") | lower(user) | test(alert_at > login_at)", "alert_at"),
+        (
+            ") | format(\"%s\", field=user, as=u) | test(alert_at > login_at)",
+            "alert_at",
+        ),
+        (") | drop(host) | test(alert_at > login_at)", "alert_at"),
+        (
+            ") | rename(host, as=hostname) | test(alert_at > login_at)",
+            "alert_at",
+        ),
+        (
+            ") | formatTime(\"%H\", field=login_at, as=hour) | test(alert_at > login_at)",
+            "alert_at",
+        ),
+        (
+            ") | seen_at := lower(alert_at) | test(seen_at > login_at)",
+            "seen_at",
+        ),
+        (
+            ") | lower(alert_at, as=seen_at) | test(seen_at > login_at)",
+            "seen_at",
+        ),
         (") | kind=alert | test(alert_at > login_at)", "alert_at"),
     ] {
         let query = format!("{JOIN}{rest}");
@@ -107,17 +133,19 @@ fn join_with_max_or_without_a_comparison_of_a_joined_value_is_quiet() {
         ") | test(login_at > 0)",
         ") | alert_at := login_at | test(alert_at > 0)",
         ") | eval(alert_at = login_at) | test(alert_at > 0)",
+        ") | drop(alert_at) | test(alert_at > login_at)",
+        ") | lower(user, as=alert_at) | test(alert_at > login_at)",
+        ") | alert_at := lower(user) | test(alert_at > login_at)",
+        ") | parseJson(field=message) | test(alert_at > login_at)",
+        ") | head(5) | test(alert_at > login_at)",
         ") | message=/(?<alert_at>[0-9]+)/ | test(alert_at > login_at)",
-        // The check stops at any stage other than a filter, test(), := or eval.
+        // Renaming or overwriting an included field ends tracking for that field.
         ") | rename(alert_at, as=seen_at) | test(seen_at > login_at)",
-        ") | rename(host, as=hostname) | test(alert_at > login_at)",
         ") | seen_at := rename(\"alert_at\") | test(seen_at > login_at)",
-        ") | seen_at := lower(alert_at) | test(seen_at > login_at)",
         ") | rename(alert_at, as=seen) | groupBy([user], function=count(as=seen), limit=max) | seen > 1",
         ") | groupBy([user], function=max(alert_at, as=alert_at), limit=max) | alert_at > 0",
         ") | case { kind=vpn | note := 1; * } | test(alert_at > login_at)",
         ") | kind match { vpn => note := 1; * => * } | test(alert_at > login_at)",
-        ") | formatTime(\"%H\", field=login_at, as=hour) | test(alert_at > login_at)",
     ] {
         let query = format!("{JOIN}{rest}");
         assert!(
@@ -125,6 +153,11 @@ fn join_with_max_or_without_a_comparison_of_a_joined_value_is_quiet() {
             "{query}"
         );
     }
+    let query = "kind=a | join({kind=b}, field=user, include=[time_a, time_b]) | drop(time_a) | rename(host, as=hostname) | test(time_b > @timestamp)";
+    assert_eq!(
+        messages(&ready(query), "CQL_JOIN_MAX"),
+        [join_warning("time_b")]
+    );
     let result = ready(
         "kind=login | test(login_at > 0) | join({kind=alert}, field=[user], include=[alert_at])",
     );
@@ -617,6 +650,50 @@ fn match_against_unaggregated_define_table_warns_before_ordered_comparison() {
         assert!(
             messages(&ready(quiet), "CQL_MATCH_NROWS").is_empty(),
             "{quiet}"
+        );
+    }
+}
+
+#[test]
+fn join_field_defaults_and_literal_field_reads_track_their_own_inputs() {
+    let join = "kind=login | join({kind=alert}, field=user, include=[alert_at])";
+    for (steps, expected) in [
+        (
+            "default(field=[alert_at,login_at], value=0) | test(alert_at > 1000)",
+            Some("alert_at"),
+        ),
+        (
+            "default(field=[alert_at,login_at], value=0) | test(login_at > 1000)",
+            None,
+        ),
+        (
+            r#"seen := getField("alert_at") | test(seen > login_at)"#,
+            Some("seen"),
+        ),
+        (
+            r#"getField("alert_at", as=seen) | test(seen > login_at)"#,
+            Some("seen"),
+        ),
+        (
+            r#"seen := getField(lower(alert_at)) | test(seen > login_at)"#,
+            None,
+        ),
+        (
+            "lowercase(field=[alert_at,login_at]) | test(alert_at > 1000)",
+            Some("alert_at"),
+        ),
+        (
+            "lowercase(field=[alert_at,login_at]) | test(login_at > 1000)",
+            None,
+        ),
+        (r#"getField("user", as=seen) | test(seen > login_at)"#, None),
+    ] {
+        let query = format!("{join} | {steps}");
+        let checked = ready(&query);
+        assert_eq!(
+            messages(&checked, "CQL_JOIN_MAX"),
+            expected.map(join_warning).as_slice(),
+            "{query}"
         );
     }
 }

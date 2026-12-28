@@ -1,0 +1,1 @@
+- Keep checking comparisons of included `join` fields after functions that keep every row and have known outputs, such as formatting a time, dropping an unrelated field or setting defaults per field. Copies made with a literal `getField()` name are followed too.
