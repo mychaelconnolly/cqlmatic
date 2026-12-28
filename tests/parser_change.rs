@@ -390,7 +390,7 @@ fn a_check_that_requires_observed_fields_offers_only_what_passes_it() {
 }
 
 #[test]
-fn an_unknown_repository_or_a_type_alone_keeps_its_answer() {
+fn a_type_alone_gets_parser_advice_and_an_unknown_repository_does_not() {
     let pack = pack();
     let all = "#repo=example #type=example-parser; #repo=other #type=other-parser";
     for (query, expected) in [
@@ -404,7 +404,7 @@ fn an_unknown_repository_or_a_type_alone_keeps_its_answer() {
         ),
         (
             "#type=new-parser",
-            format!("#type=new-parser matches no mapped source. Mapped selectors: {all}."),
+            format!("#type=new-parser matches no mapped source. Mapped selectors: {all}. Check the spelling. A parser change can also change #type. Run scout again, then submit confirm-target with the new source and every source to keep in expected_sources, followed by prepare-discovery."),
         ),
         (
             "#repo=exmaple",
@@ -419,8 +419,11 @@ fn an_unknown_repository_or_a_type_alone_keeps_its_answer() {
     ] {
         let result = check(query, Some(&pack), false);
         assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
-        assert!(result.diagnostics.is_empty(), "{query}: {result:?}");
-        // Which types a partial name selects is not known. `#type=*` leaves the whole repository.
+        if query.contains("#type=new*") {
+            assert!(result.diagnostics.iter().any(|d| d.code == "CQL_INCOMPLETE_MAP" && d.message.contains("example-parser")));
+        } else {
+            assert!(result.diagnostics.is_empty(), "{query}: {result:?}");
+        }
         let dated = !mapped_sources(&result).is_null();
         assert_eq!(dated, query.contains("#type=*"), "{query}: {result:?}");
     }

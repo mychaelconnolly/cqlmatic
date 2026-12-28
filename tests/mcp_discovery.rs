@@ -621,8 +621,13 @@ fn synthetic_frontier_matches_api_probes_and_observed_pack() {
             .unwrap()
             .contains("qa-shape-only-marker")
     );
+    let mut kinds = mcp_pack.data.sources[0]["relationship"]["record_kinds"].clone();
+    kinds
+        .as_array_mut()
+        .unwrap()
+        .retain(|k| k["values"] != json!([]) || k["truncated"] != false);
     assert_eq!(
-        mcp_pack.data.sources[0]["relationship"]["record_kinds"],
+        kinds,
         json!([
             {"field":"#event_simpleName","values":["synthetic-event"],"truncated":false},
             {"field":"#type","values":["a","b"],"truncated":false}

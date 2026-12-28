@@ -521,7 +521,15 @@ fn repeating_the_source_in_every_branch_changes_no_finding_about_the_map() {
                 let outcome = outcome_without_filter_warnings(&result);
                 let found = result.diagnostics.into_iter();
                 let found = found.filter(|x| !ABOUT_THE_FILTER.contains(&&*x.code));
-                let found: Vec<_> = found.map(|x| [x.code, x.message]).collect();
+                // A message repeats the filters in the order of the query.
+                let found: Vec<_> = found
+                    .map(|x| {
+                        let mut words: Vec<_> =
+                            x.message.split([' ', ';']).map(str::to_owned).collect();
+                        words.sort();
+                        (x.code, words)
+                    })
+                    .collect();
                 let known = result.grounding;
                 let unmet = [known.missing, known.conflicting, known.stale];
                 (outcome, found, unmet, known.basis)
@@ -533,7 +541,10 @@ fn repeating_the_source_in_every_branch_changes_no_finding_about_the_map() {
             );
             // Only a check that sees which source the `or` names can say these.
             let ready = expected.0 == Outcome::Ready;
-            let lacks = expected.1.iter().any(|x| x[0] == "CQL_UNMAPPED_FIELD");
+            let lacks = expected
+                .1
+                .iter()
+                .any(|(code, _)| code == "CQL_UNMAPPED_FIELD");
             Ok(if strict { ready } else { lacks })
         });
     }

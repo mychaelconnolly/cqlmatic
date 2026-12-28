@@ -261,7 +261,7 @@ fn rows(query: &str, world: World) -> Value {
                 .map(|field| json!({"field":field}))
                 .collect::<Vec<_>>()
         )
-    } else if query.contains("groupBy([#event.dataset]") {
+    } else if query.contains("#event.dataset], function=count(as=events)") {
         json!([{"total":events}])
     } else if query.contains("stats([count(as=total)") {
         let mut row = json!({"total":events});

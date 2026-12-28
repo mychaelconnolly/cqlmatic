@@ -506,7 +506,6 @@ fn match_patterns_preserve_source_context() {
     for query in [
         r#"#repo match { "other" => user=* }"#,
         r#"#repo=example | #repo match { "other" => user=* }"#,
-        r#"#repo match { "exam*" => user=* }"#,
         r#"#repo match { /other/ => user=* }"#,
         r#"#repo=/(?<source>other)/ | user=*"#,
         r#"#repo=other user=/(?<x>a)/ | user=*"#,
@@ -524,6 +523,7 @@ fn match_patterns_preserve_source_context() {
     for query in [
         r#"#repo=example | user = /(?<x>a)/ | x=*"#,
         r#"#repo match { "example" => user=* }"#,
+        r#"#repo match { "exam*" => user=* }"#,
         r#"#repo=example | case { user = /(?<x>a)/ | x=* }"#,
         r#"#repo=example | drop([x]) | default(field=x,value="none") | x=*"#,
         r#"#repo=example | select([user]) | default(field=x,value="none") | x=*"#,

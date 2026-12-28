@@ -49,6 +49,22 @@ fn blocks(pack: &Pack, filter: &str) -> bool {
     blocked
 }
 
+/// A measured zero rules out the source and yields one note about the filter.
+fn absent_tag(pack: &Pack, filter: &str) {
+    let result = check(pack, filter);
+    assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+    let warnings = field_warnings(&result);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].0, "CQL_INCOMPLETE_MAP");
+    assert!(
+        warnings[0]
+            .1
+            .contains(&format!("No mapped source matches {filter}")),
+        "{warnings:?}"
+    );
+    assert!(result.grounding.mapped_sources.is_empty());
+}
+
 /// The windows of the searches of these kinds.
 fn windows(probes: &[discovery::Probe], kinds: &[&str]) -> Vec<String> {
     let probes = probes.iter().filter(|p| kinds.contains(&p.kind.as_str()));
@@ -128,9 +144,9 @@ fn a_small_source_is_listed_over_the_whole_window() {
         assert!(windows(&probes, &["kind-fieldset"]).is_empty());
         assert!(!blocks(&pack, "backup.status=failed"));
         assert!(!blocks(&pack, "#event.outcome=failure"));
-        // A name that the whole window does not have still stops the query.
+        // A missing data field stops the query. A tag filter describes a selection.
         assert!(blocks(&pack, "backup.result=failed"));
-        assert!(blocks(&pack, "#event.kind=alert"));
+        absent_tag(&pack, "#event.kind=alert");
         assert_eq!(listing(&pack), json!(["complete", null]));
     }
 }
@@ -179,10 +195,11 @@ fn a_name_missing_from_a_sample_does_not_stop_a_query() {
                 "event.actoin",
                 "event_action",
                 "#event.action",
-                "#Vendor",
             ] {
                 assert!(blocks(pack, &format!("{near}=allow")), "{near}");
             }
+            // The vendor tag is measured separately from the similarly named #vendor.
+            absent_tag(pack, "#Vendor=allow");
             // Other fields can differ from a listed one in a digit or in a short word.
             for other in ["RemoteAddressIP6", "source.id", "event.reaction"] {
                 assert!(!blocks(pack, &format!("{other}=x")), "{other}");
@@ -207,7 +224,7 @@ fn a_tag_missing_from_a_list_that_stopped_early_does_not_stop_a_query() {
         assert_eq!(field_warnings(&result)[0].0, "CQL_INCOMPLETE_MAP");
     }
     // A tag that no event of the whole window has is not one that the list left out.
-    assert!(blocks(&long(1), "#event.kind=alert"));
+    absent_tag(&long(1), "#event.kind=alert");
 }
 
 /// The day with ten more minutes after it.
@@ -406,7 +423,11 @@ fn only_a_request_makes_a_dataset_a_kind_of_record_in_full() {
     let kinds = |r: &DiscoverRequest| {
         let (_, pack, _) = alerts(100).discover(r);
         let kinds = pack.data.sources[0]["relationship"]["record_kinds"].clone();
-        let kinds = kinds.as_array().unwrap().iter();
+        let kinds = kinds
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|k| k["values"] != json!([]) || k["truncated"] != false);
         Vec::from_iter(kinds.map(|kind| kind["field"].as_str().unwrap().to_string()))
     };
     let mut r = request(None);

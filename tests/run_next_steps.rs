@@ -149,7 +149,7 @@ fn environment() -> Value {
 }
 /// Ten events with one field, `user`, and no tags.
 fn rows(query: &str) -> Value {
-    if query.contains("groupBy([#event.dataset]") {
+    if query.contains("#event.dataset], function=count(as=events)") {
         json!([{"total":10}])
     } else if query.contains("| fieldset()") {
         json!([{"field":"user"}])
@@ -174,7 +174,7 @@ fn rows(query: &str) -> Value {
 }
 /// The same rows for a source with so many events that its fields come from the last 15 minutes.
 fn busy_rows(query: &str) -> Value {
-    if query.contains("groupBy([#event.dataset]") {
+    if query.contains("#event.dataset], function=count(as=events)") {
         json!([{"total":60_000}])
     } else {
         rows(query)

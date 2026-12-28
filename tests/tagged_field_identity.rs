@@ -790,7 +790,7 @@ fn completed_poll_recovery_and_next_probe_preserve_field_measurement_warning() {
         let query = probe["arguments"]["query_string"].as_str().unwrap();
         let rows = if query.contains("fieldset()") {
             json!([{"field":"user"}])
-        } else if query.contains("groupBy([#event.dataset]") {
+        } else if query.contains("#event.dataset], function=count(as=events)") {
             json!([{"#event.dataset":"synthetic","events":10,"total":10}])
         } else if query.contains("stats([count(as=total)") {
             let mut row = json!({"total":10});

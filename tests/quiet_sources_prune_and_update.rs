@@ -178,7 +178,7 @@ impl World {
         };
         if query.contains("| fieldset()") {
             json!([{"field":"user"},{"field":format!("{source}_field")}])
-        } else if query.contains("groupBy([#event.dataset]") {
+        } else if query.contains("#event.dataset], function=count(as=events)") {
             // A field run's volume search also lists datasets; these sources have none.
             json!([{"total":self.0[source]}])
         } else if query.contains("count(field=\"#event_simpleName\"") {
