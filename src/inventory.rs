@@ -2314,6 +2314,7 @@ impl QueryObservation {
                     .any(|field| !field.value_shapes.is_empty())
             });
         let mut fields = BTreeMap::<String, (u64, Vec<String>)>::new();
+        let mut earlier_shapes = BTreeMap::<String, Vec<String>>::new();
         for row in normalized.rows {
             if let (Some(family), Some(value)) = (&event_family, row.get("#event_simpleName"))
                 && value.as_str() != Some(family)
@@ -2358,10 +2359,16 @@ impl QueryObservation {
                     _ => true,
                 };
                 if positive {
+                    let earlier = earlier_shapes.entry(field.clone()).or_default();
                     let (rows, shapes) = fields.entry(field).or_default();
                     *rows += 1;
                     if record_shapes && let Some(tag) = crate::value_shapes::classify(&value) {
                         crate::value_shapes::insert(shapes, tag);
+                    }
+                    if record_shapes
+                        && let Some(tag) = crate::value_shapes::classify_through_0_1_20(&value)
+                    {
+                        crate::value_shapes::insert(earlier, tag);
                     }
                 }
             }
@@ -2397,6 +2404,21 @@ impl QueryObservation {
                     return Err(fail("Retained observation time differs from this import."));
                 }
                 time.clone_from(original);
+            }
+            // A record of an earlier release keeps the shapes that release gave.
+            if saved
+                .fields
+                .iter()
+                .map(|field| &field.value_shapes)
+                .eq(earlier_shapes.values())
+            {
+                for (field, shapes) in observation
+                    .fields
+                    .iter_mut()
+                    .zip(earlier_shapes.into_values())
+                {
+                    field.value_shapes = shapes;
+                }
             }
         }
         observation.id = observation.digest()?;

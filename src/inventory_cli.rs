@@ -2726,6 +2726,9 @@ fn answer_reason(code: &str) -> Option<&'static str> {
         "DISCOVERY_VALUES_NOT_APPLIED" => {
             "Discovery completed. Values for a requested field were left out. Read the full step output or receipt for the details."
         }
+        "DISCOVERY_NAMES_NOT_APPLIED" => {
+            "Discovery completed. Field names that a map cannot hold were left out. Read the full step output or receipt for the names."
+        }
         "DISCOVERY_PARTIAL_LISTING" => {
             "Discovery completed. A source can have more field names than its field listing returned. The map holds the returned names, and other names are not proven absent."
         }

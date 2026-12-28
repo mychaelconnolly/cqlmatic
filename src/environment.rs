@@ -1365,6 +1365,17 @@ fn id(v: &Value) -> &str {
 fn valid_entity_id(s: &str, prefix: &str) -> bool {
     s.starts_with(prefix) && s.len() > prefix.len() && s.chars().all(|c| !c.is_control())
 }
+/// Why no map can hold a field of this name, written with its `#` for a tag.
+pub(crate) fn field_name_problem(name: &str) -> Option<&'static str> {
+    let path = name.strip_prefix('#').unwrap_or(name);
+    if path.trim().is_empty() {
+        Some("no visible text")
+    } else if path.chars().any(char::is_control) {
+        Some("control character")
+    } else {
+        None
+    }
+}
 fn required_text(s: &str) -> bool {
     !s.trim().is_empty() && !s.contains('\0')
 }
