@@ -4,3 +4,4 @@
 - Check warns when a leading plus in an expression reads a field name, including before digits.
 - Check points out unquoted addresses, versions, dates, uppercase Booleans and other literal spellings that an expression reads as fields or arithmetic.
 - Check explains how to test for missing values when comparisons use bare `NULL`, `None` or `nil`.
+- Check flags accidental comparisons of Boolean results and order comparisons with nonnumeric text, and explains that copyEvent() works only in parsers.

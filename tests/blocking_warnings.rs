@@ -427,6 +427,8 @@ const CASES: &[(&str, &str, &str)] = &[
         r#"full := user + "@" + domain"#,
         r#"full := format("%s@%s", field=[user, domain])"#,
     ),
+    ("CQL_TRUTH_OPERAND", "test(!a == 5)", "test(a != 5)"),
+    ("CQL_TEXT_ORDER", r#"test(s < "b")"#, r#"test(s == "b")"#),
     ("CQL_MODULO_SPACING", "x := count%2", "x := count % 2"),
     ("CQL_OPERATOR_SPACING", "x := -1*b", "x := -1 * b"),
     (

@@ -264,7 +264,7 @@ fn an_outer_value_of_a_nested_grouping_is_equal_in_every_row_of_its_key() {
 fn join_compared_on_its_own_key_is_quiet() {
     for query in [
         "kind=conn | join({flagged=true}, field=local_port, key=port, include=port) | port > 1023 | count()",
-        "kind=conn | join({flagged=true}, field=[user], include=[user]) | test(user > \"m\")",
+        "kind=conn | join({flagged=true}, field=[port], include=[port]) | test(port > \"1023\")",
     ] {
         assert!(
             messages(&ready(query), "CQL_JOIN_MAX").is_empty(),

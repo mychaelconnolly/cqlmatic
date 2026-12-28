@@ -943,7 +943,9 @@ impl Checker<'_> {
     }
 
     fn unknown_function(&self, call: &Call, scalar: bool) -> String {
-        if self.advises {
+        if call.name.eq_ignore_ascii_case("copyEvent") {
+            "copyEvent() works only in a parser, not in a search.".into()
+        } else if self.advises {
             advice::names::unknown(&self.function_site(call, scalar), call)
         } else {
             catalog::unknown_function(&call.name, "", false)
@@ -4383,6 +4385,15 @@ impl Checker<'_> {
                             None,
                         );
                     }
+                }
+                if let Some((code, message)) =
+                    advice::operands::warning(v, self.query, self.stage_range, self.advises)
+                {
+                    let mut diagnostic = Diagnostic::warning(code, message);
+                    diagnostic.span = range
+                        .as_ref()
+                        .map(|r| Box::new(span(self.query, r.start, r.end)));
+                    self.diagnostics.push(diagnostic);
                 }
                 if self.track_times && (comparison || op == "-") {
                     for (candidate, other) in [
@@ -11216,7 +11227,7 @@ fn date_text<'a>(query: &'a str, value: &'a Value) -> Option<&'a str> {
 
 /// A date with an optional time, as the text to repeat and its epoch milliseconds.
 /// Without an offset it counts as UTC.
-fn date_milliseconds(text: &str) -> Option<(String, i128)> {
+pub(super) fn date_milliseconds(text: &str) -> Option<(String, i128)> {
     let (date, rest) = text.split_at_checked(10)?;
     let clock = match rest {
         "" => "00:00",
