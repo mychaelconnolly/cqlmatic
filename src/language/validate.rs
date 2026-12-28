@@ -20,6 +20,7 @@ pub struct Report {
 }
 
 pub const GROUPBY_DEFAULT_LIMIT: &str = "groupBy without limit defaults to 20,000 groups and can discard groups before a later sort or row cap. Consider limit=max and verify execution completeness.";
+pub const GROUPBY_MAX_LIMIT: &str = "limit=max still has group and memory ceilings; check the executed result for a cap hit and verify completeness.";
 pub(crate) const IMPLICIT_TAIL_CODE: &str = "CQL_IMPLICIT_TAIL";
 pub(crate) const IMPLICIT_TAIL_ROWS: usize = 200;
 
@@ -5315,9 +5316,10 @@ impl Checker<'_> {
                     true,
                 );
             } else if args.get("limit").and_then(|v| v.text()) == Some("max") {
-                self.info("CQL_GROUPBY_LIMIT", "limit=max still has group and memory ceilings; check the executed result for a cap hit and verify completeness.", Some(c));
-            } else if args.contains_key("limit") {
-                self.info("CQL_GROUPBY_LIMIT", "groupBy can discard groups before a later sort or row cap. Consider limit=max and verify execution completeness.", Some(c));
+                self.info("CQL_GROUPBY_LIMIT", GROUPBY_MAX_LIMIT, Some(c));
+            } else if let Some(limit) = args.get("limit") {
+                let limit = limit.text().map_or_else(|| limit.render(), str::to_owned);
+                self.info("CQL_GROUPBY_LIMIT", format!("groupBy(limit={limit}) keeps at most {limit} groups, not the largest ones, and drops the rest without a warning. Use limit=max. For only the largest groups, put the limit on a sort() after it."), Some(c));
             } else {
                 self.info("CQL_GROUPBY_LIMIT", GROUPBY_DEFAULT_LIMIT, Some(c));
             }
