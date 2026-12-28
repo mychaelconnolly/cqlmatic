@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tarfile
@@ -235,6 +236,16 @@ class ReleaseTests(unittest.TestCase):
                               'https://example.com/?path=synthetic-private-cache/artifact'):
                     with self.subTest(encoding=encoding, kind='private prefix'), self.assertRaisesRegex(ValueError, 'Private build path'):
                         RELEASE.public_bytes(value.encode(encoding), 'synthetic private prefix')
+
+    def test_guides_inside_the_program_hold_no_absolute_path(self):
+        # The release check reads the program, so an example path in a built-in guide stops the release.
+        root = Path(__file__).resolve().parents[1]
+        guides = {name for source in (root / "src").rglob("*.rs")
+                  for name in re.findall(r'include_str!\("(?:\.\./)+([^"]+\.md)"\)', source.read_text(encoding="utf-8"))}
+        self.assertIn("docs/QUERY-REFERENCE.md", guides)
+        for guide in sorted(guides):
+            with self.subTest(guide=guide):
+                RELEASE.public_bytes((root / guide).read_bytes(), guide)
 
     def test_only_exact_public_literals_are_normalized_without_hiding_adjacent_paths(self):
         neutral = ('/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs',
