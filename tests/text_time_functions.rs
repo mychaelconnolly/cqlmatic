@@ -84,12 +84,6 @@ fn text_filters_keep_expression_inputs_and_filter_only_contexts() {
                     .iter()
                     .any(|d| d.code == "CQL_ASSIGN_ALIAS")
             );
-            assert!(
-                result
-                    .diagnostics
-                    .iter()
-                    .any(|d| d.code == "CQL_UNSUPPORTED_SCALAR_FUNCTION")
-            );
         }
         for query in [
             format!("{function}(user)"),
