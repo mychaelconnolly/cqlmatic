@@ -138,6 +138,29 @@ fn free_text_regex_signs_and_branch_filters() {
 }
 
 #[test]
+fn regex_intent_takes_priority_over_impossible_day_name_text() {
+    for input in [
+        r#"day="Monday|Tuesday""#,
+        r#"in(day, values=["Monday|Tuesday"])"#,
+        r#"test(day == "Monday|Tuesday")"#,
+        r#"case { day="Monday|Tuesday"; * }"#,
+    ] {
+        let query = format!("time:dayOfWeekName(as=day) | {input}");
+        warns(&query, "CQL_PATTERN_AS_TEXT", "day=/^(?:Monday|Tuesday)$/");
+    }
+    warns(
+        "time:dayOfWeekName(as=day) | day=^Monday",
+        "CQL_TEXT_NEVER_WRITTEN",
+        "never writes",
+    );
+    let mixed = check(r#"time:dayOfWeekName(as=day) | in(day, values=["Monday|Tuesday", "Weds"])"#);
+    assert!(mixed.diagnostics.iter().any(|d| {
+        d.code == "CQL_TEXT_NEVER_WRITTEN" && d.message.contains("never writes \"Weds\"")
+    }));
+    ready("time:dayOfWeekName(as=day) | day=/^(?:Monday|Tuesday)$/");
+}
+
+#[test]
 fn globs_paths_and_other_argument_roles_stay_quiet() {
     for glob in [
         "10.*",

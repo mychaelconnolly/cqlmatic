@@ -123,7 +123,7 @@ pub struct Advisory {
     pub code: &'static str,
     pub message: String,
     pub informational: bool,
-    pub(crate) sample_field: Option<String>,
+    pub(crate) compared_pattern: Option<(String, String)>,
     pub range: Option<std::ops::Range<usize>>,
 }
 

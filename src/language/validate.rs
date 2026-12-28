@@ -1749,11 +1749,12 @@ impl Checker<'_> {
                 .filter(|range| !range.is_empty())
                 .map(|range| (range.start, range.end));
             self.late_text = Some((String::new(), None));
+            let mut quoted_comparisons = Vec::new();
             for (_, advice) in p.advisories.iter().filter(|(stage, _)| *stage == index) {
                 if advice.code == "CQL_PATTERN_AS_TEXT"
-                    && (advice.sample_field.is_none() && after_aggregate && !unknown_rows
+                    && (advice.compared_pattern.is_none() && after_aggregate && !unknown_rows
                         || self.pattern_samples.is_none_or(|observed| {
-                            advice.sample_field.as_ref().is_some_and(|field| {
+                            advice.compared_pattern.as_ref().is_some_and(|(field, _)| {
                                 observed(field, TextPattern::QuotedRegex, self.nesting > 1)
                             })
                         }))
@@ -1795,6 +1796,9 @@ impl Checker<'_> {
                     .map(|range| Box::new(span(self.query, range.start, range.end)))
                     .or_else(|| self.location(None));
                 self.diagnostics.push(diagnostic);
+                if let Some((field, text)) = &advice.compared_pattern {
+                    quoted_comparisons.push((field.as_str(), text.as_str()));
+                }
             }
             let transformed;
             let step = if let Step::Filter(filter) = original_step
@@ -1968,7 +1972,7 @@ impl Checker<'_> {
                     {}
                 _ => filter_facts.clear(),
             }
-            self.texts_never_written(&p.steps[..index], step);
+            self.texts_never_written(&p.steps[..index], step, &quoted_comparisons);
             match step {
                 Step::Filter(f) => {
                     let tested_present = fields_proven_present(f);
@@ -4357,6 +4361,27 @@ impl Checker<'_> {
                 range,
             } => {
                 let comparison = matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=");
+                let mut reported_pattern = false;
+                if matches!(op.as_str(), "==" | "!=")
+                    && let (Value::Word(field), Value::String(pattern)) = match (left.as_ref(), right.as_ref()) {
+                        (Value::String(_), Value::Word(_)) => (right.as_ref(), left.as_ref()),
+                        values => values,
+                    }
+                {
+                    if let Some(call) = test_filter
+                        && let Some(intent) = self.quoted_intent(Some(field), pattern)
+                    {
+                        let form = intent.term(Some(field), op == "!=", false);
+                        self.emit("CQL_PATTERN_AS_TEXT", quoted_patterns::message(Some(&form)), Some(call), true);
+                        reported_pattern = true;
+                    } else if pattern.contains('*') {
+                        self.info(
+                            "CQL_EXPRESSION_WILDCARD",
+                            "Expression equality compares * as literal text. For pattern matching, use wildcard(pattern=..., field=...) or a field filter.",
+                            None,
+                        );
+                    }
+                }
                 if self.track_times && (comparison || op == "-") {
                     for (candidate, other) in [
                         (left.as_ref(), right.as_ref()),
@@ -4379,13 +4404,15 @@ impl Checker<'_> {
                     }
                 }
                 if comparison {
-                    if let Value::Word(field) = left.as_ref() {
-                        self.silent_test(field, op, right);
-                    } else if let Value::Word(field) = right.as_ref() {
-                        let reversed = match op.as_str() {
-                            "<" => ">", ">" => "<", "<=" => ">=", ">=" => "<=", _ => op,
-                        };
-                        self.silent_test(field, reversed, left);
+                    if !reported_pattern {
+                        if let Value::Word(field) = left.as_ref() {
+                            self.silent_test(field, op, right);
+                        } else if let Value::Word(field) = right.as_ref() {
+                            let reversed = match op.as_str() {
+                                "<" => ">", ">" => "<", "<=" => ">=", ">=" => "<=", _ => op,
+                            };
+                            self.silent_test(field, reversed, left);
+                        }
                     }
                     match (left.as_ref(), right.as_ref()) {
                         (Value::Word(field), Value::Number(literal))
@@ -4421,25 +4448,6 @@ impl Checker<'_> {
                         None,
                         true,
                     );
-                }
-                if matches!(op.as_str(), "==" | "!=")
-                    && let (Value::Word(field), Value::String(pattern)) = match (left.as_ref(), right.as_ref()) {
-                        (Value::String(_), Value::Word(_)) => (right.as_ref(), left.as_ref()),
-                        values => values,
-                    }
-                {
-                    if let Some(call) = test_filter
-                        && let Some(intent) = self.quoted_intent(Some(field), pattern)
-                    {
-                        let form = intent.term(Some(field), op == "!=", false);
-                        self.emit("CQL_PATTERN_AS_TEXT", quoted_patterns::message(Some(&form)), Some(call), true);
-                    } else if pattern.contains('*') {
-                        self.info(
-                            "CQL_EXPRESSION_WILDCARD",
-                            "Expression equality compares * as literal text. For pattern matching, use wildcard(pattern=..., field=...) or a field filter.",
-                            None,
-                        );
-                    }
                 }
                 let sum = op == "+";
                 let text_advice = if sum && !in_sum && sum_has_text(v) {
@@ -7044,9 +7052,15 @@ impl Checker<'_> {
     }
 
     /// Comparisons with texts that the function before them never writes into the field.
-    fn texts_never_written(&mut self, before: &[Step], step: &Step) {
+    fn texts_never_written(&mut self, before: &[Step], step: &Step, quoted: &[(&str, &str)]) {
         let mut compared = BTreeMap::new();
-        compared_texts(step, &mut compared);
+        compared_texts(step, &mut compared, &|field, text, membership| {
+            if membership {
+                self.quoted_intent(Some(field), text).is_some()
+            } else {
+                quoted.contains(&(field, text))
+            }
+        });
         for (field, texts) in compared {
             // The branch itself checks new output facts with its own incoming state.
             if !matches!(step, Step::Case(_))
@@ -9245,8 +9259,16 @@ impl WrittenTexts {
 }
 
 /// The fields that a step compares with whole texts, and these texts.
-fn compared_texts<'a>(step: &'a Step, found: &mut BTreeMap<&'a str, Vec<&'a str>>) {
-    fn listed<'a>(call: &'a Call, found: &mut BTreeMap<&'a str, Vec<&'a str>>) {
+fn compared_texts<'a>(
+    step: &'a Step,
+    found: &mut BTreeMap<&'a str, Vec<&'a str>>,
+    reported_pattern: &impl Fn(&str, &str, bool) -> bool,
+) {
+    fn listed<'a>(
+        call: &'a Call,
+        found: &mut BTreeMap<&'a str, Vec<&'a str>>,
+        reported_pattern: &impl Fn(&str, &str, bool) -> bool,
+    ) {
         let Some(args) = catalog::resolve(call)
             .filter(|resolved| resolved.function.name == "in")
             .map(|resolved| resolved.arguments)
@@ -9259,30 +9281,42 @@ fn compared_texts<'a>(step: &'a Step, found: &mut BTreeMap<&'a str, Vec<&'a str>
                 .get("ignoreCase")
                 .is_none_or(|value| value.boolean() == Some(false))
         {
-            for text in values.items().iter().filter_map(|value| value.text()) {
-                found.entry(field).or_default().push(text);
+            for value in values.items() {
+                if let Some(text) = value.text()
+                    && !(matches!(value, Value::String(_)) && reported_pattern(field, text, true))
+                {
+                    found.entry(field).or_default().push(text);
+                }
             }
         }
     }
-    fn filtered<'a>(filter: &'a Filter, found: &mut BTreeMap<&'a str, Vec<&'a str>>) {
+    fn filtered<'a>(
+        filter: &'a Filter,
+        found: &mut BTreeMap<&'a str, Vec<&'a str>>,
+        reported_pattern: &impl Fn(&str, &str, bool) -> bool,
+    ) {
         match filter {
             Filter::Compare {
                 field,
                 op,
                 value: Pattern::Text(text),
                 parameterized: false,
-            } if matches!(op.as_str(), "=" | "!=") => found.entry(field).or_default().push(text),
-            Filter::And(filters) | Filter::Or(filters) => {
-                filters.iter().for_each(|filter| filtered(filter, found));
+            } if matches!(op.as_str(), "=" | "!=") && !reported_pattern(field, text, false) => {
+                found.entry(field).or_default().push(text);
             }
-            Filter::Not(filter) => filtered(filter, found),
-            Filter::Call(call) => listed(call, found),
+            Filter::And(filters) | Filter::Or(filters) => {
+                for filter in filters {
+                    filtered(filter, found, reported_pattern);
+                }
+            }
+            Filter::Not(filter) => filtered(filter, found, reported_pattern),
+            Filter::Call(call) => listed(call, found, reported_pattern),
             _ => {}
         }
     }
     match step {
-        Step::Filter(filter) => filtered(filter, found),
-        Step::Call(call) => listed(call, found),
+        Step::Filter(filter) => filtered(filter, found, reported_pattern),
+        Step::Call(call) => listed(call, found, reported_pattern),
         Step::Match { field, arms } => {
             for (pattern, _) in arms {
                 if let Pattern::Text(text) = pattern {
@@ -9293,7 +9327,7 @@ fn compared_texts<'a>(step: &'a Step, found: &mut BTreeMap<&'a str, Vec<&'a str>
         Step::Case(branches) => branches
             .iter()
             .filter_map(|branch| branch.steps.first())
-            .for_each(|step| compared_texts(step, found)),
+            .for_each(|step| compared_texts(step, found, reported_pattern)),
         _ => {}
     }
 }

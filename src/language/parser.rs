@@ -745,7 +745,7 @@ fn empty_stage_advice(pipe: usize, message: &str, informational: bool) -> Adviso
         code: "CQL_EMPTY_STAGE",
         message: message.into(),
         informational,
-        sample_field: None,
+        compared_pattern: None,
         range: Some(pipe..pipe + 1),
     }
 }
@@ -1323,7 +1323,7 @@ impl<'a> Parser<'a> {
                             code: "CQL_STRING_ESCAPE_CONTROL",
                             message,
                             informational: false,
-                            sample_field: None,
+                            compared_pattern: None,
                             range: Some(string.range),
                         });
                     } else if string.usage == StringUse::Regex
@@ -1335,7 +1335,7 @@ impl<'a> Parser<'a> {
                                 r"The regex receives \{escape}. Write \\{escape} in the quoted argument to express it without an unknown string escape."
                             ),
                             informational: true,
-                            sample_field: None,
+                            compared_pattern: None,
                             range: Some(string.range),
                         });
                     }
@@ -1737,7 +1737,7 @@ impl<'a> Parser<'a> {
             code: "CQL_FIELD_EXISTS_TEXT",
             message: format!("This searches two text terms. To require the field, write {name}=*."),
             informational: false,
-            sample_field: None,
+            compared_pattern: None,
             range: Some(field.start..exists.end),
         });
         true
@@ -1869,7 +1869,7 @@ impl<'a> Parser<'a> {
             code,
             message: message.into(),
             informational,
-            sample_field: None,
+            compared_pattern: None,
             range,
         });
     }
@@ -2174,7 +2174,7 @@ impl<'a> Parser<'a> {
                     "{reason} {hint}. To search for the phrase, put it in double quotes."
                 ),
                 informational: false,
-                sample_field: None,
+                compared_pattern: None,
                 range: Some(start..end),
             });
         }
@@ -2689,7 +2689,7 @@ impl<'a> Parser<'a> {
                 code: "CQL_PATTERN_AS_TEXT",
                 message: quoted_patterns::message(form.as_deref()),
                 informational: false,
-                sample_field: field.map(str::to_owned),
+                compared_pattern: field.map(|field| (field.to_owned(), text.clone())),
                 range: Some(range),
             });
         }
@@ -3498,7 +3498,7 @@ impl<'a> Parser<'a> {
                             "The platform reads {field} as a field name. Leave out the plus sign, or add 0 to the intended field to use its numeric value."
                         ),
                         informational: false,
-                        sample_field: None,
+                        compared_pattern: None,
                         range: Some(start..end),
                     });
                 }
