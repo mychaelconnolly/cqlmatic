@@ -1954,7 +1954,10 @@ mod tests {
         let mut client =
             FalconClient::new_for_test(base, test_credentials(), Duration::from_secs(10));
         let deadline = Instant::now() + Duration::from_secs(10);
-        client.token = Some(("synthetic-token".into(), deadline));
+        client.token = Some((
+            "synthetic-token".into(),
+            Instant::now() + Duration::from_secs(3600),
+        ));
         client.list_parsers(0, 100, deadline).unwrap();
         client.parser_page(100, 100, true, deadline).unwrap();
         let requests = server.join().unwrap();
