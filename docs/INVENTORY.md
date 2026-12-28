@@ -55,7 +55,7 @@ Inventory resume and dispatch require the run's verified starting pack to match 
 
 Retained checkpoints from the running producer gain this association when inventory next prepares or dispatches discovery, capability, refresh or scout work, or resumes discovery or capabilities. The association preserves accepted captures and the original allowance. Before association, an older checkpoint opened directly has the same format as an independent standalone run; ownership cannot be inferred from its filename or package version. Continue current-producer and owner-bound work through inventory. Unowned work from an earlier producer can use [standalone recovery](#recover-an-unowned-earlier-release-run).
 
-Checkpoint inspection supports format 2 from producers 0.1.0–0.1.19 and format 3 from producers 0.1.6–0.1.19, in addition to the running producer's supported formats. Inspection validates every lifecycle status using the same request, capture, artifact and ownership checks. A different supported producer is not evidence of tampering. Unknown, future, malformed or unsupported producer/format combinations remain rejected.
+Checkpoint inspection supports format 2 from producer 0.1.0 and later, and format 3 from producer 0.1.6 and later, up to the running producer. Inspection validates every lifecycle status using the same request, capture, artifact and ownership checks. A different supported producer is not evidence of tampering. Unknown, future, malformed or unsupported producer/format combinations remain rejected.
 
 Dispatch, resume, step, pause, settlement, activation and cleanup remain pinned to the checkpoint's exact producing version. Selecting a run from another producer returns `MCP_STATE_PRODUCER` before inventory migration, failure recording or association of sibling checkpoints. That refusal preserves the inventory and every retained checkpoint. Foreign checkpoints are never rewritten to add ownership metadata.
 
@@ -317,7 +317,7 @@ Refresh is manual. Open `cqlmatic env inventory` and choose **More options → R
 
 Refresh emits one fixed census, `groupBy([#repo, #type, @sourcetype], function=[count(as=events), max(@timestamp, as=last_event)], limit=max)`, against the exact confirmed view. `last_event` is the time of each source's newest event. Saved scouts and refreshes of earlier releases, whose census counts events only, stay valid. Full mode does not widen a continuing refresh to `search-all`. Confirm the target, window, authorization and finite search lifetime before dispatch. A grouped response can be small while searching a substantial window; the result size is not a cost guarantee.
 
-**Before preparing a refresh or function checks**, ask the host operator for the provider-enforced maximum search lifetime and how they verified it for this session. Obtain the session ID and target from that host. Record the actual verification time, reference and evidence in a private file matching `refresh_host_evidence` from `cqlmatic --schema inventory`. A local timeout, a successful search or the example below cannot supply this proof. If the host cannot verify it, leave the operation pending and keep using the existing map.
+**Before preparing a refresh or function checks**, ask the host operator for the provider-enforced maximum search lifetime and how they verified it for this session. Obtain the session ID and target from that host. Record the actual verification time, reference and evidence in a private file matching `refresh_host_evidence` from `cqlmatic --schema inventory`. A local timeout, a successful search or the example below cannot supply this proof. If the host cannot verify it, leave the operation pending and keep using the existing map. You can still [renew the map or add a source](#renew-a-map-or-add-a-source), which needs no such proof.
 
 The protected host evidence for `prepare-refresh` is a strict object:
 
@@ -338,6 +338,68 @@ Source identity remains the exact `(repo,type)` selector pair: a new type under 
 Query-only field hints remain unverified suggestions. Status and acknowledgements use the same list of open fields. When an import or a qualifying capture covers part of an older request, the original request stays on file. A discovery run for that exact source must supply eligible measurements to resolve the work. An earlier measurement or an unfinished source review can keep it open even if the field appears in the pack. For separate pending inventory work, each new revision stays visible until acknowledged or resolved. Choosing **later** persists the work and the **More options \* → Settings \*** markers across later processes. Settings lists the exact selectors, fields and revisions; review continues through target confirmation and bounded discovery. Acknowledgement, mode changes and successful shallow refresh do not complete that work. An applicable successful inventory run after detection, or an explicit reasoned exclusion of the exact revision, resolves it. If source review or parser binding finishes after measurement, that evidence update resolves applicable work immediately; reconciliation also reevaluates coverage before recording its fingerprint. New fields or metadata reopen the notice with a new revision. Deferred work is never silently removed. Pending work holds up to 1,000 sources. A map with more sources that the inventory does not confirm is refused: name all of them in `expected_sources` with `confirm-target`, import the map, and send `confirm-target` again with the shorter list.
 
 Refresh reminders and pending inventory-work notices are separate. Preference changes and notice deferral do not invalidate reconciliation; actual new source evidence does. JSON and JSONL integrations receive structured status/diagnostics instead of terminal prompts. Compact status includes refresh settings/phases, `automatic_refresh_available: false`, `refresh_reminder`, pending work, notification counts and `settings_attention`.
+
+### Renew a map or add a source
+
+To renew a finished map, or to add a source to it, you do not start again. The actions that built the map do both. They need only your authorized search tool, not the host evidence for `prepare-refresh`. A refresh counts events per source and measures no fields, so it does not replace them. Queries can use the present map meanwhile.
+
+Send each request on standard input to `cqlmatic env inventory --request - --json --brief`. Send `prepare-scout` without `--brief`, because its reply holds the search to run. If the map has its own state file, add the same `--state FILE` to every command. Take `environment`, the selectors and the source IDs from `cqlmatic status --json --summary`, and `context` from `cqlmatic status --json`. Choose a window of at most seven days that has ended. The values below are examples. For a map in Full mode, read [the differences](#in-full-mode) first.
+
+**Renew the map of the same sources**
+
+1. Count the events of all sources in the new window. Run the search in `action.arguments` once and save its whole result. Import it with those same `arguments` and the time you got it.
+
+   ```json
+   {"schema_version":1,"action":{"kind":"prepare-scout","environment":{"cloud":"us1","tenant":"00000000000000000000000000000000","view":"synthetic-view"},"start":"2026-02-10T00:00:00Z","end":"2026-02-11T00:00:00Z","max_seconds":300}}
+   {"schema_version":1,"action":{"kind":"import-scout","result_file":".local/private-query/census.json","arguments":{"repository":"synthetic-view","query_string":"groupBy([#repo, #type, @sourcetype], function=[count(as=events), max(@timestamp, as=last_event)], limit=max)","start":"2026-02-10T00:00:00Z","end":"2026-02-11T00:00:00Z"},"retrieved_at":"2026-02-11T00:05:00Z"}}
+   ```
+
+   A reply with `retained: true` means that this census is already saved: there is nothing to run and nothing to import. If the user authorized a repeat, send `prepare-scout` again with `"rerun":true`.
+
+   The census shows new sources and does not change which sources you selected. Only a complete, uncapped census of exactly the map's own view moves the [30-day reminder](#30-day-reminder). You can leave this step out, but then the reminder does not move.
+
+2. Measure the selected sources again.
+
+   ```json
+   {"schema_version":1,"action":{"kind":"prepare-discovery","start":"2026-02-10T00:00:00Z","end":"2026-02-11T00:00:00Z","max_queries":200,"max_seconds":3600}}
+   ```
+
+   Read `action.cost.searches` in the reply before the first search. Then [relay one probe at a time](#relay-one-probe-at-a-time) until the run reports `complete`. If every source in the run was silent, it ends with `state: failed` and "Every selected source had zero events in the window." instead: go on with [known quiet sources](#record-a-known-quiet-source).
+
+3. Record the review.
+
+   ```json
+   {"schema_version":1,"action":{"kind":"reconcile","reviewed_at":"2026-02-11T01:00:00Z"}}
+   ```
+
+   `quick_scope_complete` in status is then `true` again. A source without events in the new window keeps its earlier fields, and `quick_scope_complete` stays `false`. Measure that source in another window, or [record it as known quiet](#record-a-known-quiet-source): `complete_except_known_quiet` is then `true`.
+
+**Add one source**
+
+1. Find the exact `#repo` and `#type` of the source. If you do not know them, do step 1 above. `status --json --summary` then lists the source with `expected: false`.
+2. Confirm the target with the present sources and the new one. `expected_sources` replaces the whole selection, so copy the `selectors` of every source with `expected: true`. A source that you leave out is no longer part of the selection.
+
+   ```json
+   {"schema_version":1,"action":{"kind":"confirm-target","environment":{"cloud":"us1","tenant":"00000000000000000000000000000000","view":"synthetic-view"},"scope":"selected-sources","context":"Synthetic map","expected_sources":[{"repo":"edge","type":"web"},{"repo":"edge","type":"vpn"}]}}
+   ```
+
+   In a terminal, **More options → Sources → Add a source** does this step and keeps your selection.
+3. Measure only the new source. `status --json --summary` now gives its `source_id`. Without `source_ids`, the run measures every selected source again.
+
+   ```json
+   {"schema_version":1,"action":{"kind":"prepare-discovery","source_ids":["SOURCE_ID"],"start":"2026-02-10T00:00:00Z","end":"2026-02-11T00:00:00Z","max_queries":50,"max_seconds":3600}}
+   ```
+
+4. Relay the run and send `reconcile`, as in steps 2 and 3 above.
+
+#### In Full mode
+
+The census searches `search-all`, which needs its own authorization. A new source also needs its [review and parser steps](#full-inventory-steps). Read `selected_scope_complete` or `full_map_complete` instead of `quick_scope_complete`.
+
+If `target_scope` in status is `full-environment`, two things differ:
+
+- The census adds every new source with `expected: true`, and a run without `source_ids` measures it too. To renew only the earlier sources, give their IDs in `source_ids`. `full_map_complete` stays `false` until the new sources are done as well.
+- To add a source that the census found, leave out `confirm-target`. To add one by hand, send `confirm-target` with `"scope":"full-environment"`. The scope `selected-sources` turns the map into a map of selected sources.
 
 ### 30-day reminder
 
@@ -497,7 +559,7 @@ Without such a census, if every flagged value in the **input** really is literal
 
 ### Credit native measurements
 
-1. Confirm the target, then run [native discovery](ENVIRONMENT.md) with a finite request. Keep the resulting pack and either its completed native `--state` checkpoint or its bound one-shot receipt. To import a native run from 0.1.16 or 0.1.17, use its completed checkpoint. For a new one-shot receipt import, use the version that created it. Inventories that already contain verified 0.1.17–0.1.19 receipts can still use that evidence after upgrading. Standalone 0.1.16 receipts lack the required request binding.
+1. Confirm the target, then run [native discovery](ENVIRONMENT.md) with a finite request. Keep the resulting pack and either its completed native `--state` checkpoint or its bound one-shot receipt. To import a native run from an earlier release, 0.1.16 or later, use its completed checkpoint. For a new one-shot receipt import, use the version that created it. Inventories that already contain verified receipts from 0.1.17 or later can still use that evidence after upgrading. Standalone 0.1.16 receipts lack the required request binding.
 2. Pass both files to `env inventory --request FILE --json`. For example, the request can be `{"schema_version":1,"action":{"kind":"import-pack","mode":"update","pack_file":"pack.json","native_proof_file":"discovery-state.json"}}`. Use separate paths for inventory state and discovery state. The import verifies the run, replays its captures offline and credits matching measurements retained in the cumulative pack. It can add evidence even when the pack itself stays unchanged. Repeating the same import keeps one copy. A source for which the run counted zero events is recorded as quiet, and `native_quiet_source_ids` lists it. The run's other counts are kept too, also for a source where the map already has a later measurement. The order in which you import runs therefore does not change the status of a source or of the map. Only the reply can differ: `native_quiet_left_out` lists a zero that a saved later run already contradicts. Importing the same run again adds only counts that the inventory could not use before, for example because it did not list the source yet, or because an earlier release imported the run. `native_proof_added` then is true, and the change needs a new `reconcile`.
 
    A native run in which every selected source had zero events ends with exit `2` and has no pack. It is still evidence. Pass its checkpoint to `import-quiet-run`: `{"schema_version":1,"action":{"kind":"import-quiet-run","proof_file":"discovery-state.json"}}`. The import verifies the run as strictly as a run with a pack. Every search must be complete and its job confirmed stopped, and the environment must match the confirmed target. `quiet_source_ids` lists the recorded sources. `left_out` lists sources that were not recorded, with the reason: later evidence shows events, or the inventory does not list the source. `next_actions` gives the next step for each recorded source. After you add a missing source, import the same run again. An inventory from release 0.1.20 or older does not hold when its runs were answered. Of the quiet runs from that time, import only those of sources that `status` still shows as open. A run without `--state` cannot be imported this way, and neither can a checkpoint from release 0.1.15 or older.
@@ -555,7 +617,7 @@ Build a new map in its own inventory when the one in use should keep answering u
 
    ```sh
    cqlmatic status --state PATH_TO_NEW_INVENTORY/state.json --json --summary
-   cqlmatic check "QUERY" --inventory-state PATH_TO_NEW_INVENTORY/state.json --json
+   cqlmatic check --file PATH_TO_QUERY.cql --inventory-state PATH_TO_NEW_INVENTORY/state.json --json
    ```
 
 4. Switch. Save `{"schema_version":1,"action":{"kind":"make-default"}}` as `make-default.json` and send it to the new inventory.

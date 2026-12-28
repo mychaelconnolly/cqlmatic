@@ -20,6 +20,7 @@ Keep state, packs, parser definitions, raw results, receipts and credentials pro
 | --- | --- |
 | `CLI_INPUT` | Select one compatible input mode; pair recipe/params or assessment query/result; check mode-specific flags. Bare invocation is an error. |
 | `REQUEST_JSON`, `RECIPE_JSON`, `SETUP_REQUEST_JSON`, `INVENTORY_INPUT` | Check required fields, discriminators (`mode`, recipe tag, setup `type`, inventory `kind`), unknown fields, UTF-8 and input budgets. Use the right schema **subschema**, not an exported wrapper. |
+| Unexpected verdict, `Unterminated string` or `unexpected argument` for a query typed in PowerShell | Windows PowerShell 5.1 and PowerShell before 7.3 remove the double quotes inside an inline query, so `check` judges other text. Save the query in a UTF-8 file and use `check --file FILE`. |
 | `REQUEST_VERSION`, `SETUP_VERSION` | Send supported version `1`; changing the number does not migrate old state or evidence. |
 | `OUTPUT_IO`, `SETUP_OUTPUT` | Output pipe/file failed. Preserve prior stream rows and inspect persisted workflow state before retrying side effects. Inventory output failures may use `INVENTORY_INPUT`. |
 | `CQL_INTENT_UNRESOLVED`, `CQL_UNSUPPORTED_INTENT` | Supply explicit names, quote text with JSON escaping, state missing policy, parenthesize mixed Boolean operators, or use a typed plan for grammar limits. |
@@ -140,6 +141,8 @@ See [setup](SETUP.md) and its [synthetic requests](../examples/setup/README.md).
 **A copied inventory reports `DISCOVERY_INVENTORY_OWNER`.** Return to the inventory that created the checkpoint to settle or resume the run. For independent experiments, start a new inventory and import a copy of the pack. Keep the original checkpoint and any unfinished searches intact.
 
 **A native run finished without a new pack.** Read `active_pack_updated` and `completion_outcome` from `env discover --execute --state FILE --cleanup-status`. The legacy `activated` checkpoint status also describes a completed scout or an all-skipped census. Submit a scout checkpoint with `import-native-scout`. Review skipped source restrictions before repeating a census. If the run reports that every selected source had zero events, pass its checkpoint to `import-quiet-run`.
+
+**The map is old, or a source is missing from it.** Keep the inventory. You can measure the same sources again, or add one source and measure only that one. Neither needs the host evidence for `prepare-refresh`. See [renew a map or add a source](INVENTORY.md#renew-a-map-or-add-a-source).
 
 **One quiet source keeps the map from being complete.** Record a zero for it, then use `confirm-quiet-source` with the user's reason. Status then reports the map as complete except that source. See [known quiet sources](INVENTORY.md#record-a-known-quiet-source).
 

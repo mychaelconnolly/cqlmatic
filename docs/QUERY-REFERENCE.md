@@ -11,8 +11,11 @@ cqlmatic generate --request examples/generate.request.json --json
 cqlmatic generate --plan examples/process-count.plan.json --json
 cqlmatic generate --recipe threshold --params examples/threshold.params.json --json
 cqlmatic generate --intent 'count events by ComputerName from "example_endpoint" event ProcessRollup2' --json
+cqlmatic check --file examples/query-reference/aggregation-rate.cql --json
 cqlmatic check '#repo=example_endpoint | count()' --json
 ```
+
+`--file FILE` and `--request FILE` work the same in every shell. Windows PowerShell 5.1 and PowerShell before 7.3 remove the double quotes inside an inline query or intent, so CQLmatic judges other text than you typed.
 
 A full request has `schema_version: 1`, `input`, optional `id` (default absent), and optional `context` (default `{}`). Input is exactly one of:
 
