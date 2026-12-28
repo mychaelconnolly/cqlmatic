@@ -1,0 +1,9 @@
+- Track `session()` duration, `ipLocation()` state and the default `matchAsArray()` result so later stages can read them.
+- Know the fields that two functions write without `as`: `callFunction("sum", field=bytes)` writes `_sum` and `text:substring()` writes `_substring`. Reading them after an aggregation was a false `CQL_DROPPED_FIELD`.
+- Accept later reads of the fields `@error` and `@error_msg`, in which `parseTimestamp()` and `findTimestamp()` report a value they could not read.
+- Preserve one-row-per-key checks after lookup-table filters. Keep limit notes informational for final charts and formatting, and skip the default chart series note when all series fit.
+- Accept computed `setField()` targets and nested object-array outputs. Explain when an unguarded object-array mapping keeps later branches from running, a callback writes no array elements, or an output array is reused.
+- Skip the missing-default warning for the first `case` in a query when it selects and labels sources by tag.
+- Flag self joins and later stages that try to use fields assigned only inside a `where` clause without `prefilter=true`.
+- Explain when a fixed chart span overrides the bucket count. Warn when the search window or minimum width changes the span, and stop downstream computations that use the changed buckets.
+- When a step reads a field that an earlier one left out, list the fields that are there and name the one that was probably meant: `_count` for `count`, `x_95` for `x` after `percentile(…, percentiles=[95], as=x)`, `_bucket` for `@timestamp` after `bucket()`.

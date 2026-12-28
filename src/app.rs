@@ -109,7 +109,7 @@ pub fn generate_with_evidence(
         &request.context,
         pack,
         evidence,
-        None,
+        CheckOptions::default(),
     );
     // A typed plan carries no comments, so nothing in a generated query accepts a warning.
     settle(result, &query, &[], true)
@@ -123,7 +123,7 @@ pub fn check_with_evidence(
     pack: Option<&Pack>,
     evidence: Option<GroundingEvidence<'_>>,
 ) -> Analysis {
-    check_inner(request, pack, evidence, None)
+    check_inner(request, pack, evidence, CheckOptions::default())
 }
 
 /// Checks a query using a pack and inventory observations already validated in this invocation.
@@ -131,7 +131,17 @@ pub fn check_with_evidence(
 pub fn check_with_prevalidated_evidence<'a>(
     request: CheckRequest,
     guard: Option<&'a environment::GuardPack>,
+    evidence: Option<GroundingEvidence<'a>>,
+) -> Analysis {
+    check_guard_with_window(request, guard, evidence, None)
+}
+
+#[doc(hidden)]
+pub fn check_guard_with_window<'a>(
+    request: CheckRequest,
+    guard: Option<&'a environment::GuardPack>,
     mut evidence: Option<GroundingEvidence<'a>>,
+    search_window: Option<(&str, Option<&str>)>,
 ) -> Analysis {
     let pack = guard.map(|g| &g.pack);
     if let Some(e) = &mut evidence {
@@ -141,15 +151,25 @@ pub fn check_with_prevalidated_evidence<'a>(
         request,
         pack,
         evidence,
-        Some(guard.map_or(&[], |g| g.fields.as_slice())),
+        CheckOptions {
+            prevalidated: Some(guard.map_or(&[], |g| g.fields.as_slice())),
+            window_ms: search_window
+                .and_then(|(start, end)| language::validate::search_window_ms(start, end)),
+        },
     )
+}
+
+#[derive(Default)]
+struct CheckOptions<'a> {
+    prevalidated: Option<&'a [Vec<environment::LegacyField>]>,
+    window_ms: Option<u128>,
 }
 
 fn check_inner(
     request: CheckRequest,
     pack: Option<&Pack>,
     evidence: Option<GroundingEvidence<'_>>,
-    prevalidated: Option<&[Vec<environment::LegacyField>]>,
+    options: CheckOptions<'_>,
 ) -> Analysis {
     let mut result = Analysis::failed(
         request.id,
@@ -174,7 +194,7 @@ fn check_inner(
                 &request.context,
                 pack,
                 evidence,
-                prevalidated,
+                options,
             ),
             &request.query,
             &line_comments,
@@ -652,6 +672,8 @@ fn is_builtin_field(field: &str) -> bool {
 /// `// cqlmatic accept CODE: why the query is right` comment in it accepts that code.
 pub const BLOCKING_DEFECT_CODES: &[&str] = &[
     "CQL_DROPPED_FIELD",
+    "CQL_ARRAY_NO_OUTPUT",
+    "CQL_WHERE_CLAUSE_FIELD",
     "CQL_TEXT_ARITHMETIC",
     "CQL_MODULO_SPACING",
     "CQL_CONSTANT_TEST",
@@ -666,6 +688,7 @@ pub const BLOCKING_DEFECT_CODES: &[&str] = &[
     "CQL_MATCH_NROWS",
     "CQL_CORRELATION_SEQUENCE_BY",
     "CQL_TIME_BUCKET_SERIES_LIMIT",
+    "CQL_TIME_BUCKET_SPAN_CHANGED",
     "CQL_ALIAS_COLLISION",
     "CQL_REGEX_PATH_ESCAPE",
     "CQL_REGEX_POSIX_CLASS",
@@ -855,7 +878,7 @@ fn finish(
     context: &Context,
     pack: Option<&Pack>,
     evidence: Option<GroundingEvidence<'_>>,
-    prevalidated: Option<&[Vec<environment::LegacyField>]>,
+    options: CheckOptions<'_>,
 ) -> Analysis {
     let (dropped, unmapped);
     let mut listed_reads = language::validate::ListedReads::new();
@@ -865,7 +888,7 @@ fn finish(
         context,
         pack,
         evidence,
-        prevalidated,
+        options.prevalidated,
         &mut listed_reads,
     );
     let samples = OnceCell::new();
@@ -906,6 +929,7 @@ fn finish(
         (result.interpretation.path == "check").then_some(&observed),
         Some(&mapped),
         &listed_reads,
+        options.window_ms,
     );
     result.validation.status = report.status.clone();
     result.diagnostics = report.diagnostics;
@@ -1216,6 +1240,7 @@ struct GroundingReads {
     reads: Vec<Requirement>,
     comparisons: Vec<(*const Filter, usize)>,
     colons: Vec<ColonRead>,
+    warnings: Vec<Diagnostic>,
 }
 
 struct GroundingScan<'a> {
@@ -1229,6 +1254,8 @@ struct GroundingScan<'a> {
     comparisons: Vec<(*const Filter, usize)>,
     colon_query: Option<&'a str>,
     colons: Vec<ColonRead>,
+    warnings: Vec<Diagnostic>,
+    query_text: &'a str,
     record_kind_context: Option<(&'a Context, Vec<&'a DecodedPack<'a>>, &'a mut Grounding)>,
     first_pipeline: bool,
     skip_next_kind_check: bool,
@@ -1632,6 +1659,11 @@ fn definite_value(value: &Value, state: &Flow) -> bool {
             }) && state.definite.contains(field)
         }
         Value::String(_) | Value::Bool(_) => true,
+        Value::Call(call) if call.name.eq_ignore_ascii_case("coalesce") => {
+            crate::catalog::resolve(call).is_some_and(|resolved| {
+                resolved.diagnostics.is_empty() && definite_coalesce(&resolved.arguments, state)
+            })
+        }
         Value::Number(number) => number
             .strip_prefix('+')
             .unwrap_or(number)
@@ -1645,6 +1677,24 @@ fn definite_value(value: &Value, state: &Flow) -> bool {
         }
         _ => false,
     }
+}
+fn definite_coalesce(args: &BTreeMap<String, &Value>, state: &Flow) -> bool {
+    let allows_empty = args.get("ignoreEmpty").and_then(|value| value.boolean()) == Some(false);
+    args.get("expressions").is_some_and(|values| {
+        values.items().iter().any(|value| {
+            if allows_empty {
+                definite_value(value, state)
+            } else {
+                match value {
+                    Value::String(text) => !text.is_empty(),
+                    Value::Number(_) | Value::Bool(_) | Value::Unary { .. } => {
+                        definite_value(value, state)
+                    }
+                    _ => false,
+                }
+            }
+        })
+    })
 }
 fn project(state: &mut Flow, fields: BTreeSet<String>) {
     let unverified = fields
@@ -1851,6 +1901,8 @@ fn requirements<'a>(
         comparisons: Vec::new(),
         colon_query: (!packs.is_empty()).then_some(query),
         colons: Vec::new(),
+        warnings: Vec::new(),
+        query_text: query,
         record_kind_context: (!packs.is_empty()).then(|| (context, packs.to_vec(), grounding)),
         first_pipeline: true,
         skip_next_kind_check: false,
@@ -1874,6 +1926,7 @@ fn requirements<'a>(
         reads: out.requirements,
         comparisons: out.comparisons,
         colons: out.colons,
+        warnings: out.warnings,
     }
 }
 fn array_element(field: &str, array: &str) -> bool {
@@ -2183,6 +2236,8 @@ fn correlation_inputs(
         comparisons: Vec::new(),
         colon_query: None,
         colons: Vec::new(),
+        warnings: Vec::new(),
+        query_text: out.query_text,
         record_kind_context: None,
         first_pipeline: false,
         skip_next_kind_check: true,
@@ -2571,8 +2626,7 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
         .map(|clauses| {
             // Only events that match a clause pass with prefilter=true.
             let prefilter = resolved.arguments.get("prefilter");
-            let passed_on = function == "selfJoin"
-                || prefilter.is_some_and(|value| value.boolean() != Some(false));
+            let passed_on = prefilter.is_some_and(|value| value.boolean() != Some(false));
             scan_clauses(clauses, state, passed_on, out)
         });
     for (name, value) in &resolved.arguments {
@@ -2712,6 +2766,8 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
                         _ => None,
                     };
                     if matches!(resolved.function.name, "array:eval" | "objectArray:eval")
+                        && !(resolved.function.name == "objectArray:eval"
+                            && language::validate::object_eval_without_mapping(&resolved.arguments))
                         && let (Some(exported), Some(output)) = (
                             exported,
                             resolved
@@ -3872,18 +3928,50 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                         if spec.name == "splitString" && !resolved.arguments.contains_key("index") {
                             write_array(&mut state, format!("{output}[]"));
                         } else {
-                            write(&mut state, output, false);
+                            let definite = spec.name == "coalesce"
+                                && definite_coalesce(&resolved.arguments, &state);
+                            write(&mut state, output, definite);
                         }
                     }
                     if matches!(
                         spec.name,
                         "array:eval" | "array:filter" | "objectArray:eval"
-                    ) && let Some(array) = resolved
-                        .arguments
-                        .get("asArray")
-                        .or_else(|| resolved.arguments.get("array"))
-                        .and_then(|v| v.text())
+                    ) && !(spec.name == "objectArray:eval"
+                        && language::validate::object_eval_without_mapping(&resolved.arguments))
+                        && let Some(array) = resolved
+                            .arguments
+                            .get("asArray")
+                            .or_else(|| resolved.arguments.get("array"))
+                            .and_then(|v| v.text())
                     {
+                        if resolved.arguments.get("array").and_then(|v| v.text()) == Some(array)
+                            || state.arrays.contains(array)
+                            || state.conditional_arrays.contains(array)
+                            || state
+                                .available
+                                .iter()
+                                .flatten()
+                                .chain(&state.definite)
+                                .chain(&state.derived)
+                                .chain(&state.conditional)
+                                .any(|field| array_element(field, array))
+                            || state.event_reads.borrow().iter().any(|field| {
+                                (field == array || array_element(field, array))
+                                    && !state.absent(field)
+                            })
+                        {
+                            let mut warning = Diagnostic::warning(
+                                "CQL_ARRAY_OUTPUT_REUSE",
+                                format!(
+                                    "This step writes to the existing array {array}. Old indexed fields beyond a gap can survive. Use a fresh output-array name or clear the existing array first."
+                                ),
+                            );
+                            warning.span = out.stage_range.map(|(start, end)| {
+                                Box::new(language::ast::span(out.query_text, start, end))
+                            });
+                            warning.reference = Some(spec.reference_id.into());
+                            out.warnings.push(warning);
+                        }
                         write_array(&mut state, array.into());
                     }
                     if spec.name == "regex"
@@ -4818,6 +4906,7 @@ fn ground(
         reads,
         comparisons,
         colons,
+        warnings: array_warnings,
     } = {
         let kind_decoded: Vec<&DecodedPack<'_>> =
             kind_indices.iter().map(|&idx| &decoded[idx]).collect();
@@ -5086,7 +5175,10 @@ fn ground(
         .collect();
     let mut clause_fields = BTreeMap::new();
     for r in &reads {
-        if r.clause_only && !context.confirmed_fields.contains(&r.field) {
+        if r.clause_only
+            && !is_builtin_field(&r.field)
+            && !context.confirmed_fields.contains(&r.field)
+        {
             record_stage(&mut clause_fields, r.field.clone(), r.stage_range);
         }
     }
@@ -5433,6 +5525,9 @@ fn ground(
                 } else {
                     "declared by unreviewed parser"
                 };
+                if r.clause_only {
+                    clause_fields.remove(&r.field);
+                }
                 record_basis(&mut g, key, format!("{basis}; population unverified"));
                 continue;
             }
@@ -5473,6 +5568,9 @@ fn ground(
             } else if let Some(problem) = environment::field_name_problem(&r.field) {
                 Some(format!("a map cannot hold this field name ({problem})"))
             } else if candidates.iter().any(|s| records_kind_field(s, &r.field)) {
+                if r.clause_only {
+                    clause_fields.remove(&r.field);
+                }
                 Some("recorded kind field".into())
             } else if candidates.is_empty() {
                 Some("no mapped source matched selection".into())
@@ -5480,6 +5578,9 @@ fn ground(
                 Some(MapField::Covered(reason)) => Some(*reason),
                 _ => None,
             }) {
+                if r.clause_only {
+                    clause_fields.remove(&r.field);
+                }
                 Some(reason.into())
             } else if !has_other_form && !lenient {
                 None
@@ -5859,6 +5960,7 @@ fn ground(
             warning_at("CQL_UNEXPORTED_FIELD", message, location)
         })
         .collect::<Vec<_>>();
+    warnings.extend(array_warnings);
     let mut source_list_diagnostics = Vec::new();
     if pack.is_some() && own_query.is_some() {
         let leading = |field| {
@@ -6497,8 +6599,9 @@ fn ground(
         warning_at(
             "CQL_WHERE_CLAUSE_FIELD",
             format!(
-                "Only a where clause of selfJoinFilter() sets {}, and the function passes the events on without it. Set the field after selfJoinFilter().",
-                crate::language::ast::named_field(&field)
+                "Only a self-join where clause sets {}. To keep the original rows, set the field before the self join with the same condition, for example case {{ kind=example | {} := value; * }}. With prefilter=true, the clause's fields pass through and the self join removes events that match no clause.",
+                crate::language::ast::named_field(&field),
+                crate::language::ast::field(&field)
             ),
             location,
         )

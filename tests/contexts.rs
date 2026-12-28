@@ -565,9 +565,10 @@ fn fields_that_a_clause_passes_on_are_not_unmapped() {
         r#"#repo=example | selfJoinFilter(user, where=[{match(file="map.csv", field=user)}], prefilter=true) | made=1"#,
         r#"#repo=example | selfJoinFilter(user, where=[{parseJson(user, prefix="p.")}], prefilter=true) | p.made=1"#,
         r#"#repo=example | selfJoinFilter(user, where=[{splitString(user, by=",", as=made)}], prefilter=true) | made[0]=1"#,
-        "#repo=example | selfJoin(user, where=[{made := 1}, {user=b}], collect=[made]) | made=1",
-        "#repo=example | selfJoin(user, where=[{user=/(?<made>x)/}, {user=b}], select=[made]) | made=1",
+        "#repo=example | selfJoin(user, where=[{made := 1}, {user=b}], collect=[made], prefilter=true) | made=1",
+        "#repo=example | selfJoin(user, where=[{user=/(?<made>x)/}, {user=b}], select=[made], prefilter=true) | made=1",
         // The map shows that the events have this field.
+        "#repo=example | selfJoin(#repo, where=[{user := 1}, {user=b}], collect=[user]) | user=1",
         "#repo=example | selfJoinFilter(#repo, where=[{user := \"x\"}]) | user=1",
     ] {
         assert_eq!(codes(q), Vec::<String>::new(), "{q}");
@@ -575,6 +576,10 @@ fn fields_that_a_clause_passes_on_are_not_unmapped() {
     for (q, expected) in [
         (
             "#repo=example | selfJoinFilter(user, where=[{made := 1}, {user=b}]) | made=1",
+            vec!["CQL_WHERE_CLAUSE_FIELD", "CQL_UNMAPPED_FIELD"],
+        ),
+        (
+            "#repo=example | selfJoin(user, where=[{made := 1}, {user=b}], collect=[made]) | made=1",
             vec!["CQL_WHERE_CLAUSE_FIELD", "CQL_UNMAPPED_FIELD"],
         ),
         (
@@ -787,5 +792,89 @@ fn core_v3_previous_revision_loads_and_refresh_preserves_parent_binding() {
         let mut tampered = loaded;
         tampered.knowledge_revision = environment::KNOWLEDGE_REVISION.into();
         assert_eq!(tampered.validate().unwrap_err().code, "PACK_DIGEST");
+    }
+}
+
+#[test]
+fn a_nonempty_coalesce_fallback_grounds_its_output_in_strict_mode() {
+    for step in [
+        r#"coalesce([user, "fallback"], as=made)"#,
+        r#"made := coalesce([user, "fallback"])"#,
+        r#"eval(made=coalesce([user, "fallback"]))"#,
+        r#"coalesce([user, ""], ignoreEmpty=false, as=made)"#,
+    ] {
+        let query = format!("#repo=example | {step} | made=*");
+        let result = check(&query, true);
+        assert_eq!(
+            result.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert_eq!(
+            result.grounding.basis["example:*:made"], "query-produced",
+            "{query}"
+        );
+    }
+    let result = check(
+        r#"#repo=example | coalesce([user, ""], as=made) | made=*"#,
+        true,
+    );
+    assert_eq!(result.outcome, Outcome::NeedsContext);
+    assert!(
+        result
+            .grounding
+            .missing
+            .iter()
+            .any(|field| field.contains(":made"))
+    );
+}
+
+#[test]
+fn parser_outputs_do_not_require_map_entries_in_ordinary_checks() {
+    for (step, field) in [
+        ("parseUri(user)", "user.host"),
+        ("parseUri(user)", "user.hostname"),
+        ("parseUri(user, prefix=parsed)", "parsed.hostname"),
+        ("parseUrl(user)", "user.host"),
+        ("parsed := parseUrl(user)", "parsed.host"),
+        ("parseJson(user, prefix=\"parsed.\")", "parsed.label"),
+        ("kvParse(user, as=parsed)", "parsed.label"),
+        ("ipLocation(user)", "user.state"),
+        ("asn(user, as=parsed)", "parsed.asn"),
+        (
+            "lat:=1 | lon:=2 | geohash(lat=lat, lon=lon, as=made)",
+            "made",
+        ),
+        (r#"splitString(user, by=":", as=parts)"#, "parts[0]"),
+        (
+            r#"splitString(user, by=":", as=parts) | split(field=parts)"#,
+            "_index",
+        ),
+        (r#"parseCEF(field=user, prefix="parsed.")"#, "parsed.kind"),
+        (r#"parseLEEF(field=user, prefix="parsed.")"#, "parsed.kind"),
+        ("findTimestamp(field=user, as=made)", "made"),
+        ("json:prettyPrint(user, as=made)", "made"),
+        (
+            "regex(\"(?<made>[a-z]+)\", field=user, strict=true)",
+            "made",
+        ),
+    ] {
+        let query = format!("#repo=example | {step} | table([{field}])");
+        let result = check(&query, false);
+        assert_eq!(
+            result.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_UNMAPPED_FIELD"),
+            "{query}: {:?}",
+            result.diagnostics
+        );
     }
 }

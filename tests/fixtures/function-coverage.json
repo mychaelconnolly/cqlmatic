@@ -5107,9 +5107,8 @@
     {
       "id": "computed-field-target",
       "query": "setField(target=target, value=1)",
-      "outcome": "unsupported",
-      "typed": true,
-      "diagnostic": "CQL_UNSUPPORTED_DYNAMIC_OUTPUT"
+      "outcome": "ready",
+      "typed": true
     },
     {
       "id": "wildcard-renaming",

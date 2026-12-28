@@ -794,7 +794,10 @@ impl Function {
             ));
         }
         if self.name == "matchAsArray" {
-            let array = args.get("asArray").and_then(|v| v.text())?;
+            let array = match args.get("asArray") {
+                Some(value) => value.text()?,
+                None => "_row[]",
+            };
             return Some((vec![], vec![format!("{}[]", array.trim_end_matches("[]"))]));
         }
         if matches!(self.name, "parseUri" | "parseUrl") {
@@ -807,35 +810,36 @@ impl Function {
                 .or_else(|| args.get("field"))
                 .and_then(|v| v.text())
                 .unwrap_or("url");
-            let host = if self.name == "parseUri" {
-                "hostname"
-            } else {
-                "host"
-            };
+            let mut fields = vec![
+                "scheme", "username", "password", "host", "port", "path", "query", "fragment",
+            ];
+            if self.name == "parseUri" {
+                // Retain the documented hostname spelling alongside the host output.
+                fields.push("hostname");
+            }
             return Some((
-                [
-                    "scheme", "username", "password", host, "port", "path", "query", "fragment",
-                ]
-                .iter()
-                .map(|name| format!("{prefix}.{name}"))
-                .collect(),
+                fields
+                    .into_iter()
+                    .map(|name| format!("{prefix}.{name}"))
+                    .collect(),
                 vec![],
             ));
         }
-        if self.name == "parseTimestamp" {
-            return Some((
-                vec![
-                    args.get("as")
-                        .and_then(|v| v.text())
-                        .unwrap_or("@timestamp")
-                        .into(),
-                    args.get("timezoneAs")
-                        .and_then(|v| v.text())
-                        .unwrap_or("@timezone")
-                        .into(),
-                ],
-                vec![],
-            ));
+        if matches!(self.name, "parseTimestamp" | "findTimestamp") {
+            let mut fields: Vec<String> = vec![
+                args.get("as")
+                    .and_then(|v| v.text())
+                    .unwrap_or("@timestamp")
+                    .into(),
+                args.get("timezoneAs")
+                    .and_then(|v| v.text())
+                    .unwrap_or("@timezone")
+                    .into(),
+            ];
+            if args.get("addErrors").and_then(|v| v.boolean()) != Some(false) {
+                fields.extend(["@error".into(), "@error_msg".into()]);
+            }
+            return Some((fields, vec![]));
         }
         if self.name == "array:reduceRow" {
             let prefix = args.get("as").and_then(|v| v.text())?;
@@ -860,21 +864,6 @@ impl Function {
                     .iter()
                     .map(|member| format!("{prefix}[].{member}"))
                     .collect(),
-            ));
-        }
-        if self.name == "findTimestamp" {
-            return Some((
-                vec![
-                    args.get("as")
-                        .and_then(|v| v.text())
-                        .unwrap_or("@timestamp")
-                        .into(),
-                    args.get("timezoneAs")
-                        .and_then(|v| v.text())
-                        .unwrap_or("@timezone")
-                        .into(),
-                ],
-                vec![],
             ));
         }
         if self.name == "neighbor" {
@@ -906,7 +895,7 @@ impl Function {
                 if self.name == "asn" {
                     &["asn", "org"]
                 } else {
-                    &["country", "city", "lon", "lat"]
+                    &["country", "city", "lon", "lat", "state"]
                 },
             ),
             "ioc:lookup" => (
@@ -953,13 +942,19 @@ impl Function {
                     .unwrap_or_else(|| format!("_{name}")),
             );
         }
+        if self.name == "callFunction" {
+            let named = args.get("as").and_then(|v| v.text()).map(str::to_owned);
+            return named.or_else(|| match args.get("function")? {
+                Value::Parameter(_) => None,
+                function => Some(format!("_{}", function.text()?)),
+            });
+        }
         let output = match self.name {
             "bitfield:extractFlagsAsString" => "_flags",
             "reverseDns" => "_hostname",
             "hashRewrite" => args.get("field").and_then(|v| v.text())?,
             "base64Encode" => "_base64Encode",
             "beta:param" => args.get("as").and_then(|v| v.text())?,
-            "callFunction" => "_function",
             "communityId" => "_community_id",
             "concatArray" => "_concatArray",
             "counterAsRate" => "_rate",
@@ -1038,7 +1033,7 @@ impl Function {
             "length" | "array:length" | "text:length" => "_length",
             "text:editDistance" => "_distance",
             "text:positionOf" => "_position",
-            "text:substring" => "_string",
+            "text:substring" => "_substring",
             "text:trim" => "_trim",
             "time:dayOfMonth" => "_dayOfMonth",
             "time:dayOfWeek" => "_dayOfWeek",
@@ -1154,10 +1149,10 @@ pub fn output_writes(call: &Call) -> Option<OutputWrites> {
                     .into(),
             );
         }
-        "array:reduceRow" if !args.contains_key("as") => {
+        "matchAsArray" if spec.named_outputs(args).is_none() => {
             writes.dynamic_prefix = Some(String::new());
         }
-        "matchAsArray" if !args.contains_key("asArray") => {
+        "array:reduceRow" if !args.contains_key("as") => {
             writes.dynamic_prefix = Some(String::new());
         }
         "split" => {
@@ -1205,7 +1200,10 @@ pub fn output_writes(call: &Call) -> Option<OutputWrites> {
                 && args.get("override").and_then(|v| v.boolean()) != Some(true);
         }
         "array:eval" | "array:filter" | "objectArray:eval" => {
-            if let Some(array) = args.get("asArray").or_else(|| args.get("array")) {
+            if !(spec.name == "objectArray:eval"
+                && crate::language::validate::object_eval_without_mapping(args))
+                && let Some(array) = args.get("asArray").or_else(|| args.get("array"))
+            {
                 writes.fields.extend(fields(array));
             }
         }
@@ -1805,6 +1803,9 @@ pub fn aggregate_outputs(call: &Call) -> Option<(BTreeSet<String>, bool)> {
             }
             if matches!(resolved.function.name, "bucket" | "timeChart") {
                 outputs.insert("_bucket".into());
+            }
+            if resolved.function.name == "session" {
+                outputs.extend(["@timestamp".into(), "_duration".into()]);
             }
             if let Some(value) = args.get("function") {
                 let functions = match value {

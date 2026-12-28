@@ -2663,7 +2663,7 @@ fn cli_generate_check_and_guard_share_evidence_across_incomplete_declared_captur
     // 5. Real defects stay blocking on an incomplete source (bucket series overflow & alias collision).
     for (query, code) in [
         (
-            "#repo=alpha_repo #type=alpha-json | unlisted.maybe=* | bucket(span=1h, field=src.ip, function=count())",
+            "#repo=alpha_repo #type=alpha-json | unlisted.maybe=* | bucket(span=1h, field=src.ip, function=count()) | _count > 4",
             "CQL_TIME_BUCKET_SERIES_LIMIT",
         ),
         (

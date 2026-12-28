@@ -3155,6 +3155,40 @@ fn note(answer: Option<Value>) -> String {
 }
 
 #[test]
+fn chart_span_mismatch_uses_the_guard_search_window() {
+    let dir = Temp::new();
+    for (start, end) in [
+        ("3d", "now"),
+        ("2026-01-01T00:00:00Z", "2026-01-04T00:00:00Z"),
+    ] {
+        for (query, consumed) in [
+            ("timeChart(span=1m)", false),
+            ("timeChart(span=1m) | count()", true),
+        ] {
+            let mut payload = pre_search("codex", false, "synthetic-view", query);
+            payload["tool_input"]["start"] = json!(start);
+            payload["tool_input"]["end"] = json!(end);
+            let answer = dir.guard("codex", payload.to_string().as_bytes());
+            let message = if consumed {
+                denial(answer)
+            } else {
+                note(answer)
+            };
+            assert!(message.contains("span=3m"), "{message}");
+        }
+    }
+    let query = "setTimeInterval(start=2h) | timeChart(span=1m) | count()";
+    let mut payload = pre_search("codex", true, "synthetic-view", query);
+    payload["tool_input"]["arguments"]["start"] = json!("3d");
+    payload["tool_input"]["arguments"]["end"] = json!("now");
+    let message = note(dir.guard("codex", payload.to_string().as_bytes()));
+    assert!(
+        !message.contains("CQL_TIME_BUCKET_SPAN_CHANGED"),
+        "{message}"
+    );
+}
+
+#[test]
 fn guard_answers_each_client_and_call_shape_before_the_search() {
     let dir = Temp::new();
     for client in ["claude-code", "codex"] {
@@ -3648,7 +3682,7 @@ fn a_crowded_guard_note_keeps_the_entire_accepted_code_line() {
         .map(|n| format!(" | regex(\"(?<user{n}>\\w+)@\", field=email)"))
         .collect();
     let query = format!(
-        r"#type=synthetic ImageFileName=/C:\Windows\system32/{extractions} | sort(score) | head(3) | timeChart(series=src, span=1h, function=count())
+        r"#type=synthetic ImageFileName=/C:\Windows\system32/{extractions} | sort(score) | head(3) | timeChart(series=src, span=1h, function=count()) | _count > 4
 // cqlmatic accept CQL_SORT_HEAD: the default is suitable here
 // cqlmatic accept CQL_REGEX_PATH_ESCAPE: the default is suitable here
 // cqlmatic accept CQL_TIME_BUCKET_SERIES_LIMIT: the default is suitable here"
