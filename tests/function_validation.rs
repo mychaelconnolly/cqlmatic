@@ -1280,15 +1280,13 @@ fn named_remote_tables_and_documented_positional_forms_keep_their_bindings() {
         r#"getField("user")"#,
         r#"getField(source="user")"#,
         "math:mod(value,divisor=3)",
+        r#"remoteTable(t,connection=c,query="select user from events")|readFile(t)"#,
+        r#"remoteTable("t",connection=c,query={user=*},include=[user])|match(table=t,field=user)"#,
         r#"parseTimestamp("seconds",field=timestamp)"#,
         r#"parseTimestamp(field=timestamp,format="seconds")"#,
     ] {
         ready(query);
     }
-    invalid(
-        r#"remoteTable(t,connection=c,query="select user from events")"#,
-        "CQL_ARGUMENT_COUNT",
-    );
     for (query, argument) in [
         (r#"parseTimestamp("seconds",field=timestamp)"#, "format"),
         (
@@ -1351,6 +1349,7 @@ fn positional_contracts_match_omittable_parameter_facts() {
         BTreeMap::from([
             ("getField", (BTreeSet::from(["source"]), BTreeSet::new())),
             ("math:cosh", (BTreeSet::from(["field"]), BTreeSet::new())),
+            ("remoteTable", (BTreeSet::from(["name"]), BTreeSet::new())),
             (
                 "setTimeInterval",
                 (BTreeSet::new(), BTreeSet::from(["start"]))

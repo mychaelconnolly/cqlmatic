@@ -679,6 +679,7 @@ fn bundled_parameter_names_match_the_compiled_signature() {
         let annotated_difference: (&[&str], &[&str]) = match name {
             "getField" => (&["source"], &[]),
             "math:cosh" => (&["field"], &[]),
+            "remoteTable" => (&["name"], &[]),
             "setTimeInterval" => (&[], &["start"]),
             _ => (&[], &[]),
         };

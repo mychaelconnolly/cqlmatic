@@ -2408,7 +2408,7 @@ pub static FUNCTIONS: &[Function] = &[
     function!("range", Aggregate, ["field"], ["field"], ["as":"s","field":"f"]),
     function!("readPersistedAggregation", Source, ["tag"], ["tag","view"], ["end":"s","include":"F","span":"s","start":"s","tag":"s","timezone":"s","view":"s"]),
     function!("persistedAggregationTable", Definition, ["tag"], ["name","tag","view"], ["end":"s","include":"F","name":"s","span":"s","start":"s","tag":"s","timezone":"s","view":"s"]),
-    function!("remoteTable", Definition, [], ["connection","name","query"], ["connection":"s","end":"s","include":"F","name":"s","start":"s","query":"R"]),
+    function!("remoteTable", Definition, ["name"], ["connection","name","query"], ["connection":"s","end":"s","include":"F","name":"s","start":"s","query":"R"]),
     function!("reverseDns", Transform, ["field"], ["field"], ["as":"s","field":"f","limit":"i","server":"s"]),
     function!("sample", Filter, ["percentage"], [], ["field":"f","percentage":"n"]),
     function!("sankey", Aggregate, [], ["source","target"], ["source":"f","target":"f","weight":"g"]),
