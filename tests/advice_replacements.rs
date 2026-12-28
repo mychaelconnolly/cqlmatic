@@ -176,13 +176,13 @@ fn aggregate_repairs_keep_rows_and_result_names() {
             "#type=freight | ",
             "bin _time span=5m",
             " | count()",
-            "_time := @timestamp - @timestamp % 300000",
+            "@timestamp := @timestamp - @timestamp % 300000",
         ),
         (
             "#type=freight | ",
             "bin span=2m _time",
             " | groupBy(_time, limit=max)",
-            "_time := @timestamp - @timestamp % 120000",
+            "@timestamp := @timestamp - @timestamp % 120000 | _time := @timestamp",
         ),
         ("", "list(cargo)", "", "collect(cargo)"),
         (

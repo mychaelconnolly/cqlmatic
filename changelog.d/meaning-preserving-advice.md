@@ -1,2 +1,3 @@
 - Query repairs preserve Boolean alternatives, literal text, event rows and percentile aliases. Advice for list aggregation and edit distance explains duplicate removal and distance limits.
 - Field-name advice uses the names available where each field is read, even inside a subquery or after a projection.
+- Advice for rounding the event time gives the rounded value to every later step.
