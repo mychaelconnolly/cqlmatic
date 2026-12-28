@@ -347,19 +347,29 @@ fn saved((source, event, fields, note): &([Name; 2], Name, Vec<Name>, Name)) -> 
 /// A strict check here accepts mixed record types and partial maps, so that nothing but missing
 /// evidence keeps a query from being ready.
 fn check(query: &str, strict: bool, pack: &Pack, saved: &[QueryObservation]) -> Analysis {
+    check_saved(query, strict, Some(pack), saved)
+}
+
+fn check_saved(
+    query: &str,
+    strict: bool,
+    pack: Option<&Pack>,
+    saved: &[QueryObservation],
+) -> Analysis {
+    let identity = environment();
     let request = json!({"schema_version": 1, "query": query, "context": {
         "require_observed": strict, "accept_mixed_record_kinds": strict,
         "accept_partial_coverage": strict,
     }});
     let evidence = GroundingEvidence {
-        environment: &pack.environment,
-        active_pack: Some(pack),
+        environment: &identity,
+        active_pack: pack,
         query_observations: saved,
         captured_observations: &[],
         capabilities: None,
         inventory: None,
     };
-    let result = check_with_evidence(from_value(request).unwrap(), Some(pack), Some(evidence));
+    let result = check_with_evidence(from_value(request).unwrap(), pack, Some(evidence));
     assert_eq!(result.validation.status, Acceptance::Accepted, "{query}");
     result
 }
@@ -726,4 +736,92 @@ fn a_result_saved_from_a_query_supports_that_query() {
         );
         Ok(true)
     });
+}
+
+#[test]
+fn an_unresolved_event_filter_accepts_only_its_own_saved_fields() {
+    let event = TAGS[2];
+    let suffix = format!(" | groupBy([hostName, {event}])");
+    let row = json!({"hostName": "web1", event: "NodeA", "_count": 1});
+    let alternatives = [
+        (format!("{event}=NodeA"), "NodeA"),
+        (format!("{event}=Node*"), "NodeA"),
+        (format!("{event}=/^Node/"), "NodeA"),
+        (format!("{event}=*"), "NodeA"),
+        (format!("{event}!=Other"), "NodeA"),
+        (format!("{event}!=Other*"), "NodeA"),
+        (format!("{event}!=/^Other/"), "NodeA"),
+        (format!("{event}!=*"), ""),
+    ];
+    for (source, selector, different_source) in [
+        (["repo_b", ""], "#repo=repo_b", "#repo=repo_a"),
+        (["", "type_a"], "#type=type_a", "#type=type_b"),
+    ] {
+        for (atom, name) in &alternatives {
+            let other = format!("{event}=Other");
+            for (filter, negated, disjunction) in [
+                (atom.clone(), false, false),
+                (format!("({atom} and @rawstring=ok)"), false, false),
+                (format!("({atom} or {other})"), false, true),
+                (format!("NOT ({atom})"), true, false),
+            ] {
+                let actual_event = match (negated, *name) {
+                    (true, "NodeA") if atom.contains("!=") => "Other",
+                    (true, "NodeA") if !atom.ends_with("=*") => "Other",
+                    (true, "") => "NodeA",
+                    (false, "NodeA") => "NodeA",
+                    _ => continue,
+                };
+                let query = format!("{selector} {filter}{suffix}");
+                let mut row = row.clone();
+                row[event] = json!(actual_event);
+                let saved = save(&query, source, row.clone()).unwrap();
+                let owned = std::slice::from_ref(&saved);
+                let result = check_saved(&query, true, None, owned);
+                assert_eq!(
+                    outcome_without_filter_warnings(&result),
+                    Outcome::Ready,
+                    "{query}: {:?}",
+                    result.grounding
+                );
+                for changed in [
+                    format!("{selector} {event}=Elsewhere*{suffix}"),
+                    format!("{different_source} {filter}{suffix}"),
+                ] {
+                    let result = check_saved(&changed, true, None, owned);
+                    assert_eq!(
+                        result.outcome,
+                        Outcome::NeedsContext,
+                        "{changed} from {query}"
+                    );
+                }
+                if negated
+                    || atom.contains("!=")
+                    || atom.contains('/')
+                    || atom.ends_with("Node*")
+                    || source[0].is_empty() && (disjunction || atom.ends_with("=*"))
+                {
+                    let broader = format!("{selector}{suffix}");
+                    let result = check_saved(&broader, true, None, owned);
+                    assert_eq!(
+                        result.outcome,
+                        Outcome::NeedsContext,
+                        "{broader} from {query}"
+                    );
+                }
+                row.as_object_mut().unwrap().remove("hostName");
+                let partial = save(&query, source, row).unwrap();
+                let result = check_saved(&query, true, None, &[partial]);
+                assert!(
+                    result
+                        .grounding
+                        .missing
+                        .iter()
+                        .any(|field| field.contains("hostName")),
+                    "{query}: {:?}",
+                    result.grounding
+                );
+            }
+        }
+    }
 }
