@@ -42,6 +42,190 @@ fn quiet(query: &str, code: &str) {
 }
 
 #[test]
+fn truth_operands_in_comparisons_need_explicit_grouping() {
+    for (query, hint, fixed) in [
+        ("test(!a == 5)", "a != 5", "test(a != 5)"),
+        ("test(!a != b)", "a == b", "test(a == b)"),
+        ("test(a == !b)", "a != b", "test(a != b)"),
+        ("test(!a < 5)", "!(a < 5)", "test(!(a < 5))"),
+        (
+            r#"test(!s == "abc")"#,
+            r#"s != "abc""#,
+            r#"test(s != "abc")"#,
+        ),
+        (
+            "test(!length(s) == 3)",
+            "length(s) != 3",
+            "test(length(s) != 3)",
+        ),
+        (
+            "x := !coalesce([a, 0]) == 7",
+            "coalesce([a, 0]) != 7",
+            "x := coalesce([a, 0]) != 7",
+        ),
+        (
+            "test(a < b < c)",
+            "test(a < b) | test(b < c)",
+            "test(a < b) | test(b < c)",
+        ),
+        (
+            "x := if(a < b < c, then=1, else=0)",
+            "if(a < b, then=(b < c), else=false)",
+            "x := if(if(a < b, then=(b < c), else=false), then=1, else=0)",
+        ),
+        (
+            "test(a == b == c)",
+            "compare the Boolean result with a flag field",
+            "test((a == b) == c)",
+        ),
+        (
+            "test((a == b) == 3)",
+            "compares the result",
+            "test(a == b == true)",
+        ),
+        (
+            "test(true == a < c)",
+            "compares the result",
+            "test(true == (a < c))",
+        ),
+        (
+            "test(!a + 1 == 2)",
+            "Arithmetic takes numbers",
+            "test(if(!a, then=1, else=0) + 1 == 2)",
+        ),
+        (
+            "case { test(!a == b) | x := 1; * }",
+            "a != b",
+            "case { test(a != b) | x := 1; * }",
+        ),
+        ("eval(x = !a == 5)", "a != 5", "eval(x = a != 5)"),
+        (
+            "x := coalesce([!a == 5, false])",
+            "a != 5",
+            "x := coalesce([a != 5, false])",
+        ),
+    ] {
+        let message = expect(query, Outcome::NeedsFix, "CQL_TRUTH_OPERAND");
+        assert!(message.contains(hint), "{query}: {message}");
+        quiet(fixed, "CQL_TRUTH_OPERAND");
+    }
+    for query in [
+        "!a=b",
+        "test(!t)",
+        "test(!a)",
+        "test(!t == true)",
+        "test(!a == false)",
+        r#"test(!t == "true")"#,
+        r#"test(!t == "false")"#,
+        "test((!t) == f)",
+        "test(t == (!f))",
+        "test(!a == !b)",
+        "test(-a == b)",
+        "test(a == b == true)",
+        "test((a < c) == t)",
+        "test(a < c != false)",
+        "test(!a == getField(b))",
+    ] {
+        quiet(query, "CQL_TRUTH_OPERAND");
+    }
+    let message = expect(
+        "test(!a == math:abs(b))",
+        Outcome::NeedsFix,
+        "CQL_TRUTH_OPERAND",
+    );
+    assert!(message.contains("a != math:abs(b)"), "{message}");
+    quiet("test(a != math:abs(b))", "CQL_TRUTH_OPERAND");
+}
+
+#[test]
+fn expression_order_compares_numbers_only() {
+    for (query, hint, fixed) in [
+        (
+            r#"test(d >= "2025-01-01")"#,
+            "1735689600000",
+            r#"parseTimestamp("yyyy-MM-dd", field=d, as=dateMillis, timezone="UTC") | test(dateMillis >= 1735689600000)"#,
+        ),
+        (
+            r#"x := "2025-01-01T10:00:00Z" < d"#,
+            "1735725600000",
+            "x := 1735725600000 < d",
+        ),
+        (
+            r#"test(v >= "1.2.3")"#,
+            "splitString()",
+            r#"test(v == "1.2.3")"#,
+        ),
+        (
+            r#"test(ip > "10.0.0.0")"#,
+            "type=string",
+            "sort(ip, type=string)",
+        ),
+        (r#"test(a > " 5")"#, "write 5", "test(a > 5)"),
+        (r#"test(a > "1,000")"#, "write 1000", "test(a > 1000)"),
+        (r#"test(a > "1_000")"#, "write 1000", "test(a > 1000)"),
+        (r#"test(a > "5%")"#, "0.05", "test(a > 0.05)"),
+        (r#"test(a > "5MB")"#, "5000000", "test(a > 5000000)"),
+        (r#"test(a > "5s")"#, "5000", "test(a > 5000)"),
+        (
+            r#"test(lower(s) < "b")"#,
+            "Use == or !=",
+            r#"test(lower(s) == "b")"#,
+        ),
+        (
+            r#"x := if(!(d > "2025-01-01"), then=1, else=2)"#,
+            "1735689600000",
+            "x := if(!(d > 1735689600000), then=1, else=2)",
+        ),
+        (
+            r#"eval(x = d > "")"#,
+            "take numbers",
+            r#"eval(x = d != "")"#,
+        ),
+        (
+            r#"x := coalesce([d > "abc", false])"#,
+            "take numbers",
+            r#"x := coalesce([d != "abc", false])"#,
+        ),
+        (
+            r#"case { test(d > "abc") | x := 1; * }"#,
+            "take numbers",
+            r#"case { test(d != "abc") | x := 1; * }"#,
+        ),
+    ] {
+        let message = expect(query, Outcome::NeedsFix, "CQL_TEXT_ORDER");
+        assert!(message.contains(hint), "{query}: {message}");
+        quiet(fixed, "CQL_TEXT_ORDER");
+    }
+    for number in [
+        "5", "5.0", "5.", ".5", "05", "+5", "-5", "1e3", "1E3", "1e-3", "1e+3", "Infinity", "1e400",
+    ] {
+        quiet(&format!(r#"test(a > "{number}")"#), "CQL_TEXT_ORDER");
+    }
+    for query in [
+        r#"test(a == "abc")"#,
+        r#"test(a != "abc")"#,
+        "test(s < u)",
+        r#"a > " 5""#,
+    ] {
+        quiet(query, "CQL_TEXT_ORDER");
+    }
+}
+
+#[test]
+fn parser_only_copy_event_is_identified_in_a_search() {
+    let result = check("copyEvent()");
+    assert_eq!(result.outcome, Outcome::Unsupported);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNSUPPORTED_FUNCTION"
+                && d.message == "copyEvent() works only in a parser, not in a search."),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn nonnumeric_arithmetic_is_blocking_and_text_join_uses_its_own_fields() {
     let message = expect(
         r#"full := user + "@" + domain | groupBy(full, limit=max)"#,
@@ -79,6 +263,7 @@ fn a_quoted_field_in_a_constant_test_is_blocking() {
         r#"test("event.action" == "deny")"#,
         r#"test("event.action" != "deny")"#,
         r#"test("bytes" > 1000)"#,
+        r#"test("bytes" == "bytes")"#,
     ] {
         expect(query, Outcome::NeedsFix, "CQL_CONSTANT_TEST");
     }
@@ -86,10 +271,189 @@ fn a_quoted_field_in_a_constant_test_is_blocking() {
         r#"test(event.action == "deny")"#,
         r#"test("event.action" == observed_label)"#,
         r#"test(event.action == "event.action")"#,
-        r#"test("bytes" == "bytes")"#,
     ] {
         quiet(query, "CQL_CONSTANT_TEST");
     }
+}
+
+#[test]
+fn fixed_comparisons_warn_in_nested_expressions() {
+    for (query, fixed) in [
+        (
+            r#"x := if("status" == "ok", then=1, else=0)"#,
+            r#"x := if(status == "ok", then=1, else=0)"#,
+        ),
+        (
+            "case { test(1 < 2) | x := 1; * }",
+            "case { test(rank < 2) | x := 1; * }",
+        ),
+        (r#"x := !("status" == "ok")"#, r#"x := !(status == "ok")"#),
+        (
+            "x := coalesce([true == false, flag])",
+            "x := coalesce([flag == false, fallback])",
+        ),
+        (
+            r#"eval(x = "region" == "east")"#,
+            r#"eval(x = region == "east")"#,
+        ),
+    ] {
+        let message = expect(query, Outcome::NeedsFix, "CQL_CONSTANT_TEST");
+        assert!(
+            message.contains("same result for every event"),
+            "{query}: {message}"
+        );
+        quiet(fixed, "CQL_CONSTANT_TEST");
+    }
+    for query in ["test(true)", "x := 1", "x := if(true, then=1, else=0)"] {
+        quiet(query, "CQL_CONSTANT_TEST");
+    }
+}
+
+#[test]
+fn quoted_text_arguments_warn_when_fixed_or_when_the_subject_is_a_known_field() {
+    for (query, field, fixed) in [
+        (
+            r#"text:contains(string="message", substring="alert")"#,
+            "message",
+            r#"text:contains(string=message, substring="alert")"#,
+        ),
+        (
+            r#"text:startsWith(string="message", substring="a")"#,
+            "message",
+            r#"text:startsWith(string=message, substring="a")"#,
+        ),
+        (
+            r#"text:endsWith(string="message", substring="z")"#,
+            "message",
+            r#"text:endsWith(string=message, substring="z")"#,
+        ),
+        (
+            r#"x := text:length("message")"#,
+            "message",
+            "x := text:length(message)",
+        ),
+        (
+            r#"x := text:trim("message")"#,
+            "message",
+            "x := text:trim(message)",
+        ),
+        (
+            r#"x := text:substring("message", begin=0, end=3)"#,
+            "message",
+            "x := text:substring(message, begin=0, end=3)",
+        ),
+        (
+            r#"x := text:positionOf("message", character="a")"#,
+            "message",
+            r#"x := text:positionOf(message, character="a")"#,
+        ),
+        (
+            r#"x := text:editDistance("message", reference="alert", maxDistance=9)"#,
+            "message",
+            r#"x := text:editDistance(message, reference="alert", maxDistance=9)"#,
+        ),
+        (
+            r#"text:editDistanceAsArray("message", references=["alert", "ok"], maxDistance=9)"#,
+            "message",
+            r#"text:editDistanceAsArray(message, references=["alert", "ok"], maxDistance=9)"#,
+        ),
+        (
+            r#"message := "data" | text:contains("message", substring=needle)"#,
+            "message",
+            r#"message := "data" | text:contains(message, substring=needle)"#,
+        ),
+        (
+            r#"x := length(message) | text:contains("message", substring=needle)"#,
+            "message",
+            r#"x := length(message) | text:contains(message, substring=needle)"#,
+        ),
+        (
+            r#"x := length(message) | y := text:substring("message", begin=start)"#,
+            "message",
+            "x := length(message) | y := text:substring(message, begin=start)",
+        ),
+    ] {
+        let message = expect(query, Outcome::NeedsFix, "CQL_CONSTANT_TEST");
+        assert!(
+            message.contains(&format!("write {field} without quotes")),
+            "{query}: {message}"
+        );
+        quiet(fixed, "CQL_CONSTANT_TEST");
+    }
+    let message = expect(
+        r#"x := text:length("error-message")"#,
+        Outcome::NeedsFix,
+        "CQL_CONSTANT_TEST",
+    );
+    assert!(
+        message.contains(r#"getField("error-message")"#),
+        "{message}"
+    );
+    quiet(
+        r#"x := text:length(getField("error-message"))"#,
+        "CQL_CONSTANT_TEST",
+    );
+    for query in [
+        r#"text:contains(string="one,two", substring=label)"#,
+        r#"text:contains(string=lower("message"), substring="alert")"#,
+        r#"text:positionOf(message, character="delimiter")"#,
+        r#"length("message") | lower("message") | upper("message") | round("n")"#,
+        r#"concat(["a","b"]) | format("%s", field=["a"]) | regex("ok", field="message")"#,
+    ] {
+        quiet(query, "CQL_CONSTANT_TEST");
+    }
+}
+
+#[test]
+fn coalesce_reports_literals_that_preempt_field_reads() {
+    for (query, hint, fixed) in [
+        (
+            r#"x := coalesce(["primary", backup])"#,
+            "write primary without quotes",
+            "x := coalesce([primary, backup])",
+        ),
+        (
+            r#"x := coalesce([missing, "fallback", backup])"#,
+            "if no earlier item supplies one",
+            r#"x := coalesce([missing, backup, "fallback"])"#,
+        ),
+        (
+            r#"x := coalesce("primary", "backup")"#,
+            "later items are never used",
+            "x := coalesce(primary, backup)",
+        ),
+        (
+            r#"x := coalesce("primary")"#,
+            "for every event",
+            "x := coalesce(primary)",
+        ),
+        (
+            r#"x := coalesce(["", primary], ignoreEmpty=false)"#,
+            "later items are never used",
+            r#"x := coalesce([primary, ""], ignoreEmpty=false)"#,
+        ),
+        (
+            "x := coalesce([0, primary])",
+            "reads 0 as a fixed value",
+            "x := coalesce([primary, 0])",
+        ),
+    ] {
+        let message = expect(query, Outcome::NeedsFix, "CQL_COALESCE_TEXT");
+        assert!(message.contains(hint), "{query}: {message}");
+        quiet(fixed, "CQL_COALESCE_TEXT");
+    }
+    quiet(r#"x := coalesce(["", primary])"#, "CQL_COALESCE_TEXT");
+}
+
+#[test]
+fn dynamic_field_diagnostic_explains_name_indirection() {
+    let message = expect("x := getField(key)", Outcome::Ready, "CQL_DYNAMIC_FIELD");
+    assert_eq!(
+        message,
+        "getField(key) reads the field whose name is stored in key. To read key itself, write key."
+    );
+    quiet("x := key", "CQL_DYNAMIC_FIELD");
+    quiet(r#"x := getField("key")"#, "CQL_DYNAMIC_FIELD");
 }
 
 #[test]
@@ -370,12 +734,23 @@ fn a_date_compared_with_the_timestamp_becomes_epoch_milliseconds() {
         "CQL_TIMESTAMP_SECONDS",
     );
     assert!(message.ends_with("For 2026-01-01 in UTC, write 1767225600000."));
+    let message = expect(
+        "test(@timestamp > 2026-1-1)",
+        Outcome::NeedsFix,
+        "CQL_FIELD_LITERAL",
+    );
+    assert!(message.contains("epoch milliseconds"));
     for query in [
         r#"@timestamp := formatTime("%F", field=@timestamp) | test(@timestamp > "2026-01-01")"#,
         r#"test(created > "2026-01-01T10:00:00Z")"#,
-        "test(@timestamp > 2026-1-1)",
     ] {
-        quiet(query, "CQL_TIMESTAMP_SECONDS");
+        expect(query, Outcome::NeedsFix, "CQL_TEXT_ORDER");
+        assert!(
+            !check(query)
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_TIMESTAMP_SECONDS")
+        );
     }
     for (query, advice) in [
         (
@@ -397,6 +772,32 @@ fn a_date_compared_with_the_timestamp_becomes_epoch_milliseconds() {
             "{query}: {result:?}"
         );
     }
+}
+
+#[test]
+fn a_timestamp_date_comparison_has_one_conversion_warning() {
+    for query in [
+        r#"test(@timestamp > "2032-04-18")"#,
+        "test(@timestamp > 2032-04-18)",
+        "test(2032-04-18 <= @timestamp)",
+    ] {
+        let message = expect(query, Outcome::NeedsFix, "CQL_TIMESTAMP_SECONDS");
+        assert!(message.contains("epoch milliseconds"), "{message}");
+        let result = check(query);
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| matches!(d.code.as_str(), "CQL_TEXT_ORDER" | "CQL_FIELD_LITERAL")),
+            "{query}: {result:?}"
+        );
+    }
+    let message = expect(
+        "x := if(@timestamp > 2032-04-18, then=2032-04-19, else=0)",
+        Outcome::NeedsFix,
+        "CQL_FIELD_LITERAL",
+    );
+    assert!(message.contains("2032-04-19"), "{message}");
 }
 
 #[test]

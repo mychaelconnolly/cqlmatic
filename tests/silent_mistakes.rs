@@ -157,7 +157,7 @@ fn empty_group_keys_suggest_the_requested_aggregates() {
 }
 
 #[test]
-fn bare_units_read_fields_in_expressions() {
+fn bare_units_need_explicit_conversion_in_expressions() {
     for query in [
         "test(@timestamp >= now() - 2h)",
         "test(payloadSize >= 12MB)",
@@ -178,11 +178,137 @@ fn bare_units_read_fields_in_expressions() {
 }
 
 #[test]
+fn duration_advice_explains_the_suffix_used_in_the_expression() {
+    for query in ["x := 5d", "test(a > 5d)"] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        assert!(result.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "CQL_EXPRESSION_UNIT"
+                && diagnostic.message == "The expression reads \"5d\" as the number 5, not as five days. For a duration, write duration(\"5d\") or use the number of milliseconds."
+        }));
+    }
+    for value in ["5m", "1h", "5ms", "30s"] {
+        let result = check(&format!("x := {value}"));
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{value}: {result:?}");
+        assert!(result.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "CQL_EXPRESSION_UNIT"
+                && diagnostic.message.starts_with(&format!(
+                    "The expression reads \"{value}\" as a field name."
+                ))
+        }));
+    }
+    for query in ["x := 5f", "test(a > 5f)", r#"x := duration("5d")"#] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+}
+
+#[test]
+fn expression_literals_need_quoting_or_numeric_spelling() {
+    for (query, raw, replacement) in [
+        ("test(ip == 10.0.0.1)", "10.0.0.1", r#""10.0.0.1""#),
+        ("x := coalesce([candidate, 1.2.3])", "1.2.3", r#""1.2.3""#),
+        ("x := if(TRUE, then=1, else=2)", "TRUE", "true"),
+        ("eval(x = FALSE)", "FALSE", "false"),
+        ("x := 0xC0000234", "0xC0000234", "3221226036"),
+        ("x := 0b101", "0b101", "5"),
+        ("x := 0o17", "0o17", "15"),
+        ("test(n == 5_000)", "5_000", "5000"),
+        ("x := 5k", "5k", "5000"),
+        ("x := 5M", "5M", "5000000"),
+        ("x := 5%", "5%", "0.05"),
+        ("x := 5000L", "5000L", "5000"),
+        ("x := 1.5E-3*a", "1.5E-3", "0.0015"),
+        ("x := 1e+3", "1e+3", "1000"),
+        ("test(day == 2026-01-01)", "2026-01-01", r#""2026-01-01""#),
+        ("x := 2026/01/01", "2026/01/01", r#""2026/01/01""#),
+    ] {
+        diagnosed(query, "CQL_FIELD_LITERAL", Outcome::NeedsFix);
+        let result = check(query);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_FIELD_LITERAL" && d.message.contains(replacement)),
+            "{query}: {result:?}"
+        );
+        let fixed = query.replace(raw, replacement);
+        assert_eq!(check(&fixed).outcome, Outcome::Ready, "{fixed}");
+    }
+    for query in [
+        r#""5xx" := 1 | "2fa_enabled" := 2 | "3pi_name" := 3 | x := 5xx + 2fa_enabled + 3pi_name"#,
+        "ip = 10.0.0.1",
+        "a > 1e-3",
+        "x := 1.5e3",
+        "x := -1e-3",
+        "x := 2026 - 01 - 01",
+        r#"x := "0x10" | count(as=TRUE)"#,
+        r#""TRUE" := true | test(t == TRUE)"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+}
+
+#[test]
+fn hashes_and_digit_leading_text_need_quotes_in_expressions() {
+    let hashes = [32, 40, 56, 64, 96, 128].map(|len| "aB2d".repeat(len / 4));
+    for token in hashes
+        .iter()
+        .map(String::as_str)
+        .chain(["7kernel", "6d696e74"])
+    {
+        for expression in [
+            format!("result := {token}"),
+            format!("test(checksum == {token})"),
+            format!("text:contains(message, substring={token})"),
+        ] {
+            let result = check(&expression);
+            assert_eq!(
+                result.outcome,
+                Outcome::NeedsFix,
+                "{expression}: {result:?}"
+            );
+            assert!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "CQL_FIELD_LITERAL"
+                        && d.message.contains(&format!("double quotes: \"{token}\""))),
+                "{expression}: {result:?}"
+            );
+            let corrected = expression.replace(token, &format!("\"{token}\""));
+            let result = check(&corrected);
+            assert_eq!(result.outcome, Outcome::Ready, "{corrected}: {result:?}");
+        }
+        for query in [
+            format!("checksum={token}"),
+            format!("result := length({token})"),
+            format!("default(field=checksum, value={token})"),
+            format!("\"{token}\" := 12 | result := {token}"),
+        ] {
+            let result = check(&query);
+            assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        }
+    }
+    for query in [
+        "result := 12345678901234567890123456789012",
+        "result := abcdef",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+}
+
+#[test]
 fn null_comparisons_read_a_field() {
     for query in [
         "test(route == null)",
         r#"eval(known=if(null != route, then="known", else="missing"))"#,
         "known := route != null",
+        "test(route == None)",
+        "test(NULL != route)",
+        "test(route == nil)",
     ] {
         diagnosed(query, "CQL_NULL_TEXT", Outcome::NeedsFix);
     }

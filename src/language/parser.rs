@@ -287,6 +287,41 @@ fn query_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')
 }
 
+pub(crate) fn signed_exponent(text: &str) -> bool {
+    text.split_once(['e', 'E'])
+        .is_some_and(|(_, exponent)| exponent.starts_with(['+', '-']))
+        && text.parse::<f64>().is_ok()
+}
+
+/// The operator and spaced calculation suggested for a glued signed word.
+fn signed_spacing(word: &str) -> Option<(usize, String)> {
+    let mut operators = word[1..].match_indices(['+', '-', '*', '/', '%']);
+    let (first, operator) =
+        operators.find(|(index, _)| word[..index + 1].parse::<f64>().is_ok())?;
+    let first = first + 1;
+    let mut replacement = word[..first].to_owned();
+    let mut start = first;
+    for (index, sign) in
+        std::iter::once((first, operator)).chain(operators.map(|(index, sign)| (index + 1, sign)))
+    {
+        let operand = &word[start..index];
+        if index != first
+            && (operand.is_empty()
+                || operand.ends_with(['e', 'E'])
+                    && operand[..operand.len() - 1].parse::<f64>().is_ok())
+        {
+            continue;
+        }
+        replacement.push_str(operand);
+        replacement.push(' ');
+        replacement.push_str(sign);
+        replacement.push(' ');
+        start = index + 1;
+    }
+    replacement.push_str(&word[start..]);
+    Some((first, replacement))
+}
+
 fn bound_operand_ends(tail: &str) -> bool {
     tail.is_empty() || tail.starts_with(query_space) || tail.starts_with(FILTER_END)
 }
@@ -712,6 +747,12 @@ enum ExpressionContext {
     Text,
     IntervalEndpoint,
     InlineCondition,
+}
+
+impl ExpressionContext {
+    fn calculation(self) -> bool {
+        matches!(self, Self::Field | Self::InlineCondition)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2361,6 +2402,7 @@ impl<'a> Parser<'a> {
                 return p.fail(COLON_CALL, false);
             }
             if let Ok(name) = p.identifier() {
+                let bare_boolean = matches!(&p.input[start..p.pos], "true" | "false");
                 if p.rest().starts_with(":'")
                     && p.input[start..p.pos] == name
                     && let Some(error) = p.single_quoted_colon_error(&name)
@@ -2401,6 +2443,7 @@ impl<'a> Parser<'a> {
                 p.space();
                 for op in ["!=~", "=~", "!=", ">=", "<=", "=", ">", "<"] {
                     if p.rest().starts_with(op) {
+                        let binding = op == "=~";
                         p.pos += op.len();
                         p.check_field_name(start, &name)?;
                         p.advise_modulo_name(start, &name, false);
@@ -2419,6 +2462,16 @@ impl<'a> Parser<'a> {
                         };
                         let value_start = p.pos;
                         let value = p.comparison_pattern(start, &name, op)?;
+                        // A whole-stage regex binding can use these words as field names.
+                        if bare_boolean
+                            && !(binding
+                                && start == p.stage
+                                && matches!(value, Pattern::Regex { .. })
+                                && p.probe(p.pos, Self::ending))
+                        {
+                            let message = format!("Put the field on the left, as in `sampleFlag={name}`. If {name} is the field name, put it in double quotes.");
+                            return Err(syntax_failure(p.input, start..p.end(), message));
+                        }
                         let parameterized = p.has_open_parameter(value_start);
                         let borrowed = p.advise_borrowed_comparison(start, &name, op, value_start, &value);
                         if !borrowed {
@@ -2476,6 +2529,10 @@ impl<'a> Parser<'a> {
                     return Err(syntax_failure(p.input, range, message));
                 }
                 if p.keyword("like") {
+                    if bare_boolean {
+                        let message = format!("Put the field on the left, as in `sampleFlag like \"{name}\"`. If {name} is the field name, put it in double quotes.");
+                        return Err(syntax_failure(p.input, start..p.pos, message));
+                    }
                     p.check_field_name(start, &name)?;
                     p.space();
                     let value_start = p.pos;
@@ -3099,6 +3156,10 @@ impl<'a> Parser<'a> {
                         Some(arg @ ("start" | "end")) if spec.argument_kind(arg) == Some("t") => {
                             ExpressionContext::IntervalEndpoint
                         }
+                        // These accept numeric arguments even though their argument kind is e.
+                        Some(arg) if matches!((spec.name, arg),
+                            ("formatTime", "field") | ("math:pow", "exponent") | ("math:mod", "divisor")
+                        ) => ExpressionContext::Value,
                         Some(arg) if spec.argument_kind(arg) == Some("g") => {
                             ExpressionContext::Aggregate
                         }
@@ -3473,6 +3534,22 @@ impl<'a> Parser<'a> {
             .starts_with(|c: char| c.is_ascii_digit() || c == '.')
             && let Some(Value::Number(mut number)) = self.number_atom()
         {
+            if context.calculation() {
+                let word = &self.input[start..self.pos];
+                let replacement = if signed_exponent(&number) {
+                    super::validate::numeric_literal(&Value::Number(number.clone()))
+                        .map_or_else(|| "a plain decimal number".into(), |n| n.to_string())
+                } else {
+                    number
+                };
+                self.advise(
+                    "CQL_UNARY_PLUS",
+                    format!("{word} is read as a field name. Leave out the plus sign and write {replacement}."),
+                    false,
+                    Some(start..self.pos),
+                );
+                return Ok(Value::Word(word.into()));
+            }
             number.insert(0, '+');
             return Ok(Value::Number(number));
         }
@@ -3739,6 +3816,121 @@ impl<'a> Parser<'a> {
             false
         }
     }
+
+    fn negative_word(&mut self, start: usize, context: ExpressionContext) -> Result<Option<Value>> {
+        let Some(first) = self.rest().as_bytes().first() else {
+            return Ok(None);
+        };
+        if !first.is_ascii_digit() {
+            return Ok(None);
+        }
+        let end = self.pos
+            + self
+                .rest()
+                .char_indices()
+                .find_map(|(i, c)| {
+                    (bare_pattern_delimiter(c)
+                        || "[]?".contains(c)
+                        || self.rest()[i..].starts_with("//")
+                        || self.rest()[i..].starts_with("/*"))
+                    .then_some(i)
+                })
+                .unwrap_or(self.rest().len());
+        let word = &self.input[start..end];
+        if word.contains("&&") {
+            return Ok(None);
+        }
+        if word.parse::<f64>().is_ok() {
+            // A signed token before an index can still be a field argument.
+            if self.input[end..].starts_with('[') {
+                return Ok(None);
+            }
+            self.pos = end;
+            return Ok(Some(Value::Unary {
+                op: "-".into(),
+                value: Box::new(Value::Number(word[1..].into())),
+            }));
+        }
+        let field_argument = matches!(
+            context,
+            ExpressionContext::Name | ExpressionContext::ListField
+        );
+        let spacing = signed_spacing(word);
+        if spacing
+            .as_ref()
+            .is_some_and(|(index, _)| word[index + 1..].starts_with(['/', '*']))
+        {
+            // Keep the ordinary expression checks for regex and wildcard operands.
+            return Ok(None);
+        }
+        let arithmetic =
+            spacing.map(|(index, replacement)| (word.as_bytes()[index] as char, replacement));
+        if let Some((operator, _)) = arithmetic
+            && (word.ends_with(['+', '-', '*', '/'])
+                || self.probe(end, |p| {
+                    p.space();
+                    p.rest().starts_with(['[', '(', '"', '!']) && !p.rest().starts_with("!=")
+                        || p.rest().starts_with("?{")
+                }))
+        {
+            let message = format!(
+                "Put spaces around '{operator}' after a negative number, as in `x := -5 {operator} now()`."
+            );
+            return Err(syntax_failure(self.input, start..end, message));
+        }
+        if self.input[end..].starts_with('?') || word.ends_with('%') && arithmetic.is_some() {
+            return Ok(None);
+        }
+        self.pos = end;
+        if let Some((operator, replacement)) = arithmetic {
+            let prefix = format!("{word} is one field name here, so nothing is calculated.");
+            let assignment = format!("operandValue := {replacement}");
+            let message = if !super::advice::checked_filter_edit("", 0..0, &assignment) {
+                format!("{prefix} Put spaces around the operators and use numeric operands.")
+            } else if field_argument {
+                format!(
+                    "{prefix} Calculate the value first with `{assignment}`, then pass operandValue as the field."
+                )
+            } else {
+                format!("{prefix} Put spaces around {operator}: {replacement}.")
+            };
+            self.advise("CQL_OPERATOR_SPACING", message, false, Some(start..end));
+            if field_argument {
+                return Ok(Some(Value::String(word.into())));
+            }
+        } else if let Some((base, _)) = word.split_once('^')
+            && base.parse::<f64>().is_ok()
+        {
+            self.advise(
+                "CQL_OPERATOR_SPACING",
+                format!("{word} is one field name here. Write math:pow() with a literal exponent to calculate a power."),
+                false,
+                Some(start..end),
+            );
+        }
+        Ok(Some(Value::Word(word.into())))
+    }
+
+    fn ipv6_word(&mut self) -> Option<Value> {
+        let len = self
+            .rest()
+            .bytes()
+            .take_while(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+            .count();
+        let word = &self.input[self.pos..self.pos + len];
+        if !word.contains(':')
+            || !self.rest()[len..]
+                .chars()
+                .next()
+                .is_none_or(bare_pattern_delimiter)
+            || word.parse::<std::net::Ipv6Addr>().is_err()
+        {
+            return None;
+        }
+        self.pos += len;
+        Some(Value::Word(word.into()))
+    }
+
     fn expression_with_word_negation(
         &mut self,
         min: u8,
@@ -3792,6 +3984,22 @@ impl<'a> Parser<'a> {
                     && (p.rest().starts_with(query_space)
                         || p.rest().starts_with("//")
                         || p.rest().starts_with("/*"));
+                let signed = if context.calculation() || matches!(context, ExpressionContext::Name | ExpressionContext::ListField) {
+                    p.negative_word(start, context)?
+                } else {
+                    None
+                };
+                if let Some(value) = signed {
+                    value
+                } else {
+                p.space();
+                if p.rest().starts_with('!') {
+                    return Err(syntax_failure(
+                        p.input,
+                        start..p.pos + 1,
+                        "Put parentheses around the negation after '-', as in `x := -(!a)`.".into(),
+                    ));
+                }
                 let value = p.expression_in_context(9, inner_context)?;
                 if separated
                     && (matches!(value, Value::Number(_))
@@ -3808,6 +4016,7 @@ impl<'a> Parser<'a> {
                 Value::Unary {
                     op: "-".into(),
                     value: Box::new(value),
+                }
                 }
             } else if p.rest().starts_with('+') {
                 p.positive_atom(context)?
@@ -3908,7 +4117,12 @@ impl<'a> Parser<'a> {
                         }
                     } else {
                         let start = p.pos;
-                        let value = p.expression_in_context(0, inner_context)?;
+                        let default_context = if bare.parse::<f64>().is_ok() {
+                            ExpressionContext::Text
+                        } else {
+                            inner_context
+                        };
+                        let value = p.expression_in_context(0, default_context)?;
                         if matches!(value, Value::Call(_) | Value::Binary { .. }) {
                             p.rewind(start);
                             return p.fail(PARAMETER_DEFAULT, false);
@@ -3936,8 +4150,13 @@ impl<'a> Parser<'a> {
                         }),
                     }
                 }
+            } else if context.calculation() && let Some(address) = p.ipv6_word() {
+                address
             } else if let Some(number) = p.number_atom() {
-                number
+                match number {
+                    Value::Number(number) if context.calculation() && signed_exponent(&number) => Value::Word(number),
+                    value => value,
+                }
             } else {
                 p.space();
                 let before = p.pos;

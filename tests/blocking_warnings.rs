@@ -57,6 +57,10 @@ fn pack_with_values(values: Vec<serde_json::Value>) -> Pack {
                 "path": "src_ip", "data_type": "string", "is_tag": false,
                 "evidence_kind": "observed", "coverage": {"observed": true},
                 "provenance_ids": ["prov:synthetic"]}),
+                json!({"id": "env:field:synthetic:TRUE", "source_id": source_id,
+                "path": "TRUE", "data_type": "boolean", "is_tag": false,
+                "evidence_kind": "observed", "coverage": {"observed": true},
+                "provenance_ids": ["prov:synthetic"]}),
             ],
             values,
             provenance: vec![json!({"id": "prov:synthetic", "source_type": "ngsiem-api",
@@ -423,11 +427,19 @@ const CASES: &[(&str, &str, &str)] = &[
         r#"full := user + "@" + domain"#,
         r#"full := format("%s@%s", field=[user, domain])"#,
     ),
+    ("CQL_TRUTH_OPERAND", "test(!a == 5)", "test(a != 5)"),
+    ("CQL_TEXT_ORDER", r#"test(s < "b")"#, r#"test(s == "b")"#),
     ("CQL_MODULO_SPACING", "x := count%2", "x := count % 2"),
+    ("CQL_OPERATOR_SPACING", "x := -1*b", "x := -1 * b"),
     (
         "CQL_CONSTANT_TEST",
         r#"test("user" == "bob")"#,
         r#"test(user == "bob")"#,
+    ),
+    (
+        "CQL_COALESCE_TEXT",
+        r#"x := coalesce(["primary", secondary])"#,
+        "x := coalesce([primary, secondary])",
     ),
     (
         "CQL_SPLIT_SEPARATOR",
@@ -861,7 +873,7 @@ fn every_blocking_code_needs_a_fix_until_fixed_or_accepted() {
 }
 
 #[test]
-fn plus_in_an_expression_distinguishes_field_names_from_numeric_signs() {
+fn plus_in_an_expression_reads_a_field_name() {
     for (query, field) in [
         ("score := 3 | x := +score", "+score"),
         ("x := a ++b", "+b"),
@@ -870,6 +882,10 @@ fn plus_in_an_expression_distinguishes_field_names_from_numeric_signs() {
         ("test(a == +b)", "+b"),
         ("x := +5m", "+5m"),
         ("x := lower(+b)", "+b"),
+        ("x := +1.25", "+1.25"),
+        ("x := +.5", "+.5"),
+        ("x := +1.25e-4", "+1.25e-4"),
+        ("x := a ++1", "+1"),
     ] {
         let result = check(query);
         assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
@@ -896,17 +912,18 @@ fn plus_in_an_expression_distinguishes_field_names_from_numeric_signs() {
         assert!(result.diagnostics.iter().any(|d| d.code == "CQL_SYNTAX"));
     }
     for query in [
-        "x := +1.25",
-        "x := +.5",
-        "x := +1.25e-4",
         "x := a+b",
         "x := a +b",
         "x := a + b",
         "x := a + 1",
-        "x := a ++1",
         r#"score = "+score" | x := a+b // +score"#,
         "in(a, values=[+b, +1])",
         "default(field=a, value=+b)",
+        "a > +5",
+        "head(+5)",
+        "sort(a, limit=+5)",
+        "math:pow(a, exponent=+2)",
+        "math:mod(a, divisor=+2)",
     ] {
         let result = check(query);
         assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
@@ -917,6 +934,57 @@ fn plus_in_an_expression_distinguishes_field_names_from_numeric_signs() {
                 .any(|d| d.code == "CQL_UNARY_PLUS")
         );
     }
+}
+
+#[test]
+fn mapped_literal_shaped_fields_stay_readable() {
+    let result = check_with("#type=synthetic | test(TRUE == true)", Some(&pack()), false);
+    assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+}
+
+#[test]
+fn mapped_digit_leading_and_hash_shaped_fields_stay_readable() {
+    let Pack {
+        environment,
+        created_at,
+        mut data,
+        ..
+    } = pack();
+    let digest = "aB2d".repeat(8);
+    for name in ["7kernel", &digest] {
+        let mut field = data.fields[0].clone();
+        field["id"] = json!(format!("env:field:synthetic:{name}"));
+        field["path"] = json!(name);
+        data.fields.push(field);
+    }
+    let pack = Pack::new(environment, created_at, data).unwrap();
+    for name in ["7kernel", &digest] {
+        let query = format!("#type=synthetic | result := {name}");
+        let unresolved = check(&query);
+        assert_eq!(unresolved.outcome, Outcome::NeedsFix, "{unresolved:?}");
+        let resolved = check_with(&query, Some(&pack), false);
+        assert_eq!(resolved.outcome, Outcome::Ready, "{resolved:?}");
+    }
+}
+
+#[test]
+fn a_mapped_field_name_used_as_text_is_blocking() {
+    let pack = pack();
+    let query = r#"#type=synthetic | text:contains("user", substring=src_ip)"#;
+    let ungrounded = check_with(query, None, false);
+    assert_eq!(ungrounded.outcome, Outcome::Ready, "{ungrounded:?}");
+    let grounded = check_with(query, Some(&pack), false);
+    assert_eq!(grounded.outcome, Outcome::NeedsFix, "{grounded:?}");
+    assert!(grounded.diagnostics.iter().any(|diagnostic| {
+        diagnostic.code == "CQL_CONSTANT_TEST"
+            && diagnostic.message.contains("write user without quotes")
+    }));
+    let corrected = check_with(
+        "#type=synthetic | text:contains(user, substring=src_ip)",
+        Some(&pack),
+        false,
+    );
+    assert_eq!(corrected.outcome, Outcome::Ready, "{corrected:?}");
 }
 
 #[test]

@@ -1399,6 +1399,163 @@ fn a_list_of_aggregates_holds_no_other_list() {
 }
 
 #[test]
+fn bare_boolean_is_not_a_filter_comparison_field() {
+    for (query, example) in [
+        ("true = a", "sampleFlag=true"),
+        ("false != a", "sampleFlag=false"),
+        ("case { true < 5 | x := 1; * }", "sampleFlag=true"),
+        ("not (true /* gap */ >= 5)", "sampleFlag=true"),
+        ("!false\n<= 5", "sampleFlag=false"),
+        ("true like a", "sampleFlag like \"true\""),
+        ("!(true\nlike a)", "sampleFlag like \"true\""),
+        (
+            "join({ false // gap\nlike a }, field=k, key=k)",
+            "sampleFlag like \"false\"",
+        ),
+        ("!(true=~/x/)", "sampleFlag=true"),
+        ("false=~/x/ and c=1", "sampleFlag=false"),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_SYNTAX" && d.message.contains(&format!("`{example}`"))),
+            "{query}: {result:?}"
+        );
+        assert_eq!(check(example).outcome, Outcome::Ready, "{example}");
+    }
+    for query in [
+        "true",
+        "not true",
+        "true and a=5",
+        "not (true /* gap */ and a=5)",
+        "TRUE = a",
+        "true.x = a",
+        r#""true" = a"#,
+        "a = true",
+        "test(true == a)",
+        "true=~/x/ | count()",
+        "false =~ regex(\"x\")",
+        "a =~ /x/ and c=1",
+        "groupBy(a) | !a =~ /x/",
+        "join({ a=true }, field=k, key=k)",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+}
+
+#[test]
+fn negative_operands_need_parentheses_or_spacing_in_expressions() {
+    for (query, example) in [
+        ("test(- !a)", "x := -(!a)"),
+        ("x := -!a", "x := -(!a)"),
+        ("x := if(- /* gap */ !a, then=1, else=2)", "x := -(!a)"),
+        ("test(-\n!a)", "x := -(!a)"),
+        ("test(-5+a[0])", "x := -5 + now()"),
+        (r#"x := -5+"5""#, "x := -5 + now()"),
+        ("x := if(-5+now(), then=1, else=2)", "x := -5 + now()"),
+        ("test(-5+/* gap */a[0])", "x := -5 + now()"),
+        ("test(!(-5+\na[0]))", "x := -5 + now()"),
+        ("test(-5*(a+1))", "x := -5 * now()"),
+        (r#"eval(x = -5/?{n="5"})"#, "x := -5 / now()"),
+        ("test(-5-!a)", "x := -5 - now()"),
+        ("x := -5+ a", "x := -5 + now()"),
+        ("x := -5+b+(a)", "x := -5 + now()"),
+        ("x := -5+b*now()", "x := -5 + now()"),
+        ("join({ test(-5+a[0]) }, field=k, key=k)", "x := -5 + now()"),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_SYNTAX" && d.message.contains(&format!("`{example}`"))),
+            "{query}: {result:?}"
+        );
+        assert_eq!(check(example).outcome, Outcome::Ready, "{example}");
+    }
+    for query in [
+        "test(-5)",
+        "test(-(!a))",
+        "test(-5 + a[0])",
+        "x := -5 + now()",
+        r#"x := -5 + "5""#,
+        "test(-5 /* gap */+a[0])",
+        "test((-5)+a[0])",
+        "test(- 5+a[0])",
+        "test(-.5+a[0])",
+        "test(5+now())",
+        "join({ test(-5 + a[0]) }, field=k, key=k)",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+}
+
+#[test]
+fn tight_arithmetic_after_a_negative_number_reads_one_field() {
+    for (query, written, spaced) in [
+        ("x := -1*b", "-1*b", "-1 * b"),
+        ("x := -5+2", "-5+2", "-5 + 2"),
+        ("test(-5+a)", "-5+a", "-5 + a"),
+        ("x := -5+-b", "-5+-b", "-5 + -b"),
+        ("x := a*-5+b*2", "-5+b*2", "-5 + b * 2"),
+        ("test(a > -1*b)", "-1*b", "-1 * b"),
+        ("x := -5%2", "-5%2", "-5 % 2"),
+        ("x := coalesce([-5/b, 0])", "-5/b", "-5 / b"),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_OPERATOR_SPACING"
+                    && d.message.contains(spaced)
+                    && d.span
+                        .as_ref()
+                        .is_some_and(|span| &query[span.start..span.end] == written)),
+            "{query}: {result:?}"
+        );
+        let fixed = query.replace(written, spaced);
+        assert_eq!(check(&fixed).outcome, Outcome::Ready, "{fixed}");
+    }
+    for query in [
+        "x := -5 +b",
+        "x := -(5)+b",
+        "x := a*-5",
+        "x := -a+b",
+        "x := 0-5+b",
+        "x := -5==b",
+        "x := -1.5e-3",
+        r#""-1*b" := 3 | x := -1*b"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+    assert_eq!(check("test(-5&&a-b)").outcome, Outcome::Invalid);
+    assert_eq!(check("test(-5+*)").outcome, Outcome::NeedsFix);
+}
+
+#[test]
+fn generated_expression_numbers_use_decimal_spelling() {
+    let request = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "input": {"mode": "plan", "plan": {"source": {}, "steps": [{
+            "op": "assign", "field": "score", "expression": {"kind": "literal", "value": 1e-8}
+        }]}}
+    }))
+    .unwrap();
+    let result = app::generate(request, None);
+    assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+    assert_eq!(result.query.as_deref(), Some("score := 0.00000001"));
+}
+
+#[test]
 fn a_percent_sign_after_a_word_belongs_to_the_name() {
     for query in [
         "cpu%used=5",

@@ -81,7 +81,14 @@ fn number_text(
 fn scalar(v: &Scalar) -> Result<Value> {
     Ok(match v {
         Scalar::Text(s) => text(s),
-        Scalar::Number(n) => Value::Number(number_text(n, None, false)?),
+        Scalar::Number(n) => {
+            let text = number_text(n, None, false)?;
+            let text = match n.as_f64() {
+                Some(value) if super::parser::signed_exponent(&text) => value.to_string(),
+                _ => text,
+            };
+            Value::Number(text)
+        }
         Scalar::Boolean(b) => Value::Bool(*b),
     })
 }

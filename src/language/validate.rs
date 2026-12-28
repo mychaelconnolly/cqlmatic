@@ -953,7 +953,9 @@ impl Checker<'_> {
     }
 
     fn unknown_function(&self, call: &Call, scalar: bool) -> String {
-        if self.advises {
+        if call.name.eq_ignore_ascii_case("copyEvent") {
+            "copyEvent() works only in a parser, not in a search.".into()
+        } else if self.advises {
             advice::names::unknown(&self.function_site(call, scalar), call)
         } else {
             catalog::unknown_function(&call.name, "", false)
@@ -1788,10 +1790,12 @@ impl Checker<'_> {
                     continue;
                 }
                 // A name that an earlier step wrote is one field for certain.
-                if matches!(advice.code, "CQL_MODULO_SPACING" | "CQL_OPERATOR_TEXT")
-                    && let Some(range) = advice.range.clone()
+                if matches!(
+                    advice.code,
+                    "CQL_MODULO_SPACING" | "CQL_OPERATOR_SPACING" | "CQL_OPERATOR_TEXT"
+                ) && let Some(range) = advice.range.clone()
                     && self.query.get(range).is_some_and(|name| {
-                        (advice.code == "CQL_MODULO_SPACING"
+                        (advice.code != "CQL_OPERATOR_TEXT"
                             || name.contains('^')
                             || name.contains("**"))
                             && self.written.contains(name)
@@ -1990,7 +1994,9 @@ impl Checker<'_> {
                 Step::Filter(f) => {
                     self.silent_filter_numbers(f, &|name| present.contains(name));
                     let previous = std::mem::take(&mut self.fields);
+                    std::mem::swap(&mut self.held_input, &mut held);
                     self.filter(f, tables, true, false, None, false);
+                    std::mem::swap(&mut self.held_input, &mut held);
                     self.show_step_command(first_diagnostic);
                     if self.advises
                         && after_aggregate
@@ -2113,6 +2119,7 @@ impl Checker<'_> {
                             self.emit("CQL_ASSIGN_ALIAS", "Direct assignment and an explicit as argument cannot be combined; choose one output name.", Some(call), false);
                         }
                     }
+                    std::mem::swap(&mut self.held_input, &mut held);
                     if let Some(call) = catalog::aliased_call(field, value) {
                         let args = self.function(&call, tables, false, false, false);
                         self.projected_reads(
@@ -2176,6 +2183,7 @@ impl Checker<'_> {
                             present.insert(field.clone());
                         }
                     }
+                    std::mem::swap(&mut self.held_input, &mut held);
                     timestamp_written |= field == "@timestamp";
                     implicit_time &= field != catalog::SELECT_IMPLICIT_TIMESTAMP;
                     if self.track_times {
@@ -4416,6 +4424,7 @@ impl Checker<'_> {
                         }
                     }
                 }
+                let mut reported_timestamp_date = false;
                 if comparison {
                     if !reported_pattern {
                         if let Value::Word(field) = left.as_ref() {
@@ -4446,6 +4455,11 @@ impl Checker<'_> {
                                     None,
                                     true,
                                 );
+                                if let Value::Binary { range: Some(date_range), .. } = value {
+                                    self.diagnostics.last_mut().expect("just emitted").span =
+                                        Some(Box::new(span(self.query, date_range.start, date_range.end)));
+                                }
+                                reported_timestamp_date = true;
                             }
                         }
                         _ => {}
@@ -4461,6 +4475,23 @@ impl Checker<'_> {
                         None,
                         true,
                     );
+                }
+                if !reported_timestamp_date {
+                    let operand_warning =
+                        advice::operands::warning(v, self.query, self.stage_range, self.advises);
+                    let constant_warning = if comparison {
+                        advice::operands::constant_comparison(left, right)
+                            .map(|message| ("CQL_CONSTANT_TEST", message))
+                    } else {
+                        None
+                    };
+                    for (code, message) in operand_warning.into_iter().chain(constant_warning) {
+                        let mut diagnostic = Diagnostic::warning(code, message);
+                        diagnostic.span = range
+                            .as_ref()
+                            .map(|r| Box::new(span(self.query, r.start, r.end)));
+                        self.diagnostics.push(diagnostic);
+                    }
                 }
                 let sum = op == "+";
                 let text_advice = if sum && !in_sum && sum_has_text(v) {
@@ -4896,33 +4927,18 @@ impl Checker<'_> {
                 args.get("ignoreCase").and_then(|value| value.boolean()) == Some(true);
             self.check_text_patterns(name, &values, negated, ignore_case, Some(c), None);
         }
-        if spec.name == "test"
-            && let Some(Value::Binary {
-                left, op, right, ..
-            }) = args.get("expression")
-            && matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=")
-            && left != right
-            && let Value::String(name) = left.as_ref()
-            && (matches!(right.as_ref(), Value::String(_) | Value::Bool(_))
-                || numeric_literal(right).is_some())
-            && name.parse::<f64>().is_err()
-        {
-            let values = if matches!(right.as_ref(), Value::String(_)) {
-                "fixed texts"
-            } else {
-                "fixed values"
-            };
-            let mut message =
-                format!("This test compares {values} and gives the same result for every event.");
-            if field(name) == *name {
-                message.push_str(&format!(" To read the field, write {name} without quotes."));
-            } else if super::plan::checked_field(name).is_ok() {
-                message.push_str(&format!(
-                    " To read the field, use getField({}).",
-                    quote(name)
-                ));
-            }
+        if let Some(message) = advice::operands::quoted_text_call(spec, &args, |name| {
+            self.known_field(name)
+                || self.fields.contains(name)
+                || self.held_input.contains(name)
+                || self.local_binding(name).is_some()
+        }) {
             self.emit("CQL_CONSTANT_TEST", message, Some(c), true);
+        }
+        if spec.name == "coalesce"
+            && let Some(message) = advice::operands::coalesce_literal(&args)
+        {
+            self.emit("CQL_COALESCE_TEXT", message, Some(c), true);
         }
         if spec.name == "concat"
             && let Some(Value::Array(fields)) = args.get("field")
@@ -6786,12 +6802,13 @@ impl Checker<'_> {
             }
         }
         if spec.name == "getField" && !matches!(args.get("source"), Some(Value::String(_))) {
-            self.emit(
-                "CQL_DYNAMIC_FIELD",
-                "The runtime field name is not statically grounded.",
-                Some(c),
-                true,
-            );
+            let message = match args.get("source") {
+                Some(Value::Word(name)) => format!(
+                    "getField({name}) reads the field whose name is stored in {name}. To read {name} itself, write {name}."
+                ),
+                _ => "The runtime field name is not statically grounded.".into(),
+            };
+            self.emit("CQL_DYNAMIC_FIELD", message, Some(c), true);
         }
         args
     }
@@ -11250,7 +11267,7 @@ fn date_text<'a>(query: &'a str, value: &'a Value) -> Option<&'a str> {
 
 /// A date with an optional time, as the text to repeat and its epoch milliseconds.
 /// Without an offset it counts as UTC.
-fn date_milliseconds(text: &str) -> Option<(String, i128)> {
+pub(super) fn date_milliseconds(text: &str) -> Option<(String, i128)> {
     let (date, rest) = text.split_at_checked(10)?;
     let clock = match rest {
         "" => "00:00",
