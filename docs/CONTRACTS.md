@@ -65,7 +65,7 @@ The CLI shortcut `--plan` takes only a Plan, while `--request` takes the outer r
 
 A typed `parameter` expression takes a nonempty `name` and an optional text `default`. When a default is present, generation checks with it and preserves the parameter reference in the emitted CQL. Without a default, generation reports `CQL_UNSUPPORTED_PARAMETER` and withholds the query.
 
-Put table declaration calls at the start of a typed plan's `steps`, after any leading `setTimeInterval` call. Generation emits the declarations before the plan's source selectors and filters.
+Put table declaration calls at the start of a typed plan's `steps`, after any leading `setTimeInterval` call. Generation emits the interval and the declarations before the plan's source selectors and filters.
 
 A typed `sort` with no `limit` emits `limit=max`, using the target's configured row ceiling. A following typed `head` can supply an explicit limit when it can be folded into the sort. Send a positive JSON integer to set the sort's limit directly.
 

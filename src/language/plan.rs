@@ -36,7 +36,7 @@ pub fn checked_text(s: &str) -> Result<()> {
     {
         Err(Diagnostic::error(
             "CQL_TEXT_LIMIT",
-            "Text contains a forbidden control character or exceeds the input budget.",
+            "Text contains a forbidden control character or exceeds the input budget. To find a control character, match its escape with a regex and write the backslash twice, such as \"\\\\u001B\".",
         ))
     } else {
         Ok(())
@@ -180,7 +180,8 @@ fn comparison(op: Comparison, expression: bool) -> &'static str {
     }
 }
 
-pub fn predicate(p: &Predicate, depth: usize) -> Result<Filter> {
+/// `inside_or`: OR takes no function call, but it takes a regex as a field filter.
+fn predicate(p: &Predicate, depth: usize, inside_or: bool) -> Result<Filter> {
     if depth > MAX_DEPTH {
         return Err(Diagnostic::error(
             "CQL_DEPTH",
@@ -260,6 +261,16 @@ pub fn predicate(p: &Predicate, depth: usize) -> Result<Filter> {
                     op: "=".into(),
                     value: Pattern::Text(pattern.clone()),
                 },
+                Predicate::Regex { flags, .. }
+                    if inside_or || matches!(missing, Some(Missing::Include)) =>
+                {
+                    Filter::Compare {
+                        parameterized: false,
+                        field: field.clone(),
+                        op: "=".into(),
+                        value: regex_pattern(pattern, flags)?,
+                    }
+                }
                 Predicate::Regex { flags, .. } => Filter::Call(Call::new(
                     "regex",
                     vec![
@@ -336,7 +347,10 @@ pub fn predicate(p: &Predicate, depth: usize) -> Result<Filter> {
             }
             let xs = items
                 .iter()
-                .map(|p| predicate(p, depth + 1))
+                .map(|item| {
+                    let inside_or = inside_or || matches!(p, Predicate::Any { .. });
+                    predicate(item, depth + 1, inside_or)
+                })
                 .collect::<Result<Vec<_>>>()?;
             Ok(if matches!(p, Predicate::All { .. }) {
                 Filter::And(xs)
@@ -627,27 +641,34 @@ fn match_pattern(pattern: &MatchPattern, field: &str) -> Result<Pattern> {
             checked_text(pattern)?;
             Pattern::Text(pattern.clone())
         }
-        MatchPattern::Regex { pattern, flags } => {
-            checked_text(pattern)?;
-            if flags.contains('g') || !super::parser::valid_literal_regex_flags(flags) {
-                return Err(Diagnostic::error(
-                    "CQL_REGEX_FLAGS",
-                    "Use m, i, d or F for regex flags in a match arm.",
-                ));
-            }
-            let pattern = ast::escape_regex_delimiter(pattern);
-            if let Err((unknown, message)) = super::validate::regex_syntax(&pattern) {
-                return Err(if unknown {
-                    Diagnostic::unsupported("CQL_UNSUPPORTED_REGEX", message)
-                } else {
-                    Diagnostic::error("CQL_REGEX_SYNTAX", message)
-                });
-            }
-            Pattern::Regex {
-                pattern,
-                flags: flags.clone(),
-            }
-        }
+        MatchPattern::Regex { pattern, flags } => regex_pattern(pattern, flags)?,
+    })
+}
+fn regex_pattern(pattern: &str, flags: &str) -> Result<Pattern> {
+    checked_text(pattern)?;
+    if pattern.is_empty() {
+        return Err(Diagnostic::error(
+            "CQL_REGEX_SYNTAX",
+            "The search text or regex is empty. Give it at least one character.",
+        ));
+    }
+    if flags.contains('g') || !super::parser::valid_literal_regex_flags(flags) {
+        return Err(Diagnostic::error(
+            "CQL_REGEX_FLAGS",
+            "Use m, i, d or F for regex flags in a match arm or inside OR.",
+        ));
+    }
+    let pattern = ast::escape_regex_delimiter(pattern);
+    if let Err((unknown, message)) = super::validate::regex_syntax(&pattern) {
+        return Err(if unknown {
+            Diagnostic::unsupported("CQL_UNSUPPORTED_REGEX", message)
+        } else {
+            Diagnostic::error("CQL_REGEX_SYNTAX", message)
+        });
+    }
+    Ok(Pattern::Regex {
+        pattern,
+        flags: flags.into(),
     })
 }
 fn aggregate(a: &Aggregate) -> Result<Value> {
@@ -704,7 +725,7 @@ fn append_filter(q: &mut Pipeline, filter: Filter) -> Result<()> {
         Filter::Or(_) if filter.has_call() => {
             return Err(Diagnostic::unsupported(
                 "CQL_UNSUPPORTED_BOOLEAN_FUNCTION",
-                "Function predicates inside OR need a separately qualified composition; no query was emitted.",
+                "CQL takes no function call inside OR. Use a case step with one branch for each alternative.",
             ));
         }
         f => q.steps.push(Step::Filter(f)),
@@ -730,7 +751,7 @@ fn lower_at(plan: &Plan, depth: usize) -> Result<Pipeline> {
         }
     }
     for f in &plan.filters {
-        append_filter(&mut q, predicate(f, depth + 1)?)?;
+        append_filter(&mut q, predicate(f, depth + 1, false)?)?;
     }
     let filters_end = q.steps.len();
     let mut folded_heads = BTreeSet::new();
@@ -789,7 +810,9 @@ fn lower_at(plan: &Plan, depth: usize) -> Result<Pipeline> {
                             .collect::<Result<_>>()?,
                     });
                 }
-                Stage::Filter { predicate: p } => append_filter(&mut q, predicate(p, depth + 1)?)?,
+                Stage::Filter { predicate: p } => {
+                    append_filter(&mut q, predicate(p, depth + 1, false)?)?
+                }
                 Stage::Count {
                     field,
                     distinct,
@@ -1098,7 +1121,7 @@ fn lower_at(plan: &Plan, depth: usize) -> Result<Pipeline> {
             ));
         }
     }
-    if depth == 0 && filters_end != 0 {
+    if depth == 0 {
         let definitions = q.steps[filters_end..]
             .iter()
             .take_while(|step| {
@@ -1107,13 +1130,7 @@ fn lower_at(plan: &Plan, depth: usize) -> Result<Pipeline> {
                         .is_some_and(|spec| spec.effect == catalog::Effect::Definition))
             })
             .count();
-        let end = filters_end + definitions;
-        if q.steps[filters_end..end]
-            .iter()
-            .any(|step| matches!(step, Step::Call(call) if call.name != "setTimeInterval"))
-        {
-            q.steps[..end].rotate_left(filters_end);
-        }
+        q.steps[..filters_end + definitions].rotate_left(filters_end);
     }
     if q.steps.is_empty() {
         q.steps.push(Step::Filter(Filter::Bool(true)));

@@ -40,7 +40,7 @@ fn literal_stars_and_missing_policies_remain_boolean_filter_expressions() {
 }
 #[test]
 fn function_or_is_refused_and_standalone_negation_is_preserved() {
-    let pred = json!({"op":"regex","field":"name","pattern":"a.*","flags":""});
+    let pred = json!({"op":"fields","left":"a","operator":"eq","right":"b"});
     let result =
         generate(json!([{"op":"any","items":[{"op":"eq","field":"category","value":"p"},pred]}]));
     assert_eq!(result.outcome, Outcome::Unsupported);

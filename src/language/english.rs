@@ -14,6 +14,7 @@ struct Reader {
     tokens: Vec<Token>,
     at: usize,
     groups: usize,
+    plain_count: bool,
 }
 type Result<T> = std::result::Result<T, Diagnostic>;
 fn error(message: &str) -> Diagnostic {
@@ -29,7 +30,7 @@ fn lex(text: &str) -> Result<Vec<Token>> {
         return Err(error("English requests are limited to 16 KiB."));
     }
     let text = text.trim_end();
-    let text = text.strip_suffix('.').unwrap_or(text);
+    let text = text.strip_suffix(['.', '?', '!']).unwrap_or(text);
     let mut at = 0;
     let mut out = Vec::new();
     while at < text.len() {
@@ -142,6 +143,11 @@ impl Reader {
             .ok_or_else(|| error("Supply a positive integer."))
     }
     fn literal(&mut self, preserve_number_text: bool) -> Result<Scalar> {
+        let unquoted = || {
+            error(
+                "Put literal text in straight double quotes, including identities, paths and IP addresses.",
+            )
+        };
         match self.tokens.get(self.at).cloned() {
             Some(Token::Quoted(s)) => {
                 self.at += 1;
@@ -159,11 +165,10 @@ impl Reader {
                     self.at += 1;
                     Ok(Scalar::Boolean(s == "true"))
                 } else {
-                    Err(error(
-                        "Quote literal text, including identities, paths and IP addresses.",
-                    ))
+                    Err(unquoted())
                 }
             }
+            Some(Token::QuotedName(_)) => Err(unquoted()),
             _ => Err(error("Expected a quoted string, number or boolean.")),
         }
     }
@@ -209,6 +214,7 @@ impl Reader {
             self.groups -= 1;
             return Ok(f);
         }
+        self.plain_count |= matches!(self.tokens.get(self.at), Some(Token::Word(w)) if w.eq_ignore_ascii_case("count"));
         let field = self.name()?;
         if self.eat("exists") {
             return Ok(Predicate::Exists {
@@ -361,11 +367,55 @@ impl Reader {
     }
 }
 
+/// Whether a condition reads the count, and whether it reads anything else.
+fn count_reads(condition: &Predicate) -> (bool, bool) {
+    match condition {
+        Predicate::All { items } | Predicate::Any { items } => items
+            .iter()
+            .map(count_reads)
+            .fold((false, false), |a, b| (a.0 || b.0, a.1 || b.1)),
+        Predicate::Eq { field, .. }
+        | Predicate::NotEq { field, .. }
+        | Predicate::Exists { field, .. }
+        | Predicate::Compare { field, .. }
+        | Predicate::Glob { field, .. }
+        | Predicate::Regex { field, .. }
+            if *field == count_alias() =>
+        {
+            (true, false)
+        }
+        _ => (false, true),
+    }
+}
+/// Events have no count yet, so conditions on it go behind the step that counts.
+fn split_conditions(
+    condition: Predicate,
+    events: &mut Vec<Predicate>,
+    counts: &mut Vec<Predicate>,
+) -> Result<()> {
+    match (count_reads(&condition), condition) {
+        ((false, _), condition) => events.push(condition),
+        ((true, false), condition) => counts.push(condition),
+        (_, Predicate::All { items }) => {
+            for item in items {
+                split_conditions(item, events, counts)?;
+            }
+        }
+        _ => {
+            return Err(error(
+                "A condition on _count filters the result of the count, and the others filter the events. Connect them with 'and'.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn interpret(text: &str, source: &Scope) -> Result<Plan> {
     let mut r = Reader {
         tokens: lex(text)?,
         at: 0,
         groups: 0,
+        plain_count: false,
     };
     let mut source = source.clone();
     let mut keys = Vec::new();
@@ -410,6 +460,7 @@ pub fn interpret(text: &str, source: &Scope) -> Result<Plan> {
         ));
     };
     let mut filters = Vec::new();
+    let mut on_count = Vec::new();
     let mut selected = Vec::new();
     let mut limit = 200;
     let mut had_limit = false;
@@ -446,7 +497,16 @@ pub fn interpret(text: &str, source: &Scope) -> Result<Plan> {
                 ));
             }
             had_where = true;
-            filters.push(r.boolean()?);
+            let condition = r.boolean()?;
+            if !is_count {
+                filters.push(condition);
+            } else if r.plain_count {
+                return Err(error(
+                    "Write _count for the number of events, or \"count\" in quotes for a field of the events with that name.",
+                ));
+            } else {
+                split_conditions(condition, &mut filters, &mut on_count)?;
+            }
         } else if r.eat("by") {
             if !is_count || !keys.is_empty() || distinct.is_some() {
                 return Err(error("Grouping is allowed once for event counts."));
@@ -513,6 +573,12 @@ pub fn interpret(text: &str, source: &Scope) -> Result<Plan> {
             steps.push(Stage::Head { limit });
         }
     }
+    steps.splice(
+        1..1,
+        on_count
+            .into_iter()
+            .map(|predicate| Stage::Filter { predicate }),
+    );
     Ok(Plan {
         source,
         filters,
