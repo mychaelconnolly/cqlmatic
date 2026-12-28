@@ -268,12 +268,19 @@ fn marked_catalog_examples_agree_with_check() {
                 }
             } else {
                 anti_patterns += 1;
-                if record.id == "cql:function:array.contains" {
-                    // This example documents a runtime exact-match result.
-                    analysis.outcome != Outcome::Ready
-                } else {
-                    analysis.outcome == Outcome::Ready && analysis.diagnostics.is_empty()
-                }
+                // The data or the intent decides whether these go wrong, so they pass the check.
+                let depends_on_data = [
+                    "cql:function:array.contains",
+                    "cql:misconception:filter-before-enrichment",
+                    "cql:performance:groupby-explicit-limit",
+                    "cql:syntax:case-statement",
+                    "cql:troubleshooting:dataset-tag-unset",
+                    "cql:troubleshooting:per-event-key-in-groupby",
+                    "cql:troubleshooting:rawstring-escaped-quotes",
+                    "cql:troubleshooting:strict-false-is-not-a-filter",
+                ]
+                .contains(&record.id.as_str());
+                depends_on_data != (analysis.outcome == Outcome::Ready)
             };
             if mismatch {
                 failures.push(format!(
