@@ -13,8 +13,9 @@ use std::{
 };
 
 const AT: &str = "2026-01-02T00:00:00Z";
-const LOCAL_KINDS: [&str; 6] = [
+const LOCAL_KINDS: [&str; 7] = [
     "bind-parser",
+    "confirm-quiet-source",
     "exclude-parser",
     "import-parsers",
     "parser-not-applicable",
@@ -328,7 +329,7 @@ fn status(state: &Path) -> Value {
 }
 
 #[test]
-fn inventory_schema_offers_a_batch_of_exactly_the_six_local_actions() {
+fn inventory_schema_offers_a_batch_of_exactly_the_seven_local_actions() {
     let output = cli_support::isolated_command()
         .args(["--schema", "inventory"])
         .output()

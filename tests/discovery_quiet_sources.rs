@@ -1919,6 +1919,7 @@ fn many_quiet_sources_with_ceiling_scout_stay_fast() {
         source_ids: source_ids.clone(),
         measured_fields: Default::default(),
         quiet_source_ids: source_ids[..49].to_vec(),
+        events_source_ids: vec![],
         status: "failed".into(),
         answered: 49,
     });

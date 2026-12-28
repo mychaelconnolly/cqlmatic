@@ -13,6 +13,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json, value::RawValue};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod quiet;
+use quiet::Zero;
+pub use quiet::{
+    EventsEvidence, EventsSeen, KnownQuietSource, KnownQuietStatus, NativeVolume, QuietLeftOut,
+    native_volumes,
+};
+
 mod native_scout;
 pub(crate) use native_scout::validate_full_scout_rows;
 pub use native_scout::{NativeScoutProof, NativeScoutProvenance, VerifiedNativeScout};
@@ -192,6 +199,11 @@ pub enum InventoryAction {
     ImportNativeScout {
         proof_file: String,
     },
+    /// Record the zeros of a native run in which every selected source had zero events.
+    ImportQuietRun {
+        /// The checkpoint that `env discover --execute --state FILE` saved.
+        proof_file: String,
+    },
     /// Build one native population request from unmeasured fields, without dispatch.
     PrepareNativeResidual {
         source_id: String,
@@ -228,6 +240,13 @@ pub enum InventoryAction {
         data_model: String,
         reviewed_at: String,
         evidence: String,
+    },
+    /// Record that a source is known to be quiet, on a zero this inventory holds for it.
+    ConfirmQuietSource {
+        source_id: String,
+        /// Why no events are expected, in the user's words.
+        reason: String,
+        reviewed_at: String,
     },
     ImportParsers {
         pages: Vec<ParserPageInput>,
@@ -447,6 +466,13 @@ pub enum BatchAction {
         reviewed_at: String,
         evidence: String,
     },
+    /// Record that a source is known to be quiet, on a zero this inventory holds for it.
+    ConfirmQuietSource {
+        source_id: String,
+        /// Why no events are expected, in the user's words.
+        reason: String,
+        reviewed_at: String,
+    },
     BindParser {
         source_id: String,
         parser_id: String,
@@ -495,6 +521,15 @@ impl From<BatchAction> for InventoryAction {
                 data_model,
                 reviewed_at,
                 evidence,
+            },
+            BatchAction::ConfirmQuietSource {
+                source_id,
+                reason,
+                reviewed_at,
+            } => Self::ConfirmQuietSource {
+                source_id,
+                reason,
+                reviewed_at,
             },
             BatchAction::BindParser {
                 source_id,
@@ -1309,6 +1344,9 @@ pub struct DiscoveryRun {
     /// order. Written only for runs of the current discovery plan.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quiet_source_ids: Vec<String>,
+    /// Selected sources whose accepted volume answer showed events, while the run is incomplete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events_source_ids: Vec<String>,
     /// Exact field names covered by this Full relay, retained across pack replacement and pruning.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub measured_fields: BTreeMap<String, BTreeSet<String>>,
@@ -1374,6 +1412,9 @@ pub struct InventoryState {
     pub scouting: Vec<ScoutEvidence>,
     pub target: Option<ConfirmedTarget>,
     pub sources: Vec<InventorySource>,
+    /// Sources the user recorded as known to be quiet, at most one record per source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_quiet_sources: Vec<KnownQuietSource>,
     pub parser_pages: Vec<ParserPage>,
     pub parsers: Vec<ParserSnapshot>,
     pub parser_exclusions: Vec<ParserExclusion>,
@@ -1474,6 +1515,12 @@ pub struct SourceStatus {
     pub next_actions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet: Option<QuietSource>,
+    /// The user's record that this source is known to be quiet, with the zero it rests on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_quiet: Option<KnownQuietStatus>,
+    /// Known quiet, and the run with the zero left nothing open.
+    #[serde(skip)]
+    pub measurement_excused: bool,
 }
 
 /// A source whose latest discovery run measured zero events in its window.
@@ -1481,7 +1528,11 @@ pub struct SourceStatus {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct QuietSource {
-    pub run_index: usize,
+    /// The inventory's own run; absent for a zero from an imported native run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_run_id: Option<String>,
     pub events: u64,
     pub start: String,
     pub end: String,
@@ -1522,6 +1573,8 @@ pub const OTHER_CENSUS_TYPES: &str =
     "Other types with events in this repository, as seen in saved census captures:";
 pub const QUIET_NOTE: &str = "Zero events in this window does not show that the source is gone. Discovery reserves nothing for the query and never reads its answer.";
 pub const QUIET_BRIEF_POINTER: &str = "Some selected sources had zero events in their latest discovery window. Read status --json for each zero, its window, other types seen in that repository and an optional query.";
+const KNOWN_QUIET_BRIEF_LIMIT: usize = 5;
+const KNOWN_QUIET_BRIEF_POINTER: &str = "Some expected sources are recorded as known quiet. Always name them when you report completion. Read status --json for the view and the reason of each one.";
 pub const QUIET_RUN_BRIEF_POINTER: &str = "Some selected sources had zero events in this discovery run. Read the full output for this run_index for each zero, its window, other types seen in that repository and an optional query.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1571,6 +1624,13 @@ pub struct InventoryStatus {
     pub full_map_complete: bool,
     pub selected_scope_complete: bool,
     pub quick_scope_complete: bool,
+    /// Everything the confirmed scope and mode need is done, except that one or more expected
+    /// sources are known quiet. The completion flags above stay false.
+    #[serde(default)]
+    pub complete_except_known_quiet: bool,
+    /// Expected sources recorded as known quiet whose measurement is not done.
+    #[serde(default)]
+    pub known_quiet_source_count: usize,
     pub discovery_mode: DiscoveryMode,
     pub quick_depth: QuickDepth,
     pub unverified_lead_count: usize,
@@ -1669,7 +1729,8 @@ pub enum RetainedRun {
     OwnerMismatch(usize),
 }
 
-/// Expected sources whose work in each category is not done.
+/// Expected sources whose work in each category is not done. `measurements` leaves out a known
+/// quiet source, unless a run for it is open or the run with its zero failed for another reason.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -2353,7 +2414,9 @@ pub fn summary(status: &InventoryStatus) -> Value {
     let mut summary = json!({
         "schema_version":status.schema_version,"summary":true,"blank_canvas":status.blank_canvas,
         "full_map_complete":status.full_map_complete,"selected_scope_complete":status.selected_scope_complete,
-        "quick_scope_complete":status.quick_scope_complete,"discovery_mode":status.discovery_mode,"quick_depth":status.quick_depth,
+        "quick_scope_complete":status.quick_scope_complete,
+        "complete_except_known_quiet":status.complete_except_known_quiet,"known_quiet_source_count":status.known_quiet_source_count,
+        "discovery_mode":status.discovery_mode,"quick_depth":status.quick_depth,
         "message":status.message,"environment":status.environment,"target_scope":status.target_scope,
         "progress":{"target":status.target,"scouting":status.scouting,"parser_catalog":status.parser_catalog,"reconciliation":status.reconciliation},
         "completion_detail":status.completion_detail,
@@ -2382,6 +2445,9 @@ pub fn summary(status: &InventoryStatus) -> Value {
             }
             if let Some(quiet) = &source.quiet {
                 row["quiet"] = json!(quiet);
+            }
+            if let Some(known) = &source.known_quiet {
+                row["known_quiet"] = json!(known);
             }
             if let Some(restrictions) = &source.retained_restrictions {
                 row["retained_restrictions"] = json!(restrictions);
@@ -2533,6 +2599,28 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
     if quiet_sources > 0 {
         notices.push(json!({"code":"DISCOVERY_QUIET_SOURCES","severity":"info","message":QUIET_BRIEF_POINTER}));
     }
+    let known_quiet: Vec<_> = status
+        .sources
+        .iter()
+        .filter(|source| source.expected)
+        .filter(|source| source.is_known_quiet())
+        .filter_map(|source| Some((source, source.known_quiet.as_ref()?)))
+        .take(KNOWN_QUIET_BRIEF_LIMIT)
+        .map(|(source, known)| {
+            let mut entry =
+                json!({"source_id":source.source_id,"start":known.start,"end":known.end});
+            if let Some(index) = known.run_index {
+                entry["run_index"] = json!(index);
+            }
+            if let Some(id) = &known.native_run_id {
+                entry["native_run_id"] = json!(id);
+            }
+            entry
+        })
+        .collect();
+    if !known_quiet.is_empty() {
+        notices.push(json!({"code":"KNOWN_QUIET_SOURCES","severity":"info","message":KNOWN_QUIET_BRIEF_POINTER}));
+    }
     if !status.pending_inventory.is_empty() {
         notices.push(json!({"code":"INVENTORY_WORK_PENDING","severity":"warning",
             "message":"Settings *: inventory work remains pending. Acknowledgement or deferral updates its notice; applicable inventory or explicit exclusion resolves the work."}));
@@ -2589,7 +2677,7 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
                 .push(json!({"kind":"refresh","id":attempt.attempt_id,"phase":attempt.phase}));
         }
     }
-    json!({
+    let mut brief = json!({
         "schema_version":1,"brief":true,"blank_canvas":status.blank_canvas,
         "discovery_mode":status.discovery_mode,"quick_depth":status.quick_depth,
         "target_present":status.environment.is_some(),"full_map_complete":status.full_map_complete,
@@ -2621,7 +2709,12 @@ pub fn brief(status: &InventoryStatus, session_id: Option<&str>) -> Value {
             "refresh_attempts":status.refresh_attempts.len()},
         "notification_snapshot":inventory_notice_snapshot(status.environment.as_ref(), &status.pending_inventory).ok().flatten(),
         "notices":notices,"omitted_references":work.len() + status.refresh_attempts.len() + discovery_work.len() - references.len(),"references":references
-    })
+    });
+    // One literal with these keys as well exceeds the macro recursion limit.
+    brief["complete_except_known_quiet"] = json!(status.complete_except_known_quiet);
+    brief["known_quiet_source_count"] = json!(status.known_quiet_source_count);
+    brief["known_quiet_sources"] = json!(known_quiet);
+    brief
 }
 
 fn inventory_notice_snapshot(
@@ -3182,16 +3275,24 @@ fn census_events(row: &Map<String, Value>) -> Option<u64> {
 /// Every verified scout and imported refresh capture.
 fn census_captures(
     state: &InventoryState,
-) -> impl Iterator<Item = (&SearchArguments, &RawSnapshot)> {
+) -> impl Iterator<Item = (EventsEvidence, &SearchArguments, &RawSnapshot)> {
     state
         .scouting
         .iter()
-        .map(|scout| (&scout.plan.arguments, &scout.snapshot))
+        .map(|scout| {
+            (
+                EventsEvidence::Census,
+                &scout.plan.arguments,
+                &scout.snapshot,
+            )
+        })
         .chain(state.refresh_attempts.iter().filter_map(|attempt| {
-            (attempt.phase == RefreshPhase::Imported)
-                .then_some(())
-                .and(attempt.result.as_ref())
-                .map(|result| (&attempt.arguments, result))
+            let result = attempt.result.as_ref()?;
+            (attempt.phase == RefreshPhase::Imported).then_some((
+                EventsEvidence::Refresh,
+                &attempt.arguments,
+                result,
+            ))
         }))
 }
 
@@ -4985,6 +5086,7 @@ impl InventoryState {
             scouting: vec![],
             target: None,
             sources: vec![],
+            known_quiet_sources: vec![],
             parser_pages: vec![],
             parsers: vec![],
             parser_exclusions: vec![],
@@ -5006,7 +5108,7 @@ impl InventoryState {
         if self.target.is_none() {
             return sources;
         }
-        for (_, snapshot) in census_captures(self) {
+        for (_, _, snapshot) in census_captures(self) {
             let Ok(result) = snapshot.normalized_result() else {
                 continue;
             };
@@ -5061,6 +5163,7 @@ impl InventoryState {
         for run in &mut copy.discovery_runs {
             // Derived from the committed snapshot, including when backfilled at pruning.
             run.measured_fields.clear();
+            run.events_source_ids.clear();
             run.pruned_at = None;
             run.cleanup_pending = false;
         }
@@ -5257,6 +5360,7 @@ impl InventoryState {
         self.validate_refresh()?;
         self.validate_prune_markers()?;
         self.validate_native_runs()?;
+        self.validate_known_quiet_sources()?;
         if self.schema_version < 4 && !self.capability_runs.is_empty() {
             return Err(fail(
                 "Legacy inventory states cannot attest capability checks.",
@@ -5351,6 +5455,15 @@ impl InventoryState {
             {
                 return Err(fail(
                     "Quiet discovery sources must be distinct selected sources in request order, and a completed run needs a source with events.",
+                ));
+            }
+            if run
+                .events_source_ids
+                .iter()
+                .any(|id| !run.source_ids.contains(id) || run.quiet_source_ids.contains(id))
+            {
+                return Err(fail(
+                    "Discovery sources with events must be selected sources without a zero.",
                 ));
             }
         }
@@ -7358,18 +7471,13 @@ fn assess_inner_indexed(
         }
     }
     let parser_lookup = batch_perf::ParserLookup::build(state);
+    let zeros = state.latest_zeros();
+    let quiet_steps = state.quiet_steps(&zeros, active_pack);
     let census = if include_quiet_census {
         let needed_repos: BTreeSet<&str> = state
             .sources
             .iter()
-            .filter(|source| {
-                state
-                    .discovery_runs
-                    .iter()
-                    .rev()
-                    .find(|r| r.source_ids.contains(&source.id))
-                    .is_some_and(|r| r.quiet_source_ids.contains(&source.id))
-            })
+            .filter(|source| zeros.contains_key(source.id.as_str()))
             .filter_map(|source| source.selectors.repo.as_deref())
             .collect();
         QuietCensusIndex::build(state, &needed_repos)
@@ -7384,6 +7492,8 @@ fn assess_inner_indexed(
             indexed_packs,
             &parser_lookup,
             include_quiet_census.then_some(&census),
+            zeros.get(source.id.as_str()),
+            quiet_steps.get(&source.id).copied(),
         ));
     }
     let reconciliation = if let Some(expected) = state.reconciled_evidence_sha256.as_deref() {
@@ -7417,6 +7527,20 @@ fn assess_inner_indexed(
     let scoped_complete = !expected_sources.is_empty()
         && expected_sources.iter().all(|s| s.status == Progress::Done)
         && reconciliation == Progress::Done;
+    let known_quiet_source_count = expected_sources
+        .iter()
+        .filter(|s| s.is_known_quiet())
+        .count();
+    let quick = state.discovery_mode == DiscoveryMode::Quick;
+    let scoped_complete_except_quiet = known_quiet_source_count > 0
+        && reconciliation == Progress::Done
+        && expected_sources.iter().all(|s| {
+            s.status == Progress::Done
+                || s.measurement_excused
+                    && (quick
+                        || s.interpretation == Progress::Done
+                            && matches!(s.parser, Progress::Done | Progress::NotApplicable))
+        });
     let (_, full_census_qualifies) = full_census(state);
     let complete = state.discovery_mode == DiscoveryMode::Full
         && target.is_some_and(|t| t.scope == TargetScope::FullEnvironment)
@@ -7435,7 +7559,7 @@ fn assess_inner_indexed(
             .iter()
             .filter_map(|w| state.open_pending_work_with_pack(w, active_pack))
             .all(|w| !w.new_source && w.source_types.is_empty())
-        && scoped_complete
+        && (scoped_complete || scoped_complete_except_quiet)
         && reconciliation == Progress::Done;
     let pending_inventory: Vec<_> = state
         .pending_inventory
@@ -7465,7 +7589,7 @@ fn assess_inner_indexed(
             parser_review_or_binding: open(|s| {
                 !matches!(s.parser, Progress::Done | Progress::NotApplicable)
             }),
-            measurements: open(|s| s.measurements != Progress::Done),
+            measurements: open(|s| s.measurements != Progress::Done && !s.measurement_excused),
         },
         parser_catalog_captured: catalog_complete,
         scout_awaiting_capture: state.scout_awaiting_capture(),
@@ -7475,19 +7599,30 @@ fn assess_inner_indexed(
         }),
         next_action: None,
     };
+    let selected = target.is_some_and(|t| t.scope == TargetScope::SelectedSources);
+    let mut field_coverage = InventoryFieldCoverage::from_sources(&sources, state.discovery_mode);
+    if sources.iter().any(|source| source.measurement_excused) {
+        field_coverage.residual_action = InventoryFieldCoverage::from_sources(
+            &quiet::measurable(&sources),
+            state.discovery_mode,
+        )
+        .residual_action;
+    }
     let mut status = InventoryStatus {
         schema_version: 1,
         blank_canvas: target.is_none()
             && state.scouting.is_empty()
             && state.parsers.is_empty()
             && state.packs.is_empty(),
-        full_map_complete: complete,
+        full_map_complete: complete && scoped_complete,
         selected_scope_complete: state.discovery_mode == DiscoveryMode::Full
             && target.is_some_and(|t| t.scope == TargetScope::SelectedSources)
             && scoped_complete,
         quick_scope_complete: state.discovery_mode == DiscoveryMode::Quick
             && target.is_some_and(|t| t.scope == TargetScope::SelectedSources)
             && scoped_complete,
+        complete_except_known_quiet: scoped_complete_except_quiet && (complete || selected),
+        known_quiet_source_count,
         discovery_mode: state.discovery_mode,
         quick_depth: state.quick_depth,
         unverified_lead_count: open_unverified_leads.len(),
@@ -7584,7 +7719,7 @@ fn assess_inner_indexed(
         )
         .filter(|&count| count > 0),
         carried_parser_reviews: state.carried_parser_reviews.clone(),
-        field_coverage: InventoryFieldCoverage::from_sources(&sources, state.discovery_mode),
+        field_coverage,
         sources,
         discovery_runs: state.discovery_runs.clone(),
         parser_runs: state.parser_runs.clone(),
@@ -7595,6 +7730,13 @@ fn assess_inner_indexed(
         default_inventory: None,
         retained_run_blocker: None,
     };
+    if let Some(completion) = status.known_quiet_completion() {
+        let mut text = completion;
+        text[..1].make_ascii_uppercase();
+        status.message = format!(
+            "{text}. Name the exception when you report completion: known_quiet on each source holds the window, the run and the reason. Later evidence with events ends it."
+        );
+    }
     advise(state, &mut status, None);
     Ok(status)
 }
@@ -7708,7 +7850,10 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
         steps.extend(residual.cloned());
         let measure_after_review = || {
             (open.measurements > 0 && residual.is_none()).then(|| {
-                field_coverage::global_measurement_step(&status.sources, open.measurements)
+                field_coverage::global_measurement_step(
+                    &quiet::measurable(&status.sources),
+                    open.measurements,
+                )
             })
         };
         let review = format!(
@@ -7816,7 +7961,8 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
     }
     if !blocked
         && open.measurements == 0
-        && let Some(gap) = field_coverage::residual_coverage_note(&status.sources)
+        && let Some(gap) =
+            field_coverage::residual_coverage_note(&quiet::measurable(&status.sources))
     {
         notes.push(gap);
     }
@@ -7929,6 +8075,28 @@ fn finish_assess_at(
 }
 
 impl DiscoveryRun {
+    fn is_open(&self) -> bool {
+        !matches!(self.status.as_str(), "complete" | "failed" | "superseded")
+    }
+
+    /// Save which sources the accepted volume answers found quiet, and which with events. In a
+    /// complete run every other selected source had events.
+    pub fn record_volumes(&mut self, quiet: Vec<String>, events: Vec<String>) {
+        self.quiet_source_ids = quiet;
+        self.events_source_ids = events;
+        if self.status == "complete" {
+            self.events_source_ids.clear();
+        }
+    }
+
+    /// Selected sources that this run is known to have counted events for.
+    fn with_events(&self) -> impl Iterator<Item = &String> {
+        let complete = self.status == "complete";
+        self.source_ids.iter().filter(move |id| {
+            !self.quiet_source_ids.contains(id) && (complete || self.events_source_ids.contains(id))
+        })
+    }
+
     pub fn record_field_measurements(
         &mut self,
         report: &discovery::DiscoverReport,
@@ -8014,6 +8182,8 @@ fn assess_source(
     packs: &IndexedPacks,
     parsers: &batch_perf::ParserLookup<'_>,
     census: Option<&QuietCensusIndex>,
+    zero: Option<&Zero<'_>>,
+    quiet_step: Option<&str>,
 ) -> SourceStatus {
     let mut fields = BTreeMap::<String, FieldStatus>::new();
     let mut record_kinds = Vec::new();
@@ -8118,12 +8288,14 @@ fn assess_source(
         .collect();
     // A census changes source observations, not the depth of a completed field run.
     // Import order need not match the order of the measurement windows.
+    // The latest run decides: a zero there leaves the source pending whatever came before.
     let current_native = receipts
         .iter()
         .filter(|(run, _)| {
-            indexed
-                .last()
-                .is_none_or(|(index, _)| *index < run.after_relay)
+            zero.is_none()
+                && indexed
+                    .last()
+                    .is_none_or(|(index, _)| *index < run.after_relay)
         })
         .max_by_key(|(_, c)| {
             (
@@ -8141,14 +8313,14 @@ fn assess_source(
         }),
         end: coverage.end.clone(),
     });
-    // The latest run decides: a zero there leaves the source pending whatever came before.
-    let quiet = indexed
-        .last()
-        .filter(|(_, r)| current_native.is_none() && r.quiet_source_ids.contains(&source.id))
-        .map(|(index, run)| match census {
-            Some(census) => quiet_detail(census, state, source, *index, run),
-            None => quiet_placeholder(state, *index, run),
-        });
+    let quiet = zero.map(|zero| match census {
+        Some(census) => quiet_detail(census, state, source, zero),
+        None => quiet_placeholder(state, zero),
+    });
+    let known_quiet = state.known_quiet_status(&source.id);
+    let measurement_excused = known_quiet.as_ref().is_some_and(|known| known.active)
+        && zero.is_some_and(|zero| zero.finished)
+        && !runs.iter().any(|run| run.is_open());
     let quick_run = state.discovery_mode == DiscoveryMode::Quick
         && runs.last().is_some_and(|r| {
             r.mode == DiscoveryMode::Quick
@@ -8241,8 +8413,9 @@ fn assess_source(
     // One run measures at most 4,000 fields of a source. That many finish it, and its other listed
     // names need no measurement.
     let enough = fields.values().filter(|f| f.measured).count() >= discovery::MAX_FIELDS_PER_SOURCE;
-    let measured = (relay_measured
-        || observed_source && (native_fields || quick && current_native.is_some()))
+    let measured = zero.is_none()
+        && (relay_measured
+            || observed_source && (native_fields || quick && current_native.is_some()))
         && (quick
             || listing == FieldListingStatus::Complete
                 && fields.values().all(|f| {
@@ -8250,9 +8423,10 @@ fn assess_source(
                         && !f.needs_measurement_proof
                         && (!f.values_requested || f.values == Progress::Done)
                 }));
+    let attempted = zero.is_some() || !runs.is_empty() || !receipts.is_empty();
     let measurements = if measured {
         Progress::Done
-    } else if runs.is_empty() && receipts.is_empty() {
+    } else if !attempted {
         Progress::Unknown
     } else {
         Progress::Pending
@@ -8294,11 +8468,14 @@ fn assess_source(
         listing,
         short_listing,
         state.discovery_mode,
-        !runs.is_empty() || !receipts.is_empty(),
+        attempted,
     );
-    if let Some(residual) = &field_coverage.residual_action {
+    next_actions.extend(quiet_step.map(str::to_owned));
+    if measurement_excused {
+        // The user recorded why this measurement is missing.
+    } else if let Some(residual) = &field_coverage.residual_action {
         next_actions.push(residual.clone());
-    } else if !measured {
+    } else if !measured && quiet_step.is_none() {
         next_actions.push("Complete a finite discovery run for this source; imported pack history alone is unknown.".into());
     }
     if !missing.is_empty() {
@@ -8333,6 +8510,8 @@ fn assess_source(
         unobserved_declared_fields: missing,
         next_actions,
         quiet,
+        known_quiet,
+        measurement_excused,
     }
 }
 
@@ -8368,7 +8547,12 @@ pub fn run_quiet_sources_for(
     sources
         .into_iter()
         .map(|source| {
-            let mut entry = json!(quiet_detail(&census, state, source, run_index, run));
+            let mut entry = json!(quiet_detail(
+                &census,
+                state,
+                source,
+                &Zero::relay(run_index, run)
+            ));
             entry["source_id"] = json!(source.id);
             entry["selectors"] = json!(source.selectors);
             entry
@@ -8376,12 +8560,13 @@ pub fn run_quiet_sources_for(
         .collect()
 }
 
-fn quiet_placeholder(state: &InventoryState, run_index: usize, run: &DiscoveryRun) -> QuietSource {
+fn quiet_placeholder(state: &InventoryState, zero: &Zero<'_>) -> QuietSource {
     QuietSource {
-        run_index,
+        run_index: zero.run_index,
+        native_run_id: zero.native_run_id.map(str::to_owned),
         events: 0,
-        start: run.start.clone(),
-        end: run.end.clone(),
+        start: zero.start.into(),
+        end: zero.end.into(),
         view: state
             .target
             .as_ref()
@@ -8400,15 +8585,15 @@ fn quiet_detail(
     census: &QuietCensusIndex,
     state: &InventoryState,
     source: &InventorySource,
-    run_index: usize,
-    run: &DiscoveryRun,
+    zero: &Zero<'_>,
 ) -> QuietSource {
     let (census, other_types, omitted_types, ceiling_capture) = census.lookup(source);
     QuietSource {
-        run_index,
+        run_index: zero.run_index,
+        native_run_id: zero.native_run_id.map(str::to_owned),
         events: 0,
-        start: run.start.clone(),
-        end: run.end.clone(),
+        start: zero.start.into(),
+        end: zero.end.into(),
         view: state
             .target
             .as_ref()
@@ -8449,7 +8634,7 @@ impl QuietCensusIndex {
         if needed_repos.is_empty() {
             return index;
         }
-        for (arguments, snapshot) in census_captures(state) {
+        for (_, arguments, snapshot) in census_captures(state) {
             let Ok(result) = snapshot.normalized_result() else {
                 continue;
             };

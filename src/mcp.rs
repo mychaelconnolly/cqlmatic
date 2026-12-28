@@ -899,7 +899,7 @@ pub(crate) use native_proof::verify_retained_native_census_identity;
 pub use native_proof::{
     NativeProof, bind_native_one_shot, execute_native_one_shot, native_proof_run_id,
     retained_native_snapshot_identity, verify_native_census, verify_native_census_identity,
-    verify_native_proof, verify_native_snapshot,
+    verify_native_proof, verify_native_quiet_run, verify_native_snapshot,
 };
 pub use native_recovery::{
     NativeLookupRecord, NativeLookupSummary, NativeLookupWindow, NativeSettlementBinding,
@@ -1071,6 +1071,9 @@ pub struct StepOutput {
     pub probes: Vec<Value>,
     pub active_pack_updated: bool,
     pub diagnostics: Vec<Diagnostic>,
+    /// Set when a native run ended with zero events for every selected source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<&'static str>,
     #[serde(skip)]
     pub completion: Option<VerifiedCompletion>,
     #[serde(skip)]
@@ -1078,6 +1081,9 @@ pub struct StepOutput {
     /// Sources whose accepted volume answer was zero; `None` for an earlier-plan checkpoint.
     #[serde(skip)]
     pub quiet_source_ids: Option<Vec<String>>,
+    /// Sources whose accepted volume answer showed events, under the same plans.
+    #[serde(skip)]
+    pub events_source_ids: Vec<String>,
 }
 impl StepOutput {
     pub fn exit_code(&self) -> i32 {
@@ -2006,6 +2012,19 @@ pub fn cost(state: &State, ready: usize) -> Cost {
             }),
     }
 }
+/// Whether a native run ended, with evidence to import, because every selected source had zero events.
+fn ended_all_quiet(state: &State) -> bool {
+    state.status == "failed"
+        && native_proof::native_checkpoint_algorithm(&state.discovery_algorithm)
+        && state
+            .session
+            .as_ref()
+            .is_some_and(|s| s.transport == Transport::Native)
+        && state
+            .failure
+            .as_ref()
+            .is_some_and(|d| d.message == discovery::ALL_QUIET_SOURCES)
+}
 fn progress(
     state: &State,
     status: &'static str,
@@ -2023,6 +2042,7 @@ fn progress(
         } else {
             "mcp"
         },
+        next_action: ended_all_quiet(state).then_some(native_proof::ALL_QUIET_IMPORT),
         status,
         answered: state.answers.len() + state.session.as_ref().map_or(0, |s| s.captures.len()),
         max_queries: state.request.max_queries,
@@ -2047,6 +2067,7 @@ fn progress(
         }),
         terminal_failure: status == "failed" && state.status == "failed",
         quiet_source_ids: quiet_source_ids(state).ok().flatten(),
+        events_source_ids: events_source_ids(state).unwrap_or_default(),
     }
 }
 
@@ -2067,6 +2088,21 @@ pub fn quiet_source_ids(state: &State) -> Result<Option<Vec<String>>, Diagnostic
             .map(discovery::source_id)
             .collect(),
     ))
+}
+/// Source IDs whose accepted volume answer shows events, under the same plans.
+pub fn events_source_ids(state: &State) -> Result<Vec<String>, Diagnostic> {
+    let Some(quiet) = quiet_source_ids(state)? else {
+        return Ok(vec![]);
+    };
+    let attempts = state.session.iter().flat_map(|session| &session.attempts);
+    Ok(attempts
+        .filter(|attempt| {
+            attempt.outcome == "complete"
+                && matches!(attempt.probe.kind.as_str(), "volume" | "volume-dataset")
+        })
+        .map(|attempt| discovery::source_id(&attempt.probe.source))
+        .filter(|id| !quiet.contains(id))
+        .collect())
 }
 fn elapsed(state: &State, now: &str) -> Result<Duration, Diagnostic> {
     if let Some(session) = &state.session {
@@ -4813,6 +4849,7 @@ mod recovery_tests {
             quick_depth: QuickDepth::SourcesOnly,
             measured_fields: Default::default(),
             quiet_source_ids: vec![],
+            events_source_ids: vec![],
         });
         let path = run.directory.join("inventory.json");
         let writer = storage::Writer::acquire(&path).unwrap();

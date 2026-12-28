@@ -515,6 +515,14 @@ fn brief_bytes(mut value: Value) -> Result<Vec<u8>, Diagnostic> {
         } else {
             &mut value
         };
+        // known_quiet_source_count still says how many there are.
+        if report["known_quiet_sources"]
+            .as_array_mut()
+            .and_then(Vec::pop)
+            .is_some()
+        {
+            continue;
+        }
         if report["references"]
             .as_array_mut()
             .and_then(Vec::pop)
@@ -1234,6 +1242,13 @@ fn promote_discovery(
     Ok(None)
 }
 
+fn zero_run(run_index: Option<usize>, native_run_id: Option<&str>) -> String {
+    match run_index {
+        Some(index) => format!("discovery run {index}"),
+        None => format!("native run {}", native_run_id.unwrap_or("unknown")),
+    }
+}
+
 fn render(status: &InventoryStatus) -> Result<(), Diagnostic> {
     let mut out = io::stdout().lock();
     if let Some(chosen) = &status.default_inventory {
@@ -1288,15 +1303,16 @@ fn render(status: &InventoryStatus) -> Result<(), Diagnostic> {
         io::stdout().is_terminal(),
     )
     .map_err(|_| fail(OUTPUT_FAILED))?;
+    let known_quiet = status.known_quiet_completion();
     writeln!(
         out,
-        "{}",
+        "Environment inventory: {}",
         if status.blank_canvas {
-            "Environment inventory: blank canvas"
+            "blank canvas"
         } else if status.full_map_complete {
-            "Environment inventory: full scoped map complete"
+            "full scoped map complete"
         } else {
-            "Environment inventory: work remains"
+            known_quiet.as_deref().unwrap_or("work remains")
         }
     )
     .map_err(|_| fail(OUTPUT_FAILED))?;
@@ -1388,21 +1404,53 @@ fn render(status: &InventoryStatus) -> Result<(), Diagnostic> {
                 " (discovery-incompatible)"
             });
         }
+        let known_quiet = "KNOWN QUIET".to_owned();
         writeln!(
             out,
             "{} [{selectors}]: {}; parser {}; measurements {}; {}{restrictions}",
             source.source_id,
-            source.status,
+            if source.measurement_excused && source.status == Progress::Pending {
+                known_quiet.clone()
+            } else {
+                source.status.to_string()
+            },
             source.parser,
-            source.measurements,
+            if source.measurement_excused {
+                known_quiet
+            } else {
+                source.measurements.to_string()
+            },
             inventory::render_source_field_coverage(&source.field_coverage),
         )
         .map_err(|_| fail(OUTPUT_FAILED))?;
+        if let Some(known) = &source.known_quiet {
+            writeln!(
+                out,
+                "  {}: zero events in {}/{} on view {:?} ({}). Reason: {}. Reviewed {}. {}",
+                if known.active {
+                    "Known quiet"
+                } else {
+                    "No longer known quiet"
+                },
+                known.start,
+                known.end,
+                known.view,
+                zero_run(known.run_index, known.native_run_id.as_deref()),
+                crate::human(&known.reason),
+                known.reviewed_at,
+                known.note
+            )
+            .map_err(|_| fail(OUTPUT_FAILED))?;
+        }
         if let Some(quiet) = &source.quiet {
             writeln!(
                 out,
-                "  Zero events for [{selectors}] in {}/{} on view {:?} (discovery run {}). {}",
-                quiet.start, quiet.end, quiet.view, quiet.run_index, quiet.note
+                "  Zero events for [{selectors}] in {}/{} on view {:?} ({}). {}",
+                quiet.start,
+                quiet.end,
+                quiet.view,
+                zero_run(quiet.run_index, quiet.native_run_id.as_deref()),
+                quiet.note
             )
             .map_err(|_| fail(OUTPUT_FAILED))?;
             writeln!(out, "  {}", quiet.census).map_err(|_| fail(OUTPUT_FAILED))?;
@@ -4524,6 +4572,8 @@ fn apply_locked_with_capture(
                 let relay_quiet = mcp::quiet_source_ids(&relay)
                     .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?;
                 if relay.status == "failed" {
+                    let relay_events = mcp::events_source_ids(&relay)
+                        .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?;
                     let run = &mut state.discovery_runs[index];
                     let mut changed = false;
                     if run.status != "failed" {
@@ -4535,12 +4585,13 @@ fn apply_locked_with_capture(
                         changed = true;
                     }
                     if let Some(quiet) = &relay_quiet
-                        && run.quiet_source_ids != *quiet
+                        && (run.quiet_source_ids != *quiet || run.events_source_ids != relay_events)
                     {
-                        run.quiet_source_ids.clone_from(quiet);
+                        run.record_volumes(quiet.clone(), relay_events);
                         changed = true;
                     }
                     if changed {
+                        state.end_known_quiet(None);
                         state.validate()?;
                         state.updated_at = now.clone();
                         let bytes = serde_json::to_vec_pretty(&state)
@@ -4774,6 +4825,7 @@ fn apply_locked_with_capture(
             Some(packs) => packs,
             None => packs(&state)?,
         };
+        native::settle_known_quiet(&mut state, &loaded);
         let needs_work_pass = resolve_work
             && (reconcile_at.is_some()
                 || state
@@ -4813,7 +4865,11 @@ fn apply_locked_with_capture(
                     .completion_detail
                     .as_ref()
                     .and_then(|detail| detail.next_action.clone())
-                    .unwrap_or_else(|| "No listed step is open. Read full_map_complete, selected_scope_complete or quick_scope_complete, and the status next_actions, for any other remaining work.".into());
+                    .unwrap_or_else(|| if report.complete_except_known_quiet {
+                        "No listed step is open. Read complete_except_known_quiet, and name the known quiet sources when you report completion."
+                    } else {
+                        "No listed step is open. Read full_map_complete, selected_scope_complete or quick_scope_complete, and the status next_actions, for any other remaining work."
+                    }.into());
                 extra = json!({"kind":"reconcile",
                     "status":if recorded { "recorded" } else { "already-current" },
                     "evidence_sha256":state.reconciled_evidence_sha256,"reviewed_at":state.reconciled_at,
@@ -5093,7 +5149,9 @@ fn apply_batch_item(
             state.set_binding(&source_id, binding)?;
             Ok(())
         }
-        BatchAction::ParserNotApplicable { .. } | BatchAction::Reconcile { .. } => {
+        BatchAction::ParserNotApplicable { .. }
+        | BatchAction::ConfirmQuietSource { .. }
+        | BatchAction::Reconcile { .. } => {
             apply(path, state, action.into(), now, None, writer, &[])?;
             Ok(())
         }
@@ -6503,7 +6561,7 @@ fn finish_discovery(
 
 fn sync_quiet_sources(run: &mut DiscoveryRun, output: &mcp::StepOutput) {
     if let Some(quiet) = &output.quiet_source_ids {
-        run.quiet_source_ids.clone_from(quiet);
+        run.record_volumes(quiet.clone(), output.events_source_ids.clone());
     }
 }
 
@@ -6913,6 +6971,7 @@ fn prepare_discovery(
         quick_depth: state.quick_depth,
         measured_fields: Default::default(),
         quiet_source_ids: output.quiet_source_ids.clone().unwrap_or_default(),
+        events_source_ids: vec![],
     });
     let index = state.discovery_runs.len() - 1;
     let advice = discovery_step_advice(index, false, false, &output);
@@ -7520,6 +7579,14 @@ fn apply(
         InventoryAction::ImportNativeScout { proof_file } => {
             native_scout::adopt(path, state, Path::new(&proof_file))
         }
+        InventoryAction::ImportQuietRun { proof_file } => {
+            native::import_quiet(path, state, Path::new(&proof_file))
+        }
+        InventoryAction::ConfirmQuietSource {
+            source_id,
+            reason,
+            reviewed_at,
+        } => native::confirm_quiet(state, &source_id, reason, reviewed_at),
         InventoryAction::ConfirmTarget {
             environment,
             scope,
@@ -7774,7 +7841,9 @@ fn apply(
             if let Some(quiet) = mcp::quiet_source_ids(&relay)
                 .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?
             {
-                run.quiet_source_ids = quiet;
+                let events = mcp::events_source_ids(&relay)
+                    .map_err(|diagnostic| discovery_run_diagnostic(run_index, diagnostic))?;
+                run.record_volumes(quiet, events);
             }
             let stored_failure = if run.status == "failed"
                 && let Ok(output) = &result
@@ -8448,9 +8517,18 @@ fn import_pack(
         changed && supersede_runs,
     )?;
     if let Some((run, bytes)) = proof {
-        storage::Writer::acquire(Path::new(&run.path))?
-            .create_new_frozen_bytes(&bytes, MAX_STATE_BYTES)?;
-        state.native_runs.push(run);
+        match state
+            .native_runs
+            .iter_mut()
+            .find(|saved| saved.run_id == run.run_id)
+        {
+            Some(saved) => *saved = run,
+            None => {
+                storage::Writer::acquire(Path::new(&run.path))?
+                    .create_new_frozen_bytes(&bytes, MAX_STATE_BYTES)?;
+                state.native_runs.push(run);
+            }
+        }
         if !changed {
             return Ok((reply, history.inputs));
         }
@@ -9085,8 +9163,20 @@ fn inventory_menu(
                 } else if state.target.is_none() {
                     ("confirm", "Choose sources")
                 } else {
+                    let known_quiet = report.known_quiet_completion().map(|completion| {
+                        format!(
+                            "\nInventory {completion}.{}",
+                            if report.target_scope == Some(TargetScope::FullEnvironment) {
+                                ""
+                            } else {
+                                " The full map is still open."
+                            }
+                        )
+                    });
                     title.push_str(if report.full_map_complete {
                         "\nFull map complete."
+                    } else if let Some(completion) = &known_quiet {
+                        completion
                     } else if report.quick_scope_complete
                         && state.discovery_mode == DiscoveryMode::Quick
                     {

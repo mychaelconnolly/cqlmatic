@@ -14,6 +14,9 @@ pub struct NativeRun {
     pub run_id: String,
     pub after_relay: usize,
     pub sources: BTreeMap<String, NativeCoverage>,
+    /// What the run counted for selected sources without measurement credit, such as every zero.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub volumes: BTreeMap<String, NativeVolume>,
     pub binding_sha256: String,
 }
 
@@ -56,16 +59,48 @@ impl NativeCoverage {
 
 impl NativeRun {
     fn binding(&self) -> String {
-        sha256_hex(
-            &serde_json::to_vec(&(
-                &self.path,
-                &self.proof_sha256,
-                &self.run_id,
-                self.after_relay,
-                &self.sources,
-            ))
-            .expect("native inventory evidence is serializable"),
-        )
+        let measured = (
+            &self.path,
+            &self.proof_sha256,
+            &self.run_id,
+            self.after_relay,
+            &self.sources,
+        );
+        // A record with credited sources only keeps the binding earlier releases wrote.
+        let bytes = if self.volumes.is_empty() {
+            serde_json::to_vec(&measured)
+        } else {
+            serde_json::to_vec(&(measured, &self.volumes))
+        };
+        sha256_hex(&bytes.expect("native inventory evidence is serializable"))
+    }
+
+    /// A run in which every selected source had zero events. It has no pack.
+    pub fn all_quiet(
+        run_id: String,
+        path: String,
+        proof_sha256: String,
+        after_relay: usize,
+    ) -> Self {
+        Self {
+            path,
+            proof_sha256,
+            run_id,
+            after_relay,
+            sources: BTreeMap::new(),
+            volumes: BTreeMap::new(),
+            binding_sha256: String::new(),
+        }
+    }
+
+    /// Bind the record again after its path or volumes changed.
+    pub fn rebind(&mut self) {
+        self.binding_sha256 = self.binding();
+    }
+
+    pub fn quiet_source_ids(&self) -> Vec<String> {
+        let zeros = self.volumes.iter().filter(|(_, v)| v.events == 0);
+        zeros.map(|(id, _)| id.clone()).collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -209,6 +244,7 @@ impl NativeRun {
             run_id,
             after_relay,
             sources,
+            volumes: BTreeMap::new(),
             binding_sha256: String::new(),
         };
         run.binding_sha256 = run.binding();
@@ -256,12 +292,13 @@ impl InventoryState {
                 || !sha256_valid(&run.proof_sha256)
                 || !sha256_valid(&run.run_id)
                 || run.binding_sha256 != run.binding()
-                || run.sources.is_empty()
+                || (run.sources.is_empty() && run.volumes.is_empty())
                 || self.target.is_none()
-                || self.packs.is_empty()
+                || (self.packs.is_empty() && !run.sources.is_empty())
                 || run
                     .sources
                     .keys()
+                    .chain(run.volumes.keys())
                     .any(|id| !self.sources.iter().any(|s| &s.id == id))
             {
                 return Err(fail("Invalid retained native measurement binding."));

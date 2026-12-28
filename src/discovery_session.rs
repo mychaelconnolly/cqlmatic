@@ -2547,9 +2547,11 @@ fn native_storage_reply(
         probes: vec![],
         active_pack_updated: false,
         diagnostics: vec![diagnostic],
+        next_action: None,
         completion: None,
         terminal_failure: false,
         quiet_source_ids: None,
+        events_source_ids: vec![],
     })
 }
 
