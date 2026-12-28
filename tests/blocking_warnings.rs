@@ -306,6 +306,12 @@ fn network_and_regex_text_warn_unless_the_map_observed_that_form() {
         assert!(warns(r#"#type=synthetic | src_ip="/^cmd/i""#, &pack));
         assert!(warns("source.ip=10.0.0.0/8", &pack));
     }
+    let bare_regex = r#"#type=synthetic | src_ip="^owl""#;
+    assert!(warns(
+        bare_regex,
+        &pack_with_values(vec![sample("192.0.2.7")])
+    ));
+    assert!(!warns(bare_regex, &pack_with_values(vec![sample("^hawk")])));
     // Only a value that was measured as it stands shows how the field stores it.
     assert!(warns(NETWORK, &pack_with_values(vec![sample("192.0.2.7")])));
     for (key, value) in [
@@ -770,6 +776,11 @@ const CASES: &[(&str, &str, &str)] = &[
         "CQL_CIDR_PREFIX_MISSING",
         r#"cidr(address, subnet="192.0.2.0")"#,
         r#"cidr(address, subnet="192.0.2.0/24")"#,
+    ),
+    (
+        "CQL_EXPRESSION_WILDCARD",
+        r#"text:startsWith(label, substring="owl*")"#,
+        r#"text:startsWith(label, substring="owl")"#,
     ),
 ];
 

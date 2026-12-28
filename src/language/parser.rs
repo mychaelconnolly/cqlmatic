@@ -745,6 +745,7 @@ fn empty_stage_advice(pipe: usize, message: &str, informational: bool) -> Adviso
         code: "CQL_EMPTY_STAGE",
         message: message.into(),
         informational,
+        sample_field: None,
         range: Some(pipe..pipe + 1),
     }
 }
@@ -1322,6 +1323,7 @@ impl<'a> Parser<'a> {
                             code: "CQL_STRING_ESCAPE_CONTROL",
                             message,
                             informational: false,
+                            sample_field: None,
                             range: Some(string.range),
                         });
                     } else if string.usage == StringUse::Regex
@@ -1333,6 +1335,7 @@ impl<'a> Parser<'a> {
                                 r"The regex receives \{escape}. Write \\{escape} in the quoted argument to express it without an unknown string escape."
                             ),
                             informational: true,
+                            sample_field: None,
                             range: Some(string.range),
                         });
                     }
@@ -1734,6 +1737,7 @@ impl<'a> Parser<'a> {
             code: "CQL_FIELD_EXISTS_TEXT",
             message: format!("This searches two text terms. To require the field, write {name}=*."),
             informational: false,
+            sample_field: None,
             range: Some(field.start..exists.end),
         });
         true
@@ -1865,6 +1869,7 @@ impl<'a> Parser<'a> {
             code,
             message: message.into(),
             informational,
+            sample_field: None,
             range,
         });
     }
@@ -2169,6 +2174,7 @@ impl<'a> Parser<'a> {
                     "{reason} {hint}. To search for the phrase, put it in double quotes."
                 ),
                 informational: false,
+                sample_field: None,
                 range: Some(start..end),
             });
         }
@@ -2513,6 +2519,9 @@ impl<'a> Parser<'a> {
             let quoted = p.rest().starts_with('"');
             p.advise_explicit_colon(start);
             let pattern = p.pattern(true)?;
+            if quoted {
+                p.advise_quoted_pattern(None, &pattern, false, start..p.pos);
+            }
             if !quoted && let Pattern::Text(word) = &pattern
                 && p.input[start..p.pos] == *word
                 && word.eq_ignore_ascii_case("if")
@@ -2627,6 +2636,9 @@ impl<'a> Parser<'a> {
         let regex = self.rest().starts_with('/');
         let bare_start = !quoted && !regex && !self.rest().starts_with('?');
         let pattern = self.pattern(op != "like")?;
+        if quoted && matches!(op, "=" | "!=" | "like") {
+            self.advise_quoted_pattern(Some(field), &pattern, op == "!=", start..self.pos);
+        }
         if self.rest().starts_with(']')
             && let Pattern::Regex { pattern, .. } = &pattern
             && pattern.rfind('[') > pattern.rfind(']')
@@ -2658,6 +2670,29 @@ impl<'a> Parser<'a> {
             self.advise("CQL_NULL_TEXT", format!("For field {intent}, write {replacement}. To compare the text {literal}, write {tested}{op}{literal}."), false, Some(start..self.pos));
         }
         Ok(pattern)
+    }
+    fn advise_quoted_pattern(
+        &mut self,
+        field: Option<&str>,
+        pattern: &Pattern,
+        negative: bool,
+        range: Range<usize>,
+    ) {
+        use super::advice::quoted_patterns;
+        if let Pattern::Text(text) = pattern
+            && let Some(intent) = quoted_patterns::intent(text, field.is_none())
+        {
+            let form = self
+                .bound_rewrites
+                .then(|| intent.term(field, negative, false));
+            self.advisories.push(Advisory {
+                code: "CQL_PATTERN_AS_TEXT",
+                message: quoted_patterns::message(form.as_deref()),
+                informational: false,
+                sample_field: field.map(str::to_owned),
+                range: Some(range),
+            });
+        }
     }
     fn advise_split_comparison(&mut self, field: &str, pattern: &Pattern, start: usize) {
         if matches!(pattern, Pattern::Text(_))
@@ -3463,6 +3498,7 @@ impl<'a> Parser<'a> {
                             "The platform reads {field} as a field name. Leave out the plus sign, or add 0 to the intended field to use its numeric value."
                         ),
                         informational: false,
+                        sample_field: None,
                         range: Some(start..end),
                     });
                 }

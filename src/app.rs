@@ -812,6 +812,7 @@ pub const BLOCKING_DEFECT_CODES: &[&str] = &[
     "CQL_SPLIT_ARRAY_READ",
     "CQL_UNWRITTEN_MEMBER",
     "CQL_CIDR_PREFIX_MISSING",
+    "CQL_EXPRESSION_WILDCARD",
     INVALID_ACCEPT,
 ];
 const INVALID_ACCEPT: &str = "CQL_INVALID_ACCEPT";
@@ -6248,7 +6249,7 @@ fn sampled_text_patterns(
             && let Some(&(path, tagged, selected)) = paths.get(id)
             && let Some(kind) = value["value"]
                 .as_str()
-                .and_then(language::validate::text_pattern)
+                .and_then(language::validate::sampled_text_pattern)
         {
             let path = map_path(path, tagged == Some(true) || path.starts_with('#'));
             patterns.entry(path).or_default().insert((kind, selected));

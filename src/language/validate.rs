@@ -1,4 +1,9 @@
-use super::{advice, advice::silent_arguments, ast::*, function_list};
+use super::{
+    advice,
+    advice::{quoted_patterns, silent_arguments},
+    ast::*,
+    function_list,
+};
 use crate::{
     catalog::{self, Effect},
     contracts::*,
@@ -339,16 +344,28 @@ fn check(
         );
     }
     let bare = super::parser::bare_comparisons(pipeline, query);
-    if !bare.is_empty() {
+    let literal_calls = query.contains('(') && {
+        let lower = query.to_ascii_lowercase();
+        ["in", "array:contains", "default"].iter().any(|function| {
+            lower
+                .match_indices(function)
+                .any(|(at, name)| lower[at + name.len()..].trim_start().starts_with('('))
+        })
+    };
+    if !bare.is_empty() || literal_calls {
         let mut scan = LiteralScan {
             bare: &bare,
             sites: vec![None; bare.len()],
             reads_by_query: vec![],
+            argument_warnings: Vec::new(),
         };
         scan.query(pipeline);
         checker
             .diagnostics
             .extend(scan.hits().map(|b| field_compare_literal(query, b)));
+        for (call, message) in scan.argument_warnings {
+            checker.emit("CQL_FIELD_COMPARE_LITERAL", message, Some(call), true);
+        }
     }
     if leading_fixed_time(pipeline) {
         checker.info("CQL_ABSOLUTE_TIME_FILTER", "A top-level filter compares @timestamp with a fixed time, which ties the query to one window. Set the time window with the search request's start and end instead.", None);
@@ -1151,8 +1168,11 @@ impl Checker<'_> {
             let diagnostics = self.diagnostics.split_off(first_diagnostic);
             self.diagnostics
                 .extend(diagnostics.into_iter().filter(|diagnostic| {
-                    diagnostic.code != "CQL_FILTER_GLUED_TEXT"
-                        || !diagnostic.message.starts_with(advice::FIXED_FILTER_VALUE)
+                    !(diagnostic.code == "CQL_FILTER_GLUED_TEXT"
+                        && diagnostic.message.starts_with(advice::FIXED_FILTER_VALUE)
+                        || exact
+                            && diagnostic.code == "CQL_PATTERN_AS_TEXT"
+                            && diagnostic.message.starts_with(quoted_patterns::EXPLANATION))
                 }));
         }
         let diagnostics = &mut self.diagnostics[first_diagnostic..];
@@ -1730,6 +1750,16 @@ impl Checker<'_> {
                 .map(|range| (range.start, range.end));
             self.late_text = Some((String::new(), None));
             for (_, advice) in p.advisories.iter().filter(|(stage, _)| *stage == index) {
+                if advice.code == "CQL_PATTERN_AS_TEXT"
+                    && (advice.sample_field.is_none() && after_aggregate && !unknown_rows
+                        || self.pattern_samples.is_none_or(|observed| {
+                            advice.sample_field.as_ref().is_some_and(|field| {
+                                observed(field, TextPattern::QuotedRegex, self.nesting > 1)
+                            })
+                        }))
+                {
+                    continue;
+                }
                 if after_aggregate
                     && !unknown_rows
                     && matches!(
@@ -4015,6 +4045,7 @@ impl Checker<'_> {
             match kind {
                 TextPattern::Network => networks,
                 TextPattern::Regex => !stored(kind),
+                TextPattern::QuotedRegex => false,
             }
             .then_some((quote(value), kind))
         }) else {
@@ -4076,7 +4107,9 @@ impl Checker<'_> {
         };
         let mut hint = match kind {
             TextPattern::Network => format!("To find addresses in the network, use {form}."),
-            TextPattern::Regex => format!("To match the pattern, use {form}."),
+            TextPattern::Regex | TextPattern::QuotedRegex => {
+                format!("To match the pattern, use {form}.")
+            }
         };
         if networks {
             hint += " The text comparison is right when the field stores networks.";
@@ -4283,9 +4316,15 @@ impl Checker<'_> {
         );
     }
     fn scalar_value(&mut self, v: &Value, tables: &mut BTreeSet<String>) {
-        self.scalar_operand(v, tables, false);
+        self.scalar_operand(v, tables, false, None);
     }
-    fn scalar_operand(&mut self, v: &Value, tables: &mut BTreeSet<String>, in_sum: bool) {
+    fn scalar_operand(
+        &mut self,
+        v: &Value,
+        tables: &mut BTreeSet<String>,
+        in_sum: bool,
+        test_filter: Option<&Call>,
+    ) {
         match v {
             Value::Word(field) => self.field(field),
             Value::Call(c) => {
@@ -4384,15 +4423,23 @@ impl Checker<'_> {
                     );
                 }
                 if matches!(op.as_str(), "==" | "!=")
-                    && matches!((left.as_ref(), right.as_ref()),
-                        (Value::Word(_), Value::String(pattern)) | (Value::String(pattern), Value::Word(_))
-                            if pattern.contains('*'))
+                    && let (Value::Word(field), Value::String(pattern)) = match (left.as_ref(), right.as_ref()) {
+                        (Value::String(_), Value::Word(_)) => (right.as_ref(), left.as_ref()),
+                        values => values,
+                    }
                 {
-                    self.info(
-                        "CQL_EXPRESSION_WILDCARD",
-                        "Expression equality compares * as literal text. For pattern matching, use wildcard(pattern=..., field=...) or a field filter.",
-                        None,
-                    );
+                    if let Some(call) = test_filter
+                        && let Some(intent) = self.quoted_intent(Some(field), pattern)
+                    {
+                        let form = intent.term(Some(field), op == "!=", false);
+                        self.emit("CQL_PATTERN_AS_TEXT", quoted_patterns::message(Some(&form)), Some(call), true);
+                    } else if pattern.contains('*') {
+                        self.info(
+                            "CQL_EXPRESSION_WILDCARD",
+                            "Expression equality compares * as literal text. For pattern matching, use wildcard(pattern=..., field=...) or a field filter.",
+                            None,
+                        );
+                    }
                 }
                 let sum = op == "+";
                 let text_advice = if sum && !in_sum && sum_has_text(v) {
@@ -4418,8 +4465,8 @@ impl Checker<'_> {
                 if !comparison && matches!(op.as_str(), "+" | "-" | "*" | "/" | "%") && !has_text_advice {
                     self.silent_arithmetic(&[left, right]);
                 }
-                self.scalar_operand(left, tables, sum);
-                self.scalar_operand(right, tables, sum);
+                self.scalar_operand(left, tables, sum, None);
+                self.scalar_operand(right, tables, sum, None);
             }
             Value::Unary { op, value } => {
                 if matches!(op.as_str(), "+" | "-") {
@@ -4908,6 +4955,7 @@ impl Checker<'_> {
             .collect();
         self.array_name_values(c, spec.name, &known_args);
         self.format_and_time_values(c, spec, &args, &known_args);
+        self.quoted_call_patterns(c, spec.name, &known_args, negated);
         self.literal_argument_advice(c, spec.name, &known_args);
         self.substring_positions(c, spec.name, &known_args);
         self.conversion_units(c, spec.name, &args);
@@ -6340,7 +6388,12 @@ impl Checker<'_> {
                     self.scalar_value(item, tables);
                 }
             } else if matches!(kind, "e" | "p") {
-                self.scalar_value(value, tables);
+                self.scalar_operand(
+                    value,
+                    tables,
+                    false,
+                    (spec.name == "test" && !scalar).then_some(c),
+                );
             } else if spec.argument_scope(name) == catalog::ArgumentScope::Continuing {
                 if let Value::Query { pipeline, .. } = value {
                     self.filter_query(pipeline, c, tables);
@@ -7257,6 +7310,122 @@ impl Checker<'_> {
         );
     }
 
+    fn quoted_intent<'a>(
+        &self,
+        name: Option<&str>,
+        value: &'a str,
+    ) -> Option<quoted_patterns::Intent<'a>> {
+        let intent = quoted_patterns::intent(value, false)?;
+        if name.is_some_and(|name| {
+            self.pattern_samples
+                .is_some_and(|observed| observed(name, TextPattern::QuotedRegex, self.nesting > 1))
+        }) {
+            return None;
+        }
+        Some(intent)
+    }
+
+    fn quoted_call_patterns(
+        &mut self,
+        call: &Call,
+        function: &str,
+        args: &BTreeMap<String, &Value>,
+        negative: bool,
+    ) {
+        if function == "in"
+            && let Some(name) = args
+                .get("field")
+                .and_then(|value| catalog::static_field_name(value))
+            && let Some(values) = args.get("values")
+        {
+            let mut pattern = false;
+            let ignore_case = args.get("ignoreCase").and_then(|v| v.boolean()) == Some(true);
+            let terms = values
+                .items()
+                .iter()
+                .map(|value| {
+                    if let Value::String(text) = value
+                        && let Some(intent) = self.quoted_intent(Some(name), text)
+                    {
+                        pattern = true;
+                        Some(intent.term(Some(name), negative, ignore_case))
+                    } else if ignore_case {
+                        None
+                    } else {
+                        let text = value.string_value()?;
+                        let op = if negative { "!=" } else { "=" };
+                        Some(format!("{}{op}{}", field(name), quote(&text)))
+                    }
+                })
+                .collect::<Vec<_>>();
+            if pattern {
+                let form = terms
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                    .map(|terms| terms.join(if negative { " " } else { " or " }));
+                self.emit(
+                    "CQL_PATTERN_AS_TEXT",
+                    quoted_patterns::message(form.as_deref()),
+                    Some(call),
+                    true,
+                );
+            }
+        }
+        if function == "wildcard"
+            && let Some(Value::String(pattern)) = args.get("pattern")
+        {
+            let names = args
+                .get("field")
+                .and_then(|value| catalog::static_field_list(value));
+            let name = names.as_deref().and_then(|fields| match fields {
+                [field] => Some(*field),
+                _ => None,
+            });
+            if let Some(intent) = self.quoted_intent(name, pattern)
+                && !(matches!(intent, quoted_patterns::Intent::Regex(_))
+                    && pattern.contains('*')
+                    && regex_syntax(pattern).is_err())
+            {
+                // An explicit glob can use a star where a regex has no preceding atom.
+                let ignore_case = args.get("ignoreCase").and_then(|v| v.boolean()) == Some(true);
+                let form = name.map(|name| intent.term(Some(name), negative, ignore_case));
+                self.emit(
+                    "CQL_PATTERN_AS_TEXT",
+                    quoted_patterns::message(form.as_deref()),
+                    Some(call),
+                    true,
+                );
+            }
+        }
+        if matches!(
+            function,
+            "text:contains" | "text:startsWith" | "text:endsWith"
+        ) && let Some(Value::String(text)) = args.get("substring")
+        {
+            let name = args.get("string").and_then(|value| match value {
+                Value::Word(name) => Some(name.as_str()),
+                _ => None,
+            });
+            if let Some(intent) = self.quoted_intent(name, text) {
+                let form = name.map(|name| intent.term(Some(name), negative, false));
+                self.emit(
+                    "CQL_PATTERN_AS_TEXT",
+                    quoted_patterns::message(form.as_deref()),
+                    Some(call),
+                    true,
+                );
+            } else if let Some((message, blocks)) =
+                quoted_patterns::wildcard_substring(text, name, function)
+            {
+                if blocks {
+                    self.emit("CQL_EXPRESSION_WILDCARD", message, Some(call), true);
+                } else {
+                    self.info("CQL_EXPRESSION_WILDCARD", message, Some(call));
+                }
+            }
+        }
+    }
+
     fn literal_argument_advice(
         &mut self,
         call: &Call,
@@ -7283,6 +7452,7 @@ impl Checker<'_> {
             }
         }
         if function == "in"
+            && !matches!(args.get("values"), Some(Value::String(text)) if quoted_patterns::intent(text, false).is_some())
             && let Some(values) = args
                 .get("values")
                 .and_then(|value| silent_arguments::comma_values(value))
@@ -9495,6 +9665,7 @@ struct LiteralScan<'a> {
     bare: &'a [(&'a Filter, super::parser::BareComparison)],
     sites: Vec<Option<Site>>,
     reads_by_query: Vec<BTreeSet<String>>,
+    argument_warnings: Vec<(&'a Call, String)>,
 }
 
 impl<'a> LiteralScan<'a> {
@@ -9588,6 +9759,18 @@ impl<'a> LiteralScan<'a> {
                                     Some(row) => row.text().into_iter().collect(),
                                     None => vec![],
                                 };
+                                step_output_writes(call, live);
+                            }
+                            "parseJson" if args.is_empty() => {
+                                for row in events.drain(..) {
+                                    if let Ok(serde_json::Value::Object(entries)) =
+                                        serde_json::from_str(row)
+                                    {
+                                        for (name, value) in entries {
+                                            json_literal_writes(name, value, live);
+                                        }
+                                    }
+                                }
                                 step_output_writes(call, live);
                             }
                             "kvParse"
@@ -9810,6 +9993,13 @@ impl<'a> LiteralScan<'a> {
             return;
         };
         let spec = resolved.function;
+        if let Some(message) =
+            quoted_patterns::field_as_text(spec.name, &resolved.arguments, |word| {
+                live.written.contains(word) && !live.is_absent(word)
+            })
+        {
+            self.argument_warnings.push((call, message));
+        }
         if spec.name == "getField"
             && let Some(Value::String(field)) = resolved.arguments.get("source")
         {
@@ -9895,6 +10085,23 @@ fn step_output_writes(call: &Call, live: &mut LiveFields) {
             live.allow_dynamic(prefix);
         }
         live.extend_writes(writes.fields);
+    }
+}
+
+fn json_literal_writes(name: String, value: serde_json::Value, live: &mut LiveFields) {
+    match value {
+        serde_json::Value::Object(entries) => {
+            for (key, value) in entries {
+                json_literal_writes(format!("{name}.{key}"), value, live);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (index, value) in items.into_iter().enumerate() {
+                json_literal_writes(format!("{name}[{index}]"), value, live);
+            }
+        }
+        serde_json::Value::Null => {}
+        _ => live.write(name),
     }
 }
 
@@ -13319,6 +13526,12 @@ pub(super) fn exact_filter_value(text: &str) -> bool {
 pub(crate) enum TextPattern {
     Network,
     Regex,
+    QuotedRegex,
+}
+
+pub(crate) fn sampled_text_pattern(text: &str) -> Option<TextPattern> {
+    text_pattern(text)
+        .or_else(|| quoted_patterns::intent(text, false).map(|_| TextPattern::QuotedRegex))
 }
 
 fn network_prefix(text: &str) -> Option<(std::net::IpAddr, u8)> {
