@@ -1897,7 +1897,7 @@ fn unquoted_open_paren_in_filter_value_warns() {
         "a=x(y)",
         r#"p=C:\Program(x86)\app.exe"#,
         "a=foo(bar) | count()",
-        "a=?{v=x}suffix(y)",
+        "a=?{v=x}(y)",
     ] {
         let result = check(query);
         assert_eq!(
@@ -1914,6 +1914,9 @@ fn unquoted_open_paren_in_filter_value_warns() {
             result.diagnostics
         );
     }
+    // A word behind the parameter starts a function call, which a filter cannot hold.
+    let call = check("a=?{v=x}suffix(y)");
+    assert_eq!(call.validation.status, Acceptance::Rejected, "{call:?}");
     for quiet in [
         "a=\"x(y)\"",
         r#"color like "blue"(kind=example)"#,

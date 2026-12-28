@@ -1918,3 +1918,45 @@ fn top_keeps_the_values_of_a_field_named_like_its_count() {
         );
     }
 }
+
+#[test]
+fn optional_list_copy_keeps_later_comparison_binding() {
+    for query in [
+        "[collect([actor, hits]), {null=actor | count(as=hits)}]",
+        "stats([collect([actor, hits]), {null=actor | count(as=hits)}])",
+    ] {
+        diagnosed(query, "CQL_NULL_TEXT", Outcome::NeedsFix);
+    }
+}
+
+#[test]
+fn unicode_conversion_target_returns_an_argument_diagnostic() {
+    diagnosed(
+        r#"unit:convert(load, from="MΩ", to="kΩ")"#,
+        "CQL_ARGUMENT_VALUE",
+        Outcome::Invalid,
+    );
+}
+
+#[test]
+fn equal_constant_outputs_do_not_collide() {
+    for (left, right) in [(r#""whole""#, r#""whole""#), ("4", "4"), ("true", "true")] {
+        let list = format!(
+            "[{{count(as=rows) | label := {left}}}, {{sum(size, as=total) | label := {right}}}]"
+        );
+        for query in [list.clone(), format!("stats({list})")] {
+            let result = check(&query);
+            assert_eq!(
+                result.outcome,
+                Outcome::Ready,
+                "{query}: {:?}",
+                result.diagnostics
+            );
+        }
+    }
+    diagnosed(
+        r#"[{count(as=rows) | label := "west"}, {sum(size, as=total) | label := "east"}]"#,
+        "CQL_ALIAS_COLLISION",
+        Outcome::NeedsFix,
+    );
+}

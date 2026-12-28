@@ -2115,7 +2115,7 @@ impl Checker<'_> {
                         }
                         unknown_rows = true;
                         order = None;
-                        has_input = false;
+                        has_input = true;
                         aggregated = false;
                         after_aggregate = false;
                         synthetic = false;
@@ -3759,7 +3759,7 @@ impl Checker<'_> {
                 ));
             } else {
                 message.push_str(&format!(
-                    " The star is part of the bare parameter name. To put it after the parameter reference, write ?{}{suffix}.",
+                    " The star is part of the bare parameter name. To use a wildcard, write ?{} and include the star in the supplied value or default.",
                     quote(prefix),
                 ));
             }
@@ -5545,8 +5545,6 @@ impl Checker<'_> {
             }
             let boolean_string =
                 spec.name == "top" && name == "rest" && matches!(value, Value::Bool(_));
-            let sample_number =
-                spec.name == "sample" && name == "percentage" && numeric_literal(value).is_some();
             // A lookup needs a name for a single key.
             let unnamed_key = matches!(spec.name, "match" | "matchAsArray")
                 && matches!(value.items(), [key] if key.text() == Some(""));
@@ -5562,18 +5560,9 @@ impl Checker<'_> {
                             if !text.is_empty() && text.trim().is_empty()
                                 && super::plan::checked_text(text).is_ok())
                 }));
-            // Compare signed numbers with their documented bounds below.
-            let bounded_number = !expected_type
-                && kind == "n"
-                && numeric_literal(value).is_some()
-                && catalog::parameter_rules(spec.name)
-                    .iter()
-                    .any(|rule| rule.name == *name && rule.minimum.is_some());
             if !(expected_type
                 || concat_blank
-                || bounded_number
                 || boolean_string
-                || sample_number
                 || kind == "P" && rename_singleton
                 || !unnamed_key && self.fits_with_empty_names(value, kind)
                 || spec.name == "window"
@@ -5872,6 +5861,7 @@ impl Checker<'_> {
             } else if spec.argument_scope(name) == catalog::ArgumentScope::Independent {
                 let outer = std::mem::take(&mut self.bindings);
                 let fields = std::mem::take(&mut self.fields);
+                let written = std::mem::take(&mut self.written);
                 let opaque_reads = self.opaque_reads;
                 let enclosed = std::mem::take(&mut self.enclosed_queries);
                 let parents = std::mem::take(&mut self.aggregate_parents);
@@ -5895,6 +5885,7 @@ impl Checker<'_> {
                 }
                 self.bindings = outer;
                 self.fields = fields;
+                self.written = written;
                 self.opaque_reads = opaque_reads;
                 self.enclosed_queries = enclosed;
                 self.aggregate_parents = parents;
@@ -9940,6 +9931,13 @@ pub(crate) fn has_parameter(value: &Value) -> bool {
     }
 }
 
+pub(super) fn quoted_number(text: &str) -> Option<&str> {
+    let text = text.trim();
+    text.parse::<f64>()
+        .is_ok_and(f64::is_finite)
+        .then_some(text)
+}
+
 pub(crate) fn numeric_literal(value: &Value) -> Option<f64> {
     let number = match value {
         Value::Number(number) => number.parse::<f64>().ok()?,
@@ -10587,10 +10585,10 @@ fn corrected_size_unit(unit: &str) -> Option<String> {
             ("bit", "bit"),
             (
                 "b",
-                if size == lower {
-                    "B"
+                if size.ends_with('b') && size != lower {
+                    "b"
                 } else {
-                    &size[size.len() - 1..]
+                    "B"
                 },
             ),
         ]
@@ -10751,7 +10749,7 @@ fn valid_conversion_target(unit: &str) -> bool {
     let (unit, rate) = unit
         .split_once('/')
         .map_or((unit, None), |(unit, rate)| (unit, Some(rate)));
-    unit.chars().all(|c| c.is_alphanumeric() || c == '_')
+    unit.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         && rate.is_none_or(|rate| {
             matches!(
                 rate,
@@ -11413,7 +11411,10 @@ pub(super) fn argument_type(v: &Value, kind: &str) -> bool {
         "j" => signed_integer(v).is_some(),
         "r" => argument_type(v, "s"),
         "b" => v.boolean().is_some(),
-        "n" => matches!(v, Value::Number(_)) && numeric_literal(v).is_some(),
+        "n" => {
+            numeric_literal(v).is_some()
+                || matches!(v, Value::String(text) if quoted_number(text).is_some())
+        }
         "i" => v.unsigned_integer().is_some(),
         "l" => argument_type(v, "i") || matches!(v,Value::Word(s)|Value::String(s)if s=="max"),
         "a" => matches!(v, Value::Array(_)),
@@ -11423,10 +11424,7 @@ pub(super) fn argument_type(v: &Value, kind: &str) -> bool {
         "z" => {
             matches!(v, Value::String(s) | Value::Word(s) if super::ast::bare_array_path(s))
         }
-        "N" => v
-            .items()
-            .iter()
-            .all(|x| matches!(x, Value::Parameter(_)) || numeric_literal(x).is_some()),
+        "N" => v.items().iter().all(|x| argument_type(x, "n")),
         "B" => {
             matches!(v, Value::Array(xs) if xs.iter().all(|x| matches!(x, Value::Parameter(_)) || matches!(x, Value::Array(pair) if pair.len() == 2 && (matches!(pair[0], Value::Parameter(_)) || long_literal(&pair[0]).is_some_and(|n| (0..64).contains(&n))) && argument_type(&pair[1], "s"))))
         }

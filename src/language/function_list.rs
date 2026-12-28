@@ -76,6 +76,7 @@ fn checked(call: &Call) -> Option<catalog::ResolvedCall<'_>> {
 enum Origin {
     /// This field of the events that the function chooses.
     Event(String),
+    Constant(String),
     /// The function computes it. Equal texts give equal values.
     Computed(Option<String>),
 }
@@ -128,7 +129,7 @@ impl Row {
     fn copies(&self) -> impl Iterator<Item = (&String, &String)> {
         self.named.iter().filter_map(|(name, origin)| match origin {
             Origin::Event(field) => Some((name, field)),
-            Origin::Computed(_) => None,
+            Origin::Constant(_) | Origin::Computed(_) => None,
         })
     }
 
@@ -181,11 +182,14 @@ impl Row {
                 let mut read = BTreeSet::new();
                 assess::expression_fields(value, &mut read);
                 self.need(read);
-                let copied = match value {
-                    Value::Word(name) => self.origin(name),
-                    _ => None,
+                let origin = match value {
+                    Value::Word(name) => self.origin(name).unwrap_or(Origin::Computed(None)),
+                    Value::String(_) | Value::Number(_) | Value::Bool(_) => {
+                        Origin::Constant(value.render())
+                    }
+                    _ => Origin::Computed(None),
                 };
-                self.write(field.clone(), copied.unwrap_or(Origin::Computed(None)));
+                self.write(field.clone(), origin);
             }
             Step::Case(branches) => self.branches(branches.iter(), step),
             Step::Match { field, arms } => {
@@ -471,7 +475,7 @@ impl List {
         let rows = || functions.iter().map(|(_, row)| row);
         let computed: BTreeSet<_> = rows()
             .flat_map(|row| &row.named)
-            .filter(|(_, origin)| matches!(origin, Origin::Computed(_)))
+            .filter(|(_, origin)| !matches!(origin, Origin::Event(_)))
             .map(|(name, _)| name)
             .collect();
         let mut expected: BTreeSet<_> = rows().flat_map(|row| &row.needs).cloned().collect();
@@ -505,7 +509,7 @@ impl List {
             Origin::Event(field) => {
                 (events.hold)(field).unwrap_or_else(|| self.expected.contains(field))
             }
-            Origin::Computed(_) => true,
+            Origin::Constant(_) | Origin::Computed(_) => true,
         }
     }
 
@@ -517,6 +521,7 @@ impl List {
                 field == other
                     && (same_choice || self.keys.contains(field) || events.count == Some(1))
             }
+            (Origin::Constant(value), Origin::Constant(other)) => value == other,
             (Origin::Computed(Some(text)), Origin::Computed(Some(other))) => {
                 same_choice && text == other
             }

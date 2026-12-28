@@ -699,3 +699,33 @@ fn count_errors_show_a_named_rewrite_only_when_it_fits() {
         assert!(!error.message.contains("as one list"), "{query}: {error:?}");
     }
 }
+
+#[test]
+fn lookup_subquery_writes_do_not_hide_outer_option_advice() {
+    let query =
+        r#"defineTable(name=lookup, query={desc := "down"}, include=[desc]) | sort(account, desc)"#;
+    let result = check(query, None);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNNAMED_LIST_OPTION"
+                && d.message.contains("sort(account, order=desc)")),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn accepting_unnamed_option_advice_preserves_dropped_field_findings() {
+    let query = "drop(asc) | sort(account, asc) // cqlmatic accept CQL_UNNAMED_LIST_OPTION: asc intentionally names a field";
+    let result = expect(query, Outcome::NeedsFix);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_DROPPED_FIELD" && d.message.contains("asc")),
+        "{:?}",
+        result.diagnostics
+    );
+}

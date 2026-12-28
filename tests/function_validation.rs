@@ -3082,3 +3082,64 @@ fn a_chart_weight_takes_one_aggregate() {
         ready(query);
     }
 }
+
+#[test]
+fn numeric_slots_convert_quoted_and_bound_values_before_checking_bounds() {
+    for query in [
+        r#"percentile(depth, accuracy="0.01")"#,
+        r#"percentile(depth, accuracy=" 1e-2 ")"#,
+        r#"top(region, error="5")"#,
+        r#"parseFixedWidth(payload, columns=[red, blue], widths=["2", "3"])"#,
+    ] {
+        ready(query);
+    }
+    for (query, code) in [
+        (r#"percentile(depth, accuracy="abc")"#, "CQL_ARGUMENT_TYPE"),
+        (r#"percentile(depth, accuracy="0,01")"#, "CQL_ARGUMENT_TYPE"),
+        (r#"percentile(depth, accuracy="2")"#, "CQL_ARGUMENT_RANGE"),
+        (
+            r#"percentile(depth, accuracy="0.99999999999999999999")"#,
+            "CQL_ARGUMENT_RANGE",
+        ),
+        (r#"sample(percentage="150")"#, "CQL_ARGUMENT_RANGE"),
+        (
+            r#"parseFixedWidth(payload, columns=[red, blue], widths=["0", "3"])"#,
+            "CQL_ARGUMENT_RANGE",
+        ),
+    ] {
+        invalid(query, code);
+    }
+    for (query, value) in [
+        ("percentile(depth, accuracy=?{amount=0.01})", "0.01"),
+        ("top(region, error=?{amount=5})", "5"),
+        (
+            "parseFixedWidth(payload, columns=[red, blue], widths=[?amount, 3])",
+            "2",
+        ),
+    ] {
+        let result = app::check(
+            CheckRequest {
+                parameters: BTreeMap::from([("amount".into(), value.into())]),
+                schema_version: 1,
+                id: None,
+                query: query.into(),
+                context: Context::default(),
+            },
+            None,
+        );
+        assert_eq!(
+            result.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    let report = check(r#"top(region, error="500")"#);
+    assert_eq!(report.outcome, Outcome::Ready, "{:?}", report.diagnostics);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_TARGET_REQUIREMENT")
+    );
+}

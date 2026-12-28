@@ -76,3 +76,70 @@ fn unquoted_dollar_and_question_rules_preserve_literals_and_defaults() {
             .any(|d| d.code == "CQL_UNSUPPORTED_SYNTAX")
     );
 }
+
+#[test]
+fn attached_text_and_stars_are_separate_filters() {
+    use cqlmatic::contracts::Outcome;
+
+    for query in [
+        r#"tree="birch"*"#,
+        r#"tree!="birch"*"#,
+        r#"tree=?{label="birch"}*"#,
+        r#"tree=?{"tree label"="birch"}*"#,
+        r#"tree=?{label="birch"}wood"#,
+        r#"tree=?{label="birch"}雪"#,
+        r#""birch"*"#,
+        r#"*"birch""#,
+        r#"tree=*"birch""#,
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.outcome,
+            Outcome::NeedsFix,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_FILTER_GLUED_TEXT"),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    for query in [
+        r#"tree="birch" *"#,
+        r#"tree="birch*""#,
+        r#"tree=?{label="birch*"}"#,
+        r#"in(tree, values=[?{label="birch*"}])"#,
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    for query in [
+        r#"in(tree, values=["birch"*])"#,
+        r#"in(tree, values=[?{label="birch"}*])"#,
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.outcome,
+            Outcome::Invalid,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_SYNTAX" && d.message.contains("wildcard")),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}

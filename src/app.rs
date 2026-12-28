@@ -102,7 +102,7 @@ pub fn generate_with_evidence(
             return result;
         }
     };
-    let result = finish(
+    let (result, option_drops) = finish(
         result,
         &parsed,
         &query,
@@ -112,7 +112,7 @@ pub fn generate_with_evidence(
         CheckOptions::default(),
     );
     // A typed plan carries no comments, so nothing in a generated query accepts a warning.
-    settle(result, &query, &[], true)
+    settle(result, &query, &[], true, option_drops)
 }
 pub fn check(request: CheckRequest, pack: Option<&Pack>) -> Analysis {
     check_with_evidence(request, pack, None)
@@ -193,7 +193,7 @@ fn check_inner(
     };
     match parsed {
         Ok((pipeline, line_comments, notes)) => {
-            let mut result = finish(
+            let (mut result, option_drops) = finish(
                 result,
                 &pipeline,
                 &request.query,
@@ -212,7 +212,7 @@ fn check_inner(
                 }
             }
             result.diagnostics.extend(notes);
-            settle(result, &request.query, &line_comments, false)
+            settle(result, &request.query, &line_comments, false, option_drops)
         }
         Err(e) => {
             result.outcome = if e.unsupported {
@@ -822,6 +822,7 @@ fn answer_blocking_warnings(
     diagnostics: &mut Vec<Diagnostic>,
     query: &str,
     line_comments: &[std::ops::Range<usize>],
+    option_drops: Vec<Diagnostic>,
 ) {
     struct Accept<'a> {
         code: &'a str,
@@ -889,6 +890,15 @@ fn answer_blocking_warnings(
             invalid.push((span, problem));
         }
     }
+    // Accepting the option advice affirms a field read, so its availability still matters.
+    if !option_drops.is_empty()
+        && accepts.iter().any(|a| a.code == "CQL_UNNAMED_LIST_OPTION")
+        && diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNNAMED_LIST_OPTION" && is_unanswered_blocking(d))
+    {
+        diagnostics.extend(option_drops);
+    }
     for diagnostic in diagnostics.iter_mut() {
         let optional_pipe =
             diagnostic.code == "CQL_EMPTY_STAGE" && diagnostic.severity == Severity::Info;
@@ -935,8 +945,9 @@ fn settle(
     query: &str,
     line_comments: &[std::ops::Range<usize>],
     emit_query: bool,
+    option_drops: Vec<Diagnostic>,
 ) -> Analysis {
-    answer_blocking_warnings(&mut result.diagnostics, query, line_comments);
+    answer_blocking_warnings(&mut result.diagnostics, query, line_comments, option_drops);
     if result.outcome == Outcome::Ready && result.diagnostics.iter().any(is_unanswered_blocking) {
         result.outcome = Outcome::NeedsFix;
         result.diagnostics.push(Diagnostic::error(
@@ -962,7 +973,7 @@ fn finish(
     pack: Option<&Pack>,
     evidence: Option<GroundingEvidence<'_>>,
     options: CheckOptions<'_>,
-) -> Analysis {
+) -> (Analysis, Vec<Diagnostic>) {
     let (dropped, unmapped, known_stars, explained_exports);
     let mut listed_reads = language::validate::ListedReads::new();
     (
@@ -1166,6 +1177,7 @@ fn finish(
             Diagnostic::error("CQL_RECORD_KIND_AMBIGUOUS", message)
         });
     }
+    let mut option_drops = Vec::new();
     for (field, diagnostic) in dropped {
         if report.dropped.contains(&field) {
             // One message per field: this one names the cause.
@@ -1177,12 +1189,14 @@ fn finish(
             {
                 general.message = diagnostic.message;
             }
-        } else if !diagnostic.span.as_ref().is_some_and(|span| {
+        } else if diagnostic.span.as_ref().is_some_and(|span| {
             report
                 .option_reads
                 .get(&(span.start, span.end))
                 .is_some_and(|fields| fields.contains(&field))
         }) {
+            option_drops.push(diagnostic);
+        } else {
             result.diagnostics.push(diagnostic);
         }
     }
@@ -1209,7 +1223,7 @@ fn finish(
         d.code != "CQL_FIELD_COMPARE_LITERAL"
             || d.span.as_ref().is_none_or(|s| !compared.contains(&s.start))
     }));
-    result
+    (result, option_drops)
 }
 
 #[derive(Clone, PartialEq)]
@@ -1763,6 +1777,11 @@ struct GroundingReads {
     warnings: Vec<Diagnostic>,
 }
 
+struct ScannedRead {
+    requirement: Requirement,
+    comparison: Option<*const Filter>,
+}
+
 struct GroundingScan<'a> {
     stage_range: Option<(usize, usize)>,
     lookup_input: Option<Rc<Flow>>,
@@ -1770,8 +1789,7 @@ struct GroundingScan<'a> {
     strict_query: Option<&'a str>,
     literal_equalities: bool,
     ignore_event: bool,
-    requirements: Vec<Requirement>,
-    comparisons: Vec<(*const Filter, usize)>,
+    requirements: Vec<ScannedRead>,
     colon_query: Option<&'a str>,
     colons: Vec<ColonRead>,
     warnings: Vec<Diagnostic>,
@@ -2468,7 +2486,6 @@ fn requirements<'a>(
         literal_equalities: context.require_observed && !takes_parameters(query),
         ignore_event,
         requirements: Vec::new(),
-        comparisons: Vec::new(),
         colon_query: (!packs.is_empty()).then_some(query),
         colons: Vec::new(),
         warnings: Vec::new(),
@@ -2494,9 +2511,21 @@ fn requirements<'a>(
         // evidence from an incomplete scan, including during capture.
         return GroundingReads::default();
     }
+    let mut comparisons = Vec::new();
+    let reads = out
+        .requirements
+        .into_iter()
+        .enumerate()
+        .map(|(index, read)| {
+            if let Some(node) = read.comparison {
+                comparisons.push((node, index));
+            }
+            read.requirement
+        })
+        .collect();
     GroundingReads {
-        reads: out.requirements,
-        comparisons: out.comparisons,
+        reads,
+        comparisons,
         colons: out.colons,
         warnings: out.warnings,
         star_probes: out.star_probes.unwrap_or_default(),
@@ -2521,12 +2550,15 @@ fn local_field(state: &Flow, field: &str) -> String {
         .unwrap_or_else(|| field.into())
 }
 fn add(state: &Flow, field: &str, out: &mut GroundingScan<'_>) {
-    add_read(state, field, Vec::new(), out, false);
+    add_read(state, field, Vec::new(), out);
 }
 
 fn add_foreign_column(state: &Flow, field: &str, side: &str, out: &mut GroundingScan<'_>) {
     add(state, field, out);
-    if let Some(read) = out.requirements.last_mut()
+    if let Some(read) = out
+        .requirements
+        .last_mut()
+        .map(|read| &mut read.requirement)
         && read.unavailable
         && state.available.is_some()
         && !field.contains(['*', '?'])
@@ -2535,20 +2567,11 @@ fn add_foreign_column(state: &Flow, field: &str, side: &str, out: &mut Grounding
     }
 }
 
-fn add_read(
-    state: &Flow,
-    field: &str,
-    case_literals: Vec<String>,
-    out: &mut GroundingScan<'_>,
-    in_filter: bool,
-) {
-    out.requirements.push(read_requirement(
-        state,
-        field,
-        case_literals,
-        out.stage_range,
-        Some(in_filter),
-    ));
+fn add_read(state: &Flow, field: &str, case_literals: Vec<String>, out: &mut GroundingScan<'_>) {
+    out.requirements.push(ScannedRead {
+        requirement: read_requirement(state, field, case_literals, out.stage_range, Some(false)),
+        comparison: None,
+    });
 }
 
 /// `event_read` tells whether this is a filter. It is `None` for a read that the query does not
@@ -2721,7 +2744,7 @@ fn add_array(state: &Flow, array: &str, out: &mut GroundingScan<'_>) {
     if incoming {
         event_reads.entry(field.clone()).or_default();
     }
-    out.requirements.push(Requirement {
+    let requirement = Requirement {
         advice: None,
         quoted_event_reads: None,
         stage_range: out.stage_range,
@@ -2747,12 +2770,18 @@ fn add_array(state: &Flow, array: &str, out: &mut GroundingScan<'_>) {
         clause_only,
         unexported_by: unavailable.then(|| state.unexported_by(&field)).flatten(),
         field,
+    };
+    out.requirements.push(ScannedRead {
+        requirement,
+        comparison: None,
     });
 }
 
 fn add_unknown(state: &Flow, field: &str, out: &mut GroundingScan<'_>) {
-    out.requirements
-        .push(unknown_requirement(state, field, out.stage_range));
+    out.requirements.push(ScannedRead {
+        requirement: unknown_requirement(state, field, out.stage_range),
+        comparison: None,
+    });
 }
 
 fn unknown_requirement(
@@ -2829,7 +2858,10 @@ fn unit_read_advice(name: &str) -> Option<ReadAdvice> {
 }
 
 fn mark_read(state: &Flow, out: &mut GroundingScan<'_>, advice: Option<ReadAdvice>) {
-    if let Some(read) = out.requirements.last_mut()
+    if let Some(read) = out
+        .requirements
+        .last_mut()
+        .map(|read| &mut read.requirement)
         && read.advice.is_none()
         && !read.derived
         && !read.conditional
@@ -3044,7 +3076,6 @@ fn correlation_inputs(
         literal_equalities: out.literal_equalities,
         ignore_event: out.ignore_event,
         requirements: Vec::new(),
-        comparisons: Vec::new(),
         colon_query: None,
         colons: Vec::new(),
         warnings: Vec::new(),
@@ -3570,7 +3601,7 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
                                 _ => None,
                             }));
                         }
-                        add_read(state, &field, literals, out, false);
+                        add_read(state, &field, literals, out);
                         if name == "field"
                             && value
                                 .items()
@@ -3686,7 +3717,7 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
         out.requirements.extend(
             reads
                 .into_iter()
-                .filter(|read| !copied.contains(&read.field)),
+                .filter(|read| !copied.contains(&read.requirement.field)),
         );
     }
     if matches!(resolved.function.name, "join" | "match" | "matchAsArray") {
@@ -3879,12 +3910,9 @@ fn scan_filter_branch(
         Filter::Compare {
             field, op, value, ..
         } => {
-            if !state.named_inputs.contains(field)
-                && !matches!(value, Pattern::Text(word) if state.absent(word))
-            {
-                out.comparisons
-                    .push((std::ptr::from_ref(filter), out.requirements.len()));
-            }
+            let comparison = (!state.named_inputs.contains(field)
+                && !matches!(value, Pattern::Text(word) if state.absent(word)))
+            .then(|| std::ptr::from_ref(filter));
             let literals = match value {
                 Pattern::Text(text) if matches!(op.as_str(), "=" | "!=") => vec![text.clone()],
                 _ => Vec::new(),
@@ -3894,7 +3922,10 @@ fn scan_filter_branch(
             } else {
                 state
             };
-            add_read(state, field, literals, out, true);
+            out.requirements.push(ScannedRead {
+                requirement: read_requirement(state, field, literals, out.stage_range, Some(true)),
+                comparison,
+            });
         }
         Filter::Or(xs) if !negated && state.selection.is_some() && !state.uncertain_source => {
             for x in xs {
@@ -4775,7 +4806,7 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                             branch
                                 .restrict_sources(SourceTest::from_filter(&filter, &state, false));
                             if tag && let Pattern::Text(value) = pattern {
-                                add_read(&branch, field, vec![value.clone()], out, false);
+                                add_read(&branch, field, vec![value.clone()], out);
                             }
                             constrain(&mut branch, &[Step::Filter(filter)], out.ignore_event);
                         }

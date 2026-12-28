@@ -625,6 +625,13 @@ enum StringUse {
 }
 
 #[derive(Clone, Copy)]
+enum LiteralTail {
+    Quoted,
+    Regex,
+    Parameter,
+}
+
+#[derive(Clone, Copy)]
 enum ExpressionContext {
     Field,
     /// A position that takes a field name and no calculation.
@@ -2481,11 +2488,10 @@ impl<'a> Parser<'a> {
                 true,
             );
         }
-        if quoted
-            || (regex
-                && matches!(&pattern, Pattern::Regex { flags, .. } if valid_literal_regex_flags(flags)))
+        if regex
+            && matches!(&pattern, Pattern::Regex { flags, .. } if valid_literal_regex_flags(flags))
         {
-            self.advise_literal_tail(regex)?;
+            self.advise_literal_tail(LiteralTail::Regex)?;
         }
         if bare_start
             && matches!(op, "=" | "!=")
@@ -2514,8 +2520,8 @@ impl<'a> Parser<'a> {
             );
         }
     }
-    fn advise_literal_tail(&mut self, regex: bool) -> Result<()> {
-        if regex && self.rest().starts_with('[') {
+    fn advise_literal_tail(&mut self, kind: LiteralTail) -> Result<()> {
+        if matches!(kind, LiteralTail::Regex) && self.rest().starts_with('[') {
             let token = self
                 .rest()
                 .split(bare_pattern_delimiter)
@@ -2532,12 +2538,12 @@ impl<'a> Parser<'a> {
         let token = {
             let token = self
                 .rest()
-                .split(|c: char| !c.is_ascii_alphanumeric() && !"_.-".contains(c))
+                .split(|c: char| !c.is_alphanumeric() && !"_.-*".contains(c))
                 .next()
                 .unwrap_or_default();
             let after = &self.rest()[token.len()..];
             let head = token.split('-').next().unwrap_or_default();
-            if !token.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            if !token.starts_with(|c: char| c.is_alphanumeric() || "_*".contains(c))
                 || !(after.is_empty()
                     || after.starts_with(char::is_whitespace)
                     || after.starts_with(FILTER_END))
@@ -2551,16 +2557,33 @@ impl<'a> Parser<'a> {
         };
         let start = self.pos;
         let end = start + token.len();
-        self.pos = end;
-        self.space();
-        let operator_or_call = self.rest().starts_with(['=', '<', '>', '('])
-            || self.rest().starts_with("!=")
-            || self.keyword("like");
-        self.rewind(start);
+        let lone_star = token == "*";
+        let operator_or_call = self.probe(end, |p| {
+            p.space();
+            p.rest().starts_with(['=', '<', '>', '('])
+                || p.rest().starts_with("!=")
+                || p.keyword("like")
+        });
         if !operator_or_call {
+            let behavior = if lone_star {
+                "The attached star is a separate filter that matches everything."
+            } else {
+                "The attached text is searched as a separate filter."
+            };
+            let fix = match kind {
+                LiteralTail::Parameter => {
+                    "Include it in the parameter's value or default to match it there."
+                }
+                LiteralTail::Quoted => {
+                    "Put it inside the double quotes to match it as part of the pattern."
+                }
+                LiteralTail::Regex => {
+                    "Put it inside the regex to match it as part of the pattern, or add a space for a separate filter."
+                }
+            };
             self.advise(
                 "CQL_FILTER_GLUED_TEXT",
-                "The literal ends here and the adjacent word is searched as text. Include it inside the literal if it is part of the value, or add a space if it is a separate filter.",
+                format!("{behavior} {fix}"),
                 false,
                 Some(start..end),
             );
@@ -2571,7 +2594,9 @@ impl<'a> Parser<'a> {
         self.space();
         self.saved_call()?;
         if self.rest().starts_with('"') {
-            return Ok(Pattern::Text(self.string_used_as(StringUse::Compared)?));
+            let text = self.string_used_as(StringUse::Compared)?;
+            self.advise_literal_tail(LiteralTail::Quoted)?;
+            return Ok(Pattern::Text(text));
         }
         if self.rest().starts_with('/') {
             if !allow_regex {
@@ -2613,7 +2638,26 @@ impl<'a> Parser<'a> {
             if c == '$' {
                 return self.fail("Put values containing $ in double quotes.", false);
             }
+            let quoted_parameter = c == '?'
+                && self.rest()[1..]
+                    .trim_start_matches(query_space)
+                    .starts_with(['"', '{']);
+            if text == "*" && (c == '"' || quoted_parameter) {
+                let fix = if quoted_parameter {
+                    "Include the wildcard in the parameter's value or default."
+                } else {
+                    "Put the star inside the double quotes to use it as a wildcard in the pattern."
+                };
+                self.advise(
+                    "CQL_FILTER_GLUED_TEXT",
+                    format!("The star and the following pattern are separate filters. {fix}"),
+                    false,
+                    Some(bare_start..self.pos),
+                );
+                break;
+            }
             if c == '?' {
+                let standalone = self.pos == bare_start;
                 self.parameter_starts.push(self.pos);
                 self.pos += 1;
                 if self.rest().starts_with('{') {
@@ -2621,6 +2665,9 @@ impl<'a> Parser<'a> {
                     let name = self.parameter_default_start()?;
                     let value = self.nested(|p| p.pattern(allow_regex))?;
                     self.expect("}")?;
+                    if standalone {
+                        self.advise_literal_tail(LiteralTail::Parameter)?;
+                    }
                     let binding = self.bound_parameter(&name)?;
                     match value {
                         Pattern::Text(default) => {
@@ -2631,10 +2678,17 @@ impl<'a> Parser<'a> {
                             return self.fail("Put the parameter default in double quotes.", false);
                         }
                     }
+                    if standalone {
+                        has_parameter_value = true;
+                        break;
+                    }
                 } else {
                     self.space();
                     let quoted = self.rest().starts_with('"');
                     let name = self.parameter_name()?;
+                    if quoted {
+                        self.advise_literal_tail(LiteralTail::Parameter)?;
+                    }
                     if self.rest().starts_with('/')
                         && !self.rest().starts_with("//")
                         && !self.rest().starts_with("/*")
@@ -2912,20 +2966,15 @@ impl<'a> Parser<'a> {
                     {
                         value = Value::ArrayPath { name, spelling: spelling.clone() };
                     }
-                    if name.eq_ignore_ascii_case("sample")
-                        && matches!(argname.as_deref(), None | Some("percentage"))
-                    {
-                        coerce_quoted_number(&mut value);
-                    } else if name.eq_ignore_ascii_case("percentile")
-                        && parameter == Some("percentiles")
-                    {
-                        match &mut value {
-                            Value::Array(values) => {
-                                values.iter_mut().for_each(coerce_quoted_number)
-                            }
+                    match spec.zip(parameter).and_then(|(spec, name)| spec.argument_kind(name)) {
+                        Some("N") => match &mut value {
+                            Value::Array(values) => values.iter_mut().for_each(coerce_quoted_number),
                             value => coerce_quoted_number(value),
-                        }
-                    } else if spec.is_some_and(|spec| spec.name == "communityId")
+                        },
+                        Some("n") => coerce_quoted_number(&mut value),
+                        _ => {}
+                    }
+                    if spec.is_some_and(|spec| spec.name == "communityId")
                         && parameter == Some("proto")
                         && let Value::Number(text) = value
                     {
@@ -3540,6 +3589,17 @@ impl<'a> Parser<'a> {
                     Value::Word(word)
                 }
             };
+            if matches!(context, ExpressionContext::Compared)
+                && p.input[start..].starts_with(['"', '?'])
+                && p.rest().strip_prefix('*').is_some_and(|tail| {
+                    tail.trim_start_matches(query_space).starts_with([',', ']', ')'])
+                })
+            {
+                return p.fail(
+                    "Put the wildcard inside the double quotes or include it in the parameter's value or default.",
+                    false,
+                );
+            }
             if p.depth + value_depth(&left) > MAX_DEPTH {
                 return p.fail("CQL nesting or node budget exceeded.", true);
             }
@@ -3619,9 +3679,9 @@ fn normalize_list_field(value: &mut Value) {
 
 fn coerce_quoted_number(value: &mut Value) {
     if let Value::String(text) = value
-        && text.trim().parse::<f64>().is_ok_and(f64::is_finite)
+        && let Some(number) = super::validate::quoted_number(text)
     {
-        *value = Value::Number(text.trim().into());
+        *value = Value::Number(number.into());
     }
 }
 
