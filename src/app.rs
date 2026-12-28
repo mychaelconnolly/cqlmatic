@@ -1229,6 +1229,14 @@ fn finish(
         .filter(|d| d.code == "CQL_FIELD_COMPARE_LITERAL")
         .filter_map(|d| d.span.as_ref().map(|s| s.start))
         .collect();
+    let timestamp_dates: BTreeSet<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CQL_TIMESTAMP_SECONDS")
+        .filter_map(|d| d.span.as_ref())
+        .filter(|s| query.get(s.start..s.end).is_some_and(arithmetic_date))
+        .map(|s| (s.start, s.end))
+        .collect();
     let mapped_colons: HashSet<_> = unmapped
         .iter()
         .filter(|d| d.code == "CQL_OPERATOR_TEXT")
@@ -1243,6 +1251,13 @@ fn finish(
         });
     }
     result.diagnostics.extend(unmapped.into_iter().filter(|d| {
+        if d.code == "CQL_FIELD_LITERAL"
+            && d.span
+                .as_ref()
+                .is_some_and(|s| timestamp_dates.contains(&(s.start, s.end)))
+        {
+            return false;
+        }
         if d.code == "CQL_UNMAPPED_FIELD"
             && let Some(span) = &d.span
             && let Some(fields) = unmapped_groups.get(&(span.start, span.end))

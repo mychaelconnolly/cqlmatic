@@ -4390,21 +4390,6 @@ impl Checker<'_> {
                         );
                     }
                 }
-                let operand_warning =
-                    advice::operands::warning(v, self.query, self.stage_range, self.advises);
-                let constant_warning = if comparison {
-                    advice::operands::constant_comparison(left, right)
-                        .map(|message| ("CQL_CONSTANT_TEST", message))
-                } else {
-                    None
-                };
-                for (code, message) in operand_warning.into_iter().chain(constant_warning) {
-                    let mut diagnostic = Diagnostic::warning(code, message);
-                    diagnostic.span = range
-                        .as_ref()
-                        .map(|r| Box::new(span(self.query, r.start, r.end)));
-                    self.diagnostics.push(diagnostic);
-                }
                 if self.track_times && (comparison || op == "-") {
                     for (candidate, other) in [
                         (left.as_ref(), right.as_ref()),
@@ -4426,6 +4411,7 @@ impl Checker<'_> {
                         }
                     }
                 }
+                let mut reported_timestamp_date = false;
                 if comparison {
                     if !reported_pattern {
                         if let Value::Word(field) = left.as_ref() {
@@ -4456,6 +4442,11 @@ impl Checker<'_> {
                                     None,
                                     true,
                                 );
+                                if let Value::Binary { range: Some(date_range), .. } = value {
+                                    self.diagnostics.last_mut().expect("just emitted").span =
+                                        Some(Box::new(span(self.query, date_range.start, date_range.end)));
+                                }
+                                reported_timestamp_date = true;
                             }
                         }
                         _ => {}
@@ -4471,6 +4462,23 @@ impl Checker<'_> {
                         None,
                         true,
                     );
+                }
+                if !reported_timestamp_date {
+                    let operand_warning =
+                        advice::operands::warning(v, self.query, self.stage_range, self.advises);
+                    let constant_warning = if comparison {
+                        advice::operands::constant_comparison(left, right)
+                            .map(|message| ("CQL_CONSTANT_TEST", message))
+                    } else {
+                        None
+                    };
+                    for (code, message) in operand_warning.into_iter().chain(constant_warning) {
+                        let mut diagnostic = Diagnostic::warning(code, message);
+                        diagnostic.span = range
+                            .as_ref()
+                            .map(|r| Box::new(span(self.query, r.start, r.end)));
+                        self.diagnostics.push(diagnostic);
+                    }
                 }
                 let sum = op == "+";
                 let text_advice = if sum && !in_sum && sum_has_text(v) {

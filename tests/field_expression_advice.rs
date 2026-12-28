@@ -775,6 +775,32 @@ fn a_date_compared_with_the_timestamp_becomes_epoch_milliseconds() {
 }
 
 #[test]
+fn a_timestamp_date_comparison_has_one_conversion_warning() {
+    for query in [
+        r#"test(@timestamp > "2032-04-18")"#,
+        "test(@timestamp > 2032-04-18)",
+        "test(2032-04-18 <= @timestamp)",
+    ] {
+        let message = expect(query, Outcome::NeedsFix, "CQL_TIMESTAMP_SECONDS");
+        assert!(message.contains("epoch milliseconds"), "{message}");
+        let result = check(query);
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| matches!(d.code.as_str(), "CQL_TEXT_ORDER" | "CQL_FIELD_LITERAL")),
+            "{query}: {result:?}"
+        );
+    }
+    let message = expect(
+        "x := if(@timestamp > 2032-04-18, then=2032-04-19, else=0)",
+        Outcome::NeedsFix,
+        "CQL_FIELD_LITERAL",
+    );
+    assert!(message.contains("2032-04-19"), "{message}");
+}
+
+#[test]
 fn timestamp_seconds_advice_stops_after_the_timestamp_is_written() {
     for query in [
         "@timestamp := @timestamp / 1000 | @timestamp > 1700000000",
