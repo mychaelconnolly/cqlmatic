@@ -1016,12 +1016,10 @@ fn time_intervals_reject_provably_reversed_endpoints() {
         r#"setTimeInterval(start="-1h", end="-2h")"#,
         "setTimeInterval(start=+1h)",
         "setTimeInterval(start=2000,end=1000)",
-        r#"setTimeInterval(start="2026-01-02T00:00:00Z",end="2026-01-01T00:00:00Z")"#,
+        r#"setTimeInterval(start="1767312000000",end="1767225600000")"#,
         "setTimeInterval(start=+2h,end=+1h)",
         "setTimeInterval(start=now,end=1h)",
-        r#"setTimeInterval(start="2026-01-01T00:00:00-05:00",end="2026-01-01T04:00:00Z")"#,
-        r#"setTimeInterval(start=1767225600001,end="2026-01-01T00:00:00Z")"#,
-        r#"setTimeInterval(start="2026-01-01T00:00:00.000000001Z",end=1767225600000)"#,
+        r#"setTimeInterval(start=1767225600001,end="1767225600000")"#,
     ] {
         invalid(query, "CQL_TIME_INTERVAL_ORDER");
     }
@@ -1030,9 +1028,8 @@ fn time_intervals_reject_provably_reversed_endpoints() {
         "setTimeInterval(start=1h,end=now)",
         "setTimeInterval(start=1h,end=1h)",
         "setTimeInterval(start=1000,end=2000)",
-        r#"setTimeInterval(start="2026-01-01T00:00:00Z",end=now)"#,
-        r#"setTimeInterval(start="2026-01-01T00:00:00-05:00",end="2026-01-01T05:00:00Z")"#,
-        r#"setTimeInterval(start=1767225600000,end="2026-01-01T00:00:00Z")"#,
+        r#"setTimeInterval(start="1767225600000",end=now)"#,
+        r#"setTimeInterval(start=1767225600000,end="1767225600000")"#,
         "setTimeInterval(start=-5m,end=-1m)",
     ] {
         ready(query);
@@ -1119,12 +1116,115 @@ fn interval_endpoints_keep_relative_absolute_and_epoch_forms() {
     for query in [
         r#"setTimeInterval(start="7d")"#,
         r#"setTimeInterval(start="-7d",end=now)"#,
-        r#"setTimeInterval(start="2026-01-01T00:00:00Z",end="2026-01-02T00:00:00+00:00")"#,
         "setTimeInterval(start=0,end=1767312000000)",
         r#"setTimeInterval(start="1767225600000",end="1767312000000")"#,
         "a=b | join({c=d}, field=k, start=-5m, end=-1m)",
-        r#"a=b | join({c=d}, field=k, start="2026-01-01T00:00:00Z", end=now)"#,
+        r#"a=b | join({c=d}, field=k, start="1767225600000", end=now)"#,
         "defineTable(name=t, query={a=b}, include=[c], start=-1d, end=-1h) | match(t, field=c)",
+    ] {
+        ready(query);
+    }
+}
+
+#[test]
+fn a_date_as_an_interval_endpoint_becomes_epoch_milliseconds() {
+    for (date, read_as, milliseconds) in [
+        (
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:00:00Z",
+            1767261600000_i64,
+        ),
+        (
+            "2026-01-01T10:00:00.5-05:00",
+            "2026-01-01T10:00:00.5-05:00",
+            1767279600500,
+        ),
+        (
+            "2026-01-01T10:00+01:00",
+            "2026-01-01T10:00+01:00",
+            1767258000000,
+        ),
+        (
+            "2026-01-01T10:00:00",
+            "2026-01-01T10:00:00 in UTC",
+            1767261600000,
+        ),
+        ("2026-01-01T10:00", "2026-01-01T10:00 in UTC", 1767261600000),
+        ("2026-01-01", "2026-01-01 in UTC", 1767225600000),
+    ] {
+        for call in [
+            "setTimeInterval(start=TIME)",
+            "setTimeInterval(start=1000, end=TIME)",
+            "a=1 | join({c=d}, field=b, start=TIME)",
+            "defineTable(name=t, query={a=1}, include=[b], end=TIME) | match(t, field=b)",
+        ] {
+            for value in [date.to_owned(), format!("\"{date}\"")] {
+                let query = call.replace("TIME", &value);
+                let result = check(&query);
+                assert_eq!(result.outcome, Outcome::Unsupported, "{query}: {result:?}");
+                let messages: Vec<_> = result
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.code == "CQL_UNSUPPORTED_DURATION")
+                    .map(|d| d.message.as_str())
+                    .collect();
+                assert_eq!(
+                    messages,
+                    [format!(
+                        "An interval endpoint is a relative time such as 7d or epoch milliseconds, not a date. For {read_as}, write {milliseconds}."
+                    )],
+                    "{query}"
+                );
+            }
+            ready(&call.replace("TIME", &milliseconds.to_string()));
+        }
+    }
+    let spaced = r#"setTimeInterval(start="2026-01-01 10:00:00")"#;
+    let result = check(spaced);
+    assert!(
+        result.diagnostics.iter().any(|d| d
+            .message
+            .ends_with("For 2026-01-01 10:00:00 in UTC, write 1767261600000.")),
+        "{result:?}"
+    );
+    for query in [
+        r#"setTimeInterval(start="2026-13-01")"#,
+        r#"setTimeInterval(start="2026-01-01T25:00")"#,
+        r#"setTimeInterval(start="2026-01-01 noon")"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Unsupported, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_UNSUPPORTED_DURATION" && !d.message.contains("RFC")),
+            "{query}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn an_interval_endpoint_in_epoch_seconds_is_reported() {
+    for query in [
+        "setTimeInterval(start=1767261600)",
+        r#"setTimeInterval(start=1000, end="1767261600")"#,
+        "a=1 | join({c=d}, field=b, start=1767261600)",
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == "CQL_TIMESTAMP_SECONDS"
+                && d.message
+                    == "Interval endpoints use milliseconds. If 1767261600 is epoch seconds, write 1767261600000."),
+            "{query}: {result:?}"
+        );
+    }
+    for query in [
+        "setTimeInterval(start=999999999)",
+        "setTimeInterval(start=0123456789)",
+        "setTimeInterval(start=17672616000)",
+        "setTimeInterval(start=1767261600000)",
     ] {
         ready(query);
     }
@@ -1284,7 +1384,7 @@ fn explicit_subquery_time_bounds_reject_reversed_endpoints() {
         for (start, end) in [
             (r#""1h""#, r#""2h""#),
             (r#""2000""#, r#""1000""#),
-            (r#""2026-01-02T00:00:00Z""#, r#""2026-01-01T00:00:00Z""#),
+            ("1767312000000", "1767225600000"),
         ] {
             invalid(
                 &template.replace("START", start).replace("END", end),
@@ -1294,7 +1394,7 @@ fn explicit_subquery_time_bounds_reject_reversed_endpoints() {
         }
         ready(
             &template
-                .replace("START", r#""2026-01-01T00:00:00Z""#)
+                .replace("START", "1767225600000")
                 .replace("END", "now"),
         );
     }
@@ -1980,6 +2080,8 @@ fn cidr_checks_literal_subnets_and_lookup_pairs() {
         r#"cidr(ip, subnet="192.0.300.1/24")"#,
         r#"cidr(ip, subnet="192.0.2.1/")"#,
         r#"cidr(ip, subnet="10.*")"#,
+        "cidr(ip, subnet=10)",
+        r#"cidr(ip, subnet=["10.0.0.0/8", -1])"#,
     ] {
         invalid(query, "CQL_ARGUMENT_VALUE");
     }
@@ -2517,5 +2619,310 @@ fn format_rejects_widths_above_the_field_width_limit() {
         r#"format("%2147483648s", field=a)"#,
     ] {
         invalid(query, "CQL_ARGUMENT_VALUE");
+    }
+}
+
+#[test]
+fn argument_limits_for_bucketing_and_joins() {
+    for query in [
+        "bucket(span=-1)",
+        "timeChart(span=-1)",
+        "bucket(minSpan=-1)",
+        "timeChart(minSpan=-0)",
+        "bucket(function=window(count(), buckets=0), span=1h)",
+        "timeChart(function=window(count(), buckets=1501), span=1h)",
+        "selfJoin(field=user, where=[{a=1},{b=1}], limit=1000001)",
+    ] {
+        invalid(query, "CQL_ARGUMENT_RANGE");
+    }
+    for query in [
+        "bucket(span=auto, minSpan=1m)",
+        "timeChart(span=1h)",
+        "bucket(function=window(count(), buckets=1), span=1h)",
+        "timeChart(function=window(count(), buckets=1500), span=1h)",
+        "selfJoin(field=user, where=[{a=1},{b=1}], limit=1)",
+        "selfJoin(field=user, where=[{a=1},{b=1}], limit=1000000)",
+    ] {
+        ready(query);
+    }
+}
+
+#[test]
+fn argument_limits_for_duration_precision_and_array_indices() {
+    for query in [
+        "formatDuration(field=elapsed, precision=8)",
+        r#"formatDuration(field=elapsed, precision="8")"#,
+        "concatArray(field=items, from=3, to=2)",
+    ] {
+        invalid(query, "CQL_ARGUMENT_RANGE");
+    }
+    for query in [
+        "formatDuration(field=elapsed, precision=0)",
+        "formatDuration(field=elapsed, precision=7.0)",
+        "concatArray(field=items, from=2, to=2)",
+        "concatArray(field=items, from=2)",
+        "concatArray(field=items, to=0)",
+    ] {
+        ready(query);
+    }
+}
+
+#[test]
+fn argument_limits_for_format_directive_precision() {
+    for directive in [
+        "%.20d",
+        "%.20i",
+        "%.20o",
+        "%.20x",
+        "%.20X",
+        "%.20f",
+        "%.20e",
+        "%.20E",
+        "%.20g",
+        "%.20G",
+        "%1$+030.20f",
+        "%.20hf",
+        "%1$s %<.20f",
+        "%.000000000020f",
+        "%.99999999999999999999999f",
+        "%.20b",
+        "%.20c",
+        "%.20tF",
+    ] {
+        invalid(
+            &format!("format(\"{directive}\", field=value)"),
+            "CQL_ARGUMENT_RANGE",
+        );
+    }
+    invalid(r#"format("%.20n", field=[])"#, "CQL_ARGUMENT_RANGE");
+    invalid(r#"format("%.20%", field=[])"#, "CQL_ARGUMENT_RANGE");
+    invalid("format(%.20d, field=value)", "CQL_ARGUMENT_RANGE");
+    for query in [
+        r#"format("%.19f", field=value)"#,
+        r#"format("%1$+030.19f", field=value)"#,
+        r#"format("%.00000000000000000000000000000000019f", field=value)"#,
+        r#"format("%.20s", field=value)"#,
+        r#"format("%.20hs", field=value)"#,
+        r#"format("%.99999999999999999999999s", field=value)"#,
+        r#"format("%%.20f %s", field=value)"#,
+        "format(%.19d, field=value)",
+        "format(%.20s, field=value)",
+    ] {
+        ready(query);
+    }
+}
+
+#[test]
+fn relative_time_sign_must_touch_an_unquoted_endpoint() {
+    for query in [
+        "setTimeInterval(start=- 5m)",
+        "setTimeInterval(start=-1h, end=- 5m)",
+        "setTimeInterval(start=-\t5m)",
+        "setTimeInterval(start=(- 5m))",
+        "setTimeInterval(start=-/* comment */5m)",
+        "setTimeInterval(start=- 123)",
+        "join({user=*}, field=user, start=- 5m)",
+        "join({user=*}, field=user, end=- 5m)",
+        r#"defineTable(query={user=*}, name="users", include=[user], start=- 5m) | match(file=users, field=user)"#,
+        r#"defineTable(query={user=*}, name="users", include=[user], end=- 5m) | match(file=users, field=user)"#,
+    ] {
+        invalid(query, "CQL_SYNTAX");
+    }
+    for query in [
+        "setTimeInterval(start=-5m)",
+        "setTimeInterval(start=(-5m))",
+        "setTimeInterval(start=-1h, end=-5m)",
+        "setTimeInterval(start=-123)",
+        "join({user=*}, field=user, start=-5m)",
+        "join({user=*}, field=user, end=+5m)",
+        r#"join({text="- 5m"}, field=user, start=-5m)"#,
+        "eval(n=- 5)",
+    ] {
+        ready(query);
+    }
+}
+
+#[test]
+fn relative_time_sign_in_quoted_endpoints_respects_the_function() {
+    for query in [
+        r#"setTimeInterval(start="- 5m")"#,
+        r#"setTimeInterval(start=-1h, end="-\t5m")"#,
+        r#"setTimeInterval(start=?{lookback="- 5m"})"#,
+        r#"defineTable(query={user=*},name="users",include=[user],start="- 5m") | match(file=users,field=user)"#,
+        r#"defineTable(query={user=*},name="users",include=[user],end="- 5m") | match(file=users,field=user)"#,
+    ] {
+        invalid(query, "CQL_ARGUMENT_VALUE");
+    }
+    for query in [
+        r#"setTimeInterval(start="-5m")"#,
+        r#"setTimeInterval(start="-5 m")"#,
+        r#"join({user=*},field=user,start="- 5m")"#,
+        r#"join({user=*},field=user,end="- 5m")"#,
+        r#"remoteTable(connection=example,name=users,query={user=*},include=[user],start="- 5m") | match(file=users,field=user)"#,
+        r#"readPersistedAggregation(view=example,tag=example,start="- 5m")"#,
+        r#"defineTable(query={user=*},name="users",include=[user],start="-5m") | match(file=users,field=user)"#,
+        r#"eval(text="- 5m")"#,
+    ] {
+        ready(query);
+    }
+}
+
+#[test]
+fn append_aggregation_needs_result_rows_and_a_single_aggregate_argument() {
+    for query in [
+        "appendAggregation(count())",
+        "a=1 | appendAggregation(count())",
+        "join({a=1}, field=b) | appendAggregation(count())",
+        "groupBy(a, function=appendAggregation(count()))",
+    ] {
+        invalid(query, "CQL_SEQUENCE_PLACEMENT");
+    }
+    for query in [
+        "groupBy(a) | appendAggregation(count())",
+        "count() | appendAggregation(count())",
+        "head(5) | a=1 | z:=1 | appendAggregation(count())",
+        "tail(5) | appendAggregation(count())",
+        "sort(a,limit=max) | appendAggregation(count())",
+        "table(a,limit=max) | appendAggregation(count())",
+        r#"createEvents(["one"]) | appendAggregation(count())"#,
+        r#"readFile("example.csv") | select(a) | appendAggregation(count())"#,
+        "head(5) | appendAggregation({count() | x:=1})",
+        "groupBy(a,function=[count(),sum(b)])",
+    ] {
+        ready(query);
+    }
+    invalid(
+        "head(5) | appendAggregation([count(), sum(b)])",
+        "CQL_AGGREGATE_REQUIRED",
+    );
+    ready("array:reduceColumn(times, var=x, function=[avg(x), max(x)])");
+}
+
+#[test]
+fn pretty_print_checks_the_indent_and_width_bounds() {
+    for query in [
+        "xml:prettyPrint(step=21)",
+        "xml:prettyPrint(step=-1)",
+        "xml:prettyPrint(width=0)",
+        "xml:prettyPrint(width=-1)",
+        "json:prettyPrint(step=1)",
+        "json:prettyPrint(step=-1)",
+    ] {
+        invalid(query, "CQL_ARGUMENT_RANGE");
+    }
+    for query in [
+        "xml:prettyPrint(step=0,width=1)",
+        "xml:prettyPrint(step=20)",
+        "json:prettyPrint(step=2)",
+        "json:prettyPrint(step=100)",
+    ] {
+        ready(query);
+    }
+}
+
+#[test]
+fn format_time_accepts_fields_and_numeric_literals_instead_of_computed_inputs() {
+    for value in [
+        "now()",
+        "a+1",
+        "if(a>0,then=1,else=2)",
+        "text:length(a)",
+        "-now()",
+    ] {
+        let query = format!(r#"x := formatTime("%F", field={value})"#);
+        let checked = check(&query);
+        assert_eq!(
+            checked.outcome,
+            Outcome::Unsupported,
+            "{query}: {checked:?}"
+        );
+        assert!(
+            checked
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_UNSUPPORTED_ARGUMENT_EXPRESSION"
+                    && d.message.contains("Assign")),
+            "{query}: {checked:?}"
+        );
+    }
+    for value in ["stamp", r#""a b""#, "1700000000000", "-1", "-1.25"] {
+        ready(&format!(r#"x := formatTime("%F", field={value})"#));
+    }
+    ready(r#"x := formatTime("%F")"#);
+    ready(r#"text:trim(if(a>0,then=" x ",else=" y "))"#);
+}
+
+#[test]
+fn regex_limits_and_column_widths_stay_inside_their_bounds() {
+    for query in [
+        r#"regex("(?<x>a)", limit=501)"#,
+        "parseFixedWidth(columns=[a, b], widths=[3, 0])",
+        "parseFixedWidth(columns=[a, b], widths=[3, -1])",
+    ] {
+        invalid(query, "CQL_ARGUMENT_RANGE");
+    }
+    for query in [
+        r#"regex("(?<x>a)", limit=500)"#,
+        r#"regex("(?<x>a)", limit=0)"#,
+        "parseFixedWidth(columns=[a, b], widths=[3, 1])",
+    ] {
+        ready(query);
+    }
+}
+
+#[test]
+fn parsed_columns_have_distinct_names() {
+    const REPEATED: &str = "Give each column its own name. spare appears more than once.";
+    const NONE: &str = "Name at least one column.";
+    for (query, message) in [
+        (
+            "parseCsv(field=line, columns=[spare, host, spare])",
+            REPEATED,
+        ),
+        (
+            r#"parseCsv(field=line, columns=[spare, "spare", spare])"#,
+            REPEATED,
+        ),
+        (
+            "parseFixedWidth(field=line, columns=[spare, spare], widths=[1, 2])",
+            REPEATED,
+        ),
+        ("parseCsv(field=line, columns=[])", NONE),
+        ("parseFixedWidth(field=line, columns=[], widths=[])", NONE),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        let messages: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "CQL_ARGUMENT_VALUE")
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(messages, [message], "{query}");
+    }
+    for query in [
+        "parseCsv(field=line, columns=[host, Host])",
+        "parseCsv(field=line, columns=host)",
+        "parseFixedWidth(field=line, columns=[a, b], widths=[1, 1])",
+    ] {
+        ready(query);
+    }
+}
+
+#[test]
+fn a_chart_weight_takes_one_aggregate() {
+    for query in [
+        "sankey(source=a, target=b, weight=[count()])",
+        "sankey(source=a, target=b, weight=[sum(c), count()])",
+        "worldMap(ip=address, magnitude=[count()])",
+    ] {
+        invalid(query, "CQL_AGGREGATE_REQUIRED");
+    }
+    for query in [
+        "sankey(source=a, target=b, weight=count())",
+        "sankey(source=a, target=b, weight={sum(c)})",
+        "worldMap(ip=address, magnitude=count())",
+    ] {
+        ready(query);
     }
 }

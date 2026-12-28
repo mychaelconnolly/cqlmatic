@@ -77,7 +77,7 @@ fn argument_types_and_context_do_not_silently_widen() {
         "collect(fields=user,limit=10)",
         "select(user)",
         "top(user,max=user,limit=5,error=5,rest=\"true\")",
-        r#"formatted:=formatTime("%F",field=epoch+1,unit=milliseconds,timezone=UTC)"#,
+        r#"adjusted:=epoch+1 | formatted:=formatTime("%F",field=adjusted,unit=milliseconds,timezone=UTC)"#,
         r#"formatTime("%F",as=formatted,unit=auto,locale=en_US)"#,
         "round(user,how=ceil,as=rounded)",
         "sort(user,limit=max,type=hex)",

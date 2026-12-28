@@ -1,0 +1,11 @@
+- Report named captures in negated regex literals as errors. These filters previously passed the check even though events that pass them have no match to capture.
+- Report invalid numeric spans, bucket counts, join limits, reversed array indices, and format precision values that previously passed the check.
+- Report a separated minus sign in time interval endpoints that previously passed the check. Write a relative time as `-5m`, with the minus sign next to the number.
+- Require quotes around bare function argument values with colons, such as `"10.0.0.1:443"`. Show the full quoted value for timestamps.
+- Report `appendAggregation()` without preceding result rows, and a list of aggregates in `appendAggregation()`, in the weight of `sankey()` and in the magnitude of `worldMap()`, which take one.
+- Report an index behind the closing quote of a field name, a doubled negation of a filter function and a list inside a list of aggregates. Write `"user roles[0]"="admin"`, with the index inside the quotes.
+- Read `%` as a letter of unquoted names, so that `cpu%used=5` passes. Warn that a remainder without spaces, such as `bytes%1024`, is one field name. Write `bytes % 1024`.
+- Report a date or epoch seconds as a time interval endpoint, and a date compared with `@timestamp`. The message gives the epoch milliseconds to write.
+- Report a repeated or missing column name in `parseCsv()` and `parseFixedWidth()`.
+- Report a `regex()` limit above 500, a `parseFixedWidth()` column width below 1 and a number in place of a `cidr()` subnet.
+- Check pretty-print indentation and width. For computed timestamps, explain how to assign the value before passing its field to `formatTime()`.
