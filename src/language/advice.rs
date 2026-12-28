@@ -6,7 +6,7 @@ use super::{
     ast::*,
     parser::{
         self, AGGREGATE_ALIAS_LIST, BRACKETS, COLON_CALL, EMPTY_STAGE, Failure, NO_NAME, NO_VALUE,
-        OPEN_REGEX, PAREN_FILTER_CALL, REGEX_LINES, Stop, UNREAD,
+        OPEN_REGEX, PAREN_FILTER_CALL, Stop, UNREAD,
     },
     plan,
 };
@@ -211,7 +211,7 @@ pub(super) fn explain(input: &str, stop: &Stop) -> Option<Failure> {
             .or_else(|| reader.array_element())
             .or_else(|| reader.value_list()),
         PAREN_FILTER_CALL => reader.parenthesized_call(),
-        OPEN_REGEX | REGEX_LINES => reader.quoted_regex().or_else(|| reader.slash()),
+        OPEN_REGEX => reader.quoted_regex().or_else(|| reader.slash()),
         NO_NAME => reader.regex_argument(),
         message if matches!(message, UNREAD | NO_VALUE) || message.starts_with("Expected '") => {
             reader

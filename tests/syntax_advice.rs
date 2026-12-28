@@ -1029,7 +1029,7 @@ fn text_that_could_mean_something_else_gets_no_advice() {
         (
             "user=/a|\nb/",
             Outcome::Invalid,
-            "A regex literal cannot span lines.",
+            "A regex literal ends at the line break. Write \\n in the pattern to match a line break.",
         ),
         (
             "groupBy(user) | count() / sum(bytes) > 5",
