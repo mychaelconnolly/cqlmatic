@@ -113,6 +113,27 @@ fn join_without_max_warns_before_a_comparison_of_a_joined_value() {
             "seen_at",
         ),
         (") | kind=alert | test(alert_at > login_at)", "alert_at"),
+        (") | head(5) | test(alert_at > login_at)", "alert_at"),
+        (
+            ") | in(kind, values=[alert]) | test(alert_at > login_at)",
+            "alert_at",
+        ),
+        (
+            ") | case { kind=vpn | note := 1; * } | test(alert_at > login_at)",
+            "alert_at",
+        ),
+        (
+            ") | kind match { vpn => note := 1; * => * } | test(alert_at > login_at)",
+            "alert_at",
+        ),
+        (
+            ") | match(file=\"hosts.csv\", field=host, include=[site]) | test(alert_at > login_at)",
+            "alert_at",
+        ),
+        (
+            ") | parseJson(message, prefix=\"message.\") | test(alert_at > login_at)",
+            "alert_at",
+        ),
     ] {
         let query = format!("{JOIN}{rest}");
         assert_eq!(
@@ -137,15 +158,14 @@ fn join_with_max_or_without_a_comparison_of_a_joined_value_is_quiet() {
         ") | lower(user, as=alert_at) | test(alert_at > login_at)",
         ") | alert_at := lower(user) | test(alert_at > login_at)",
         ") | parseJson(field=message) | test(alert_at > login_at)",
-        ") | head(5) | test(alert_at > login_at)",
         ") | message=/(?<alert_at>[0-9]+)/ | test(alert_at > login_at)",
         // Renaming or overwriting an included field ends tracking for that field.
         ") | rename(alert_at, as=seen_at) | test(seen_at > login_at)",
         ") | seen_at := rename(\"alert_at\") | test(seen_at > login_at)",
         ") | rename(alert_at, as=seen) | groupBy([user], function=count(as=seen), limit=max) | seen > 1",
         ") | groupBy([user], function=max(alert_at, as=alert_at), limit=max) | alert_at > 0",
-        ") | case { kind=vpn | note := 1; * } | test(alert_at > login_at)",
-        ") | kind match { vpn => note := 1; * => * } | test(alert_at > login_at)",
+        ") | case { kind=vpn | alert_at := login_at; * } | test(alert_at > login_at)",
+        ") | match(file=\"seen.csv\", field=user, include=[alert_at]) | test(alert_at > login_at)",
     ] {
         let query = format!("{JOIN}{rest}");
         assert!(

@@ -188,16 +188,6 @@ fn same_field(alternatives: &[Filter]) -> bool {
 }
 
 impl<'a> Check<'a> {
-    fn forget_lookup_outputs(&mut self, step: &Step) {
-        if let Some(outputs) = crate::catalog::expression_lookup_outputs(step) {
-            for field in outputs {
-                self.facts.remove(field.as_str());
-            }
-        } else {
-            self.facts.clear();
-        }
-    }
-
     fn alternatives(
         &mut self,
         terms: &'a [Filter],
@@ -384,20 +374,15 @@ pub(super) fn advise(
                 check.filter(filter, true);
                 require(filter, &mut check.facts);
             }
-            Step::Filter(filter) => {
-                check.filter(filter, false);
-                check.facts.clear();
+            _ => {
+                if let Step::Filter(filter) = step {
+                    check.filter(filter, false);
+                }
+                // A parameter can name a field that the step writes.
+                let known =
+                    matches!(step, Step::Assign { .. }) || !super::has_position(parameters, range);
+                (check.facts).retain(|field, _| known && validate::leaves_value(step, field));
             }
-            Step::Assign { field, value } if !matches!(value, Value::Call(_)) => {
-                check.forget_lookup_outputs(step);
-                check.facts.remove(field.as_str());
-            }
-            Step::Call(call)
-                if !super::has_position(parameters, range) && validate::keeps_fields(call) =>
-            {
-                check.forget_lookup_outputs(step);
-            }
-            _ => check.facts.clear(),
         }
         advisories.extend(check.advisories.drain(..).map(|advice| (index, advice)));
     }

@@ -1860,16 +1860,11 @@ impl<'a> UnusedOutput<'a> {
     }
 
     pub(super) fn observe(&mut self, reads: &BTreeSet<String>, opaque: bool, step: &Step) -> bool {
-        if opaque
-            || reads.contains(&self.output)
-            || matches!(step, Step::Assign { field, .. } if field == &self.output)
-            || matches!(step, Step::Call(call) if catalog::output_writes(call)
-                .is_some_and(|writes| writes.fields.contains(&self.output)))
-        {
+        if opaque || reads.contains(&self.output) || overwrites(step, &self.output) {
             return false;
         }
         self.read_input |= reads.contains(self.input) && uses_letter_case(step, self.input);
-        self.read_input || !overwrites_lower_input(step, self.input)
+        self.read_input || !overwrites(step, self.input)
     }
 
     pub(super) fn report(

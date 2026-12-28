@@ -340,10 +340,28 @@ impl OutputAdvice {
         !self.split.is_empty() || !self.fixed.is_empty() || !self.json.is_empty()
     }
 
+    fn outputs(&self) -> impl Iterator<Item = &str> {
+        (self.split.iter().chain(&self.json).chain(self.fixed.keys())).map(String::as_str)
+    }
+
+    fn is_about(&self, name: &str) -> bool {
+        use crate::app::field_change_covers as covers;
+        (self.outputs()).any(|output| covers(output, name) || covers(name, output))
+    }
+
     pub(in crate::language) fn remember(&mut self, names: &BTreeSet<String>) {
         if self.active() {
             self.existing.extend(names.iter().cloned());
         }
+    }
+
+    /// Keeps what is known after every branch.
+    pub(in crate::language) fn merge(&mut self, branch: &Self) {
+        self.split.retain(|name| branch.split.contains(name));
+        self.fixed
+            .retain(|prefix, functions| branch.fixed.get(prefix) == Some(functions));
+        self.json.retain(|prefix| branch.json.contains(prefix));
+        self.existing.extend(branch.existing.iter().cloned());
     }
 
     pub(in crate::language) fn advance(
@@ -373,7 +391,14 @@ impl OutputAdvice {
             catalog::Effect::Source | catalog::Effect::Correlation
         ) || spec.effect == catalog::Effect::Aggregate
             && !catalog::aggregate_outputs(call).is_some_and(|(_, retains)| retains)
-            || matches!(spec.name, "select" | "array:drop" | "join" | "match")
+            || matches!(spec.name, "select" | "array:drop")
+            || matches!(spec.name, "join" | "match")
+                && !args
+                    .get("include")
+                    .and_then(|include| catalog::static_field_list(include))
+                    .is_some_and(|names| {
+                        !names.iter().any(|name| *name == "*" || self.is_about(name))
+                    })
         {
             *self = Self::default();
             return;
@@ -401,7 +426,13 @@ impl OutputAdvice {
         let Some(writes) = catalog::output_writes(call) else {
             return;
         };
-        if writes.dynamic_prefix.is_some() || spec.name == "rename" {
+        let moves_output = spec.name == "rename"
+            && (catalog::rename_bindings(args).iter())
+                .any(|(old, new)| self.is_about(old) || self.is_about(new));
+        let writes_output = (writes.dynamic_prefix.as_deref()).is_some_and(|prefix| {
+            (self.outputs()).any(|name| name.starts_with(prefix) || prefix.starts_with(name))
+        });
+        if writes_output || moves_output {
             *self = Self::default();
         }
         self.remember(&writes.fields);

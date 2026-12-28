@@ -738,6 +738,9 @@ struct PipelineState {
     held: BTreeSet<String>,
     /// How many events can arrive at most.
     rows: Option<u64>,
+    /// Fields that the steps of a branch read, and whether one can read others too.
+    branch_reads: BTreeSet<String>,
+    opaque_reads: bool,
 }
 impl PipelineState {
     /// Whether open rows still have event time. Rows of a file need a written value or a filter
@@ -800,9 +803,9 @@ impl PipelineState {
                 merged.projected = None;
             }
             merged.present.retain(|f| branch.present.contains(f));
-            if merged.output_advice != branch.output_advice {
-                merged.output_advice = silent_arguments::OutputAdvice::default();
-            }
+            merged.output_advice.merge(&branch.output_advice);
+            (merged.branch_reads).extend(branch.branch_reads.iter().cloned());
+            merged.opaque_reads |= branch.opaque_reads;
         }
         let candidate_removed: BTreeSet<_> = branches
             .iter()
@@ -1629,6 +1632,7 @@ impl Checker<'_> {
             context
         };
         let enclosing_branch = std::mem::replace(&mut self.in_branch, true);
+        let opaque_reads = self.opaque_reads;
         let mut outcomes = Vec::new();
         for (pipeline, guaranteed) in branches {
             for original_step in &pipeline.steps {
@@ -1651,6 +1655,7 @@ impl Checker<'_> {
         }
         self.in_branch = enclosing_branch;
         let mut merged = PipelineState::merge(&outcomes);
+        self.opaque_reads = opaque_reads || merged.opaque_reads;
         merged.silent.merge_branch_truths(
             outcomes.iter().map(|branch| &branch.silent),
             &incoming.silent,
@@ -1751,6 +1756,8 @@ impl Checker<'_> {
             output_advice: _,
             mut held,
             rows,
+            mut branch_reads,
+            opaque_reads: mut opaque_branch,
         } = state.clone();
         // Inside the loop `fields` has those of one step, `earlier` has the others.
         let mut earlier = std::mem::take(&mut self.fields);
@@ -2000,15 +2007,10 @@ impl Checker<'_> {
                     }
                     self.check_inequality_disjunctions(f, false);
                 }
-                Step::Assign { field, value } if !matches!(value, Value::Call(_)) => {
-                    filter_facts.remove(field.as_str());
-                }
-                Step::Call(call) if keeps_fields(call) => {}
-                Step::Filter(Filter::Not(f)) if matches!(f.as_ref(), Filter::Call(call) if keeps_fields(call)) =>
-                    {}
-                _ => filter_facts.clear(),
+                step => filter_facts.retain(|field, _| leaves_value(step, field)),
             }
             self.texts_never_written(&p.steps[..index], step, &quoted_comparisons);
+            let mut step_reads = BTreeSet::new();
             match step {
                 Step::Filter(f) => {
                     self.silent_filter_numbers(f, &|name| present.contains(name));
@@ -2295,6 +2297,7 @@ impl Checker<'_> {
                     self.times = merged.times;
                     self.silent = merged.silent;
                     self.output_advice = merged.output_advice;
+                    step_reads = merged.branch_reads;
                 }
                 Step::Match { field, arms } => {
                     // The parser has already reported an unquoted `true` in front of other arms.
@@ -2404,6 +2407,7 @@ impl Checker<'_> {
                     self.times = merged.times;
                     self.silent = merged.silent;
                     self.output_advice = merged.output_advice;
+                    step_reads = merged.branch_reads;
                 }
                 Step::Link { field, target } => {
                     self.field(field);
@@ -3325,7 +3329,10 @@ impl Checker<'_> {
                             .as_ref()
                             .is_some_and(|fields| !projection_has(fields, name))
                 });
-            unused.retain_mut(|output| output.observe(&self.reads, self.opaque_reads, step));
+            step_reads.extend(self.reads.iter().cloned());
+            unused.retain_mut(|output| output.observe(&step_reads, self.opaque_reads, step));
+            branch_reads.append(&mut step_reads);
+            opaque_branch |= self.opaque_reads;
             implicit_time &= projected
                 .as_ref()
                 .is_some_and(|fields| fields.contains(catalog::SELECT_IMPLICIT_TIMESTAMP));
@@ -3399,6 +3406,8 @@ impl Checker<'_> {
             output_advice,
             held,
             rows,
+            branch_reads,
+            opaque_reads: opaque_branch,
         };
         self.fields.append(&mut earlier);
     }
@@ -7309,7 +7318,10 @@ impl Checker<'_> {
             && args
                 .get("begin")
                 .is_none_or(|begin| long_literal(begin) == Some(0))
-            && !self.query.contains("length(")
+            // A query that measures this text treats the short ones itself.
+            && !self.query.split("length(").skip(1).any(|rest| {
+                rest.split(')').next().is_some_and(|args| args.contains(input.as_str()))
+            })
         {
             self.emit(
                 "CQL_SUBSTRING_LENGTH",
@@ -9013,10 +9025,25 @@ fn projection_has(fields: &BTreeSet<String>, field: &str) -> bool {
         .any(|name| catalog::projection_matches(name, field))
 }
 
+/// Whether `step`, or a step of its branches, treats `field` by the case of its letters.
 fn uses_letter_case(step: &Step, field: &str) -> bool {
-    match step {
+    match step.semantic().as_ref() {
         Step::Filter(filter) => filter_uses_letter_case(filter, field),
         Step::Call(call) => call_uses_letter_case(call, field),
+        Step::Match { field: head, arms }
+            if head == field && arms.iter().any(|(arm, _)| pattern_uses_letter_case(arm)) =>
+        {
+            true
+        }
+        _ => (step_branches(step).flat_map(|branch| &branch.steps))
+            .any(|step| uses_letter_case(step, field)),
+    }
+}
+
+fn pattern_uses_letter_case(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Regex { flags, .. } => !flags.contains('i'),
+        Pattern::Text(text) => text.chars().any(char::is_alphabetic),
         _ => false,
     }
 }
@@ -9025,13 +9052,7 @@ fn filter_uses_letter_case(filter: &Filter, input: &str) -> bool {
     match filter {
         Filter::Compare {
             field, op, value, ..
-        } if field == input => match value {
-            Pattern::Regex { flags, .. } => !flags.contains('i'),
-            Pattern::Text(text) => {
-                matches!(op.as_str(), "=" | "!=") && text.chars().any(char::is_alphabetic)
-            }
-            _ => false,
-        },
+        } if field == input => matches!(op.as_str(), "=" | "!=") && pattern_uses_letter_case(value),
         Filter::And(filters) | Filter::Or(filters) => {
             filters.iter().any(|f| filter_uses_letter_case(f, input))
         }
@@ -9129,13 +9150,15 @@ fn compares_text_in_test(value: &Value, input: &str) -> bool {
         && (compares(left, right) || compares(right, left))
 }
 
-fn overwrites_lower_input(step: &Step, input: &str) -> bool {
-    match step {
-        Step::Assign { field, .. } => field == input,
+/// Whether `step`, or a step of its branches, computes a new value for `field`.
+fn overwrites(step: &Step, field: &str) -> bool {
+    match step.semantic().as_ref() {
+        Step::Assign { field: output, .. } => output == field,
         Step::Call(call) => {
-            catalog::output_writes(call).is_some_and(|writes| writes.fields.contains(input))
+            catalog::output_writes(call).is_some_and(|writes| writes.fields.contains(field))
         }
-        _ => false,
+        _ => (step_branches(step).flat_map(|branch| &branch.steps))
+            .any(|step| overwrites(step, field)),
     }
 }
 
@@ -9175,27 +9198,113 @@ fn passed_on(call: &Call) -> BTreeSet<String> {
     fields
 }
 
+/// Whether every event that passes `step` keeps its value of `field`, also inside a branch.
+pub(super) fn leaves_value(step: &Step, field: &str) -> bool {
+    use crate::app::field_change_covers as written;
+    fn pattern_leaves(pattern: &Pattern, field: &str) -> bool {
+        match pattern {
+            Pattern::Regex { pattern, .. } => !regex_captures(pattern).contains(field),
+            Pattern::Predicate {
+                call,
+                negated: false,
+            } => call_leaves(call, field),
+            _ => true,
+        }
+    }
+    fn filter_leaves(filter: &Filter, field: &str) -> bool {
+        match filter {
+            Filter::Compare { op, value, .. } => op == "!=" || pattern_leaves(value, field),
+            Filter::Text(pattern) => pattern_leaves(pattern, field),
+            Filter::Call(call) => call_leaves(call, field),
+            Filter::And(filters) | Filter::Or(filters) => {
+                filters.iter().all(|filter| filter_leaves(filter, field))
+            }
+            _ => true,
+        }
+    }
+    fn call_leaves(call: &Call, field: &str) -> bool {
+        let Some(resolved) = catalog::resolve(call) else {
+            return false;
+        };
+        let args = &resolved.arguments;
+        let effect = resolved.function.resolved_effect(args);
+        // A parameter can name a field that the step writes.
+        if (effect != Effect::Filter || resolved.function.name == "regex")
+            && call.args.iter().any(|arg| has_parameter(&arg.value))
+        {
+            return false;
+        }
+        let written = |name: &str| written(name, field);
+        match resolved.function.name {
+            "head" | "tail" | "sort" => true,
+            "drop" => catalog::Drops::new(args).takes(field) == Some(false),
+            "select" => (args.get("fields"))
+                .and_then(|fields| catalog::static_field_list(fields))
+                .is_some_and(|names| {
+                    names
+                        .iter()
+                        .any(|name| catalog::projection_matches(name, field))
+                }),
+            "rename" => !(catalog::rename_bindings(args).iter())
+                .any(|(old, new)| written(old) || written(new)),
+            "join" | "match" => match args.get("include") {
+                Some(include) => catalog::static_field_list(include)
+                    .is_some_and(|names| !names.iter().any(|name| *name == "*" || written(name))),
+                None => resolved.function.name == "join",
+            },
+            _ => match effect {
+                Effect::Filter | Effect::Transform => {
+                    catalog::output_writes(call).is_some_and(|writes| {
+                        !(writes.dynamic_prefix).is_some_and(|prefix| field.starts_with(&prefix))
+                            && !writes.fields.iter().any(|name| written(name))
+                    })
+                }
+                Effect::Aggregate => passed_on(call).contains(field),
+                Effect::Definition => true,
+                _ => false,
+            },
+        }
+    }
+    let step = step.semantic();
+    let by_lookup = catalog::expression_lookup_outputs(&step);
+    if by_lookup.is_none_or(|names| (names.iter()).any(|name| written(name, field))) {
+        return false;
+    }
+    match step.as_ref() {
+        Step::Filter(filter) => filter_leaves(filter, field),
+        Step::Assign {
+            field: output,
+            value,
+        } => {
+            !written(output, field)
+                && catalog::assigned_aggregate(value).is_none()
+                && catalog::aliased_call(output, value).is_none_or(|call| call_leaves(&call, field))
+        }
+        Step::Call(call) => call_leaves(call, field),
+        // The guard of a `match` arm cannot write a field.
+        Step::Case(_) | Step::Match { .. } => (step_branches(&step))
+            .flat_map(|branch| &branch.steps)
+            .all(|step| leaves_value(step, field)),
+        Step::Link { .. } => false,
+    }
+}
+
+/// The branches of a `case` or `match`.
+fn step_branches(step: &Step) -> impl Iterator<Item = &Pipeline> {
+    let (branches, arms): (&[Pipeline], &[(Pattern, Pipeline)]) = match step {
+        Step::Case(branches) => (branches, &[]),
+        Step::Match { arms, .. } => (&[], arms),
+        _ => (&[], &[]),
+    };
+    branches.iter().chain(arms.iter().map(|(_, arm)| arm))
+}
+
 impl WrittenTexts {
     /// What the last of `steps` that writes `field` can write into it.
     fn before(steps: &[Step], field: &str) -> Option<Self> {
         for step in steps.iter().rev() {
             let written = Self::of(step, field);
-            let keeps = match step {
-                Step::Filter(filter) => !filter_sets_fields(filter),
-                Step::Assign { field: output, .. } => output != field,
-                Step::Call(call) => match catalog::function(&call.name).map(|f| f.effect) {
-                    Some(Effect::Filter | Effect::Transform) => catalog::output_writes(call)
-                        .is_some_and(|writes| {
-                            writes.dynamic_prefix.is_none()
-                                && !writes.fields.contains(field)
-                                && !writes.required.contains(field)
-                        }),
-                    Some(Effect::Aggregate) => passed_on(call).contains(field),
-                    _ => false,
-                },
-                _ => false,
-            };
-            if written.is_some() || !keeps {
+            if written.is_some() || !leaves_value(step, field) {
                 return written;
             }
         }
@@ -10655,15 +10764,15 @@ fn display_only(step: &Step) -> bool {
         Step::Call(call) if is_call(step, &["sort", "table"]) => {
             row_cap(call, Some(DEFAULT_ROW_LIMIT)).is_some_and(|rows| rows <= DEFAULT_ROW_LIMIT)
         }
-        Step::Call(call) => row_preserving_transform(call),
-        Step::Assign { field, value } => {
-            catalog::assigned_aggregate(value).is_none()
-                && catalog::aliased_call(field, value)
-                    .is_none_or(|call| row_preserving_transform(&call))
-        }
-        Step::Link { .. } => true,
-        _ => false,
+        Step::Case(_) | Step::Match { .. } => retains_rows(step) && adds_no_rows(step),
+        _ => retains_rows(step),
     }
+}
+
+/// Whether one row in gives at most one row out.
+fn adds_no_rows(step: &Step) -> bool {
+    let rows = pipeline_row_effect(std::slice::from_ref(step), Some(1)).bound;
+    rows.is_some_and(|rows| rows <= 1)
 }
 
 fn fan_out(state: RowEffect, factor: Option<&Value>) -> RowEffect {
@@ -11062,78 +11171,12 @@ fn chronological_sort(steps: &[Step], sort: usize, cap: usize, direction: &str) 
             .iter()
             .chain(&steps[sort + 1..cap])
             .all(|step| {
-                let keeps_time = match step {
-                    Step::Filter(filter) => filter_keeps_time(filter),
-                    Step::Assign { field, value } => {
-                        matches!(
-                            value,
-                            Value::String(_) | Value::Word(_) | Value::Number(_) | Value::Bool(_)
-                        ) || catalog::aliased_call(field, value)
-                            .is_some_and(|call| call_keeps_time(&call))
-                    }
-                    Step::Call(call) => {
-                        catalog::function(&call.name).is_some_and(|spec| {
-                            spec.effect == Effect::Definition
-                                || matches!(
-                                    spec.name,
-                                    "sort"
-                                        | "table"
-                                        | "head"
-                                        | "tail"
-                                        | "select"
-                                        | "drop"
-                                        | "rename"
-                                )
-                        }) || call_keeps_time(call)
-                    }
-                    _ => false,
-                };
-                keeps_time
-                    && catalog::expression_lookup_outputs(step)
-                        .is_some_and(|fields| !fields.contains("@timestamp"))
-            })
-}
-
-fn filter_keeps_time(filter: &Filter) -> bool {
-    match filter {
-        Filter::Compare {
-            value: Pattern::Predicate { .. },
-            ..
-        } => false,
-        Filter::Compare {
-            op,
-            value: Pattern::Regex { pattern, .. },
-            ..
-        } if op == "=" => !regex_captures(pattern).contains("@timestamp"),
-        Filter::Text(Pattern::Regex { pattern, .. }) => {
-            !regex_captures(pattern).contains("@timestamp")
-        }
-        Filter::Call(call) => call_keeps_time(call),
-        Filter::And(filters) | Filter::Or(filters) => filters.iter().all(filter_keeps_time),
-        Filter::Not(filter) => filter_keeps_time(filter),
-        other => !filter_sets_fields(other),
-    }
-}
-
-fn call_keeps_time(call: &Call) -> bool {
-    let Some(resolved) = catalog::resolve(call) else {
-        return false;
-    };
-    if resolved.function.name == "regex" {
-        return resolved
-            .arguments
-            .get("regex")
-            .filter(|value| !has_parameter(value))
-            .and_then(|value| value.text())
-            .is_some_and(|pattern| !regex_captures(pattern).contains("@timestamp"));
-    }
-    keeps_fields(call)
-        || resolved.function.effect == Effect::Transform
-            && call.args.iter().all(|arg| !has_parameter(&arg.value))
-            && catalog::output_writes(call).is_some_and(|writes| {
-                writes.dynamic_prefix.is_none()
-                    && !writes.fields.is_empty()
-                    && !writes.fields.contains("@timestamp")
+                is_call(
+                    step,
+                    &["sort", "table", "head", "tail", "select", "drop", "rename"],
+                ) || !may_aggregate(step)
+                    && !is_call(step, &["join"])
+                    && leaves_value(step, "@timestamp")
             })
 }
 
@@ -11714,7 +11757,11 @@ fn row_preserving_transform(call: &Call) -> bool {
 }
 
 pub(crate) fn retains_every_row(p: &Pipeline) -> bool {
-    p.steps.iter().all(|step| match step.semantic().as_ref() {
+    p.steps.iter().all(retains_rows)
+}
+
+fn retains_rows(step: &Step) -> bool {
+    match step.semantic().as_ref() {
         Step::Filter(Filter::Text(Pattern::Any) | Filter::Bool(true)) => true,
         Step::Filter(_) => false,
         Step::Call(call) => row_preserving_transform(call),
@@ -11728,7 +11775,7 @@ pub(crate) fn retains_every_row(p: &Pipeline) -> bool {
         Step::Match { arms, .. } => {
             arms.iter().any(catch_all_arm) && arms.iter().all(|(_, arm)| retains_every_row(arm))
         }
-    })
+    }
 }
 
 /// Unlike a branch of `case`, an arm of `match` takes an event for good, also when its steps drop it.
@@ -11773,17 +11820,11 @@ fn source_dispatch(pipeline: &Pipeline) -> bool {
 }
 
 fn uses_series_rows(step: &Step) -> bool {
-    match step.semantic().as_ref() {
-        Step::Filter(Filter::Text(Pattern::Any) | Filter::Bool(true)) => false,
+    match step {
         Step::Call(call) if is_call(step, &["sort", "table"]) => {
             catalog::resolve(call).is_some_and(|resolved| resolved.arguments.contains_key("limit"))
         }
-        Step::Call(call) => !row_preserving_transform(call),
-        Step::Assign { .. } | Step::Link { .. } => !display_only(step),
-        Step::Case(branches) => branches
-            .iter()
-            .any(|branch| branch.steps.iter().any(uses_series_rows)),
-        Step::Filter(_) | Step::Match { .. } => true,
+        _ => !display_only(step),
     }
 }
 
@@ -11813,13 +11854,7 @@ fn literal_text_outputs<'a>(steps: &'a [Step], field: &str) -> Option<BTreeSet<&
                 };
                 return Some(BTreeSet::from([text.as_str()]));
             }
-            Step::Assign { value, .. }
-                if !matches!(value, Value::Call(_))
-                    && catalog::expression_lookup_outputs(step)
-                        .is_some_and(|outputs| !outputs.contains(field)) => {}
-            Step::Filter(filter)
-                if filter.negated_transform().is_none() && !filter_sets_fields(filter) => {}
-            Step::Call(_) if is_call(step, &["sort", "head", "tail"]) => {}
+            _ if leaves_value(step, field) => {}
             Step::Case(branches) => {
                 let mut values = BTreeSet::new();
                 for branch in branches {
@@ -13205,23 +13240,31 @@ fn compared_fields<'a>(filter: &'a Filter, fields: &mut Vec<&'a str>) -> bool {
     }
 }
 
-/// The last step that writes fields or adds rows. The steps behind it only filter, order or cap.
-fn closing_step(pipeline: &Pipeline) -> Option<&Step> {
-    pipeline
-        .steps
-        .iter()
-        .rev()
-        .find(|step| match step.semantic().as_ref() {
-            Step::Filter(filter) => repeating_regex_filter(filter) || filter_sets_fields(filter),
-            Step::Call(call) => {
-                !is_call(step, &["select", "head", "tail", "sort", "table"])
-                    && (!keeps_fields(call)
-                        || call.name.eq_ignore_ascii_case("regex")
-                            && catalog::resolve(call)
-                                .is_some_and(|r| regex_may_repeat(&r.arguments)))
+/// The last step that can add rows or change one of `keys`, with the names of the keys there. The
+/// steps behind it filter, order, cap or rename, or write other fields.
+fn closing_step(pipeline: &Pipeline, keys: &BTreeSet<String>) -> Option<(usize, BTreeSet<String>)> {
+    let mut keys = keys.clone();
+    for (index, step) in pipeline.steps.iter().enumerate().rev() {
+        if let Step::Call(call) = step
+            && let Some(resolved) = catalog::resolve(call).filter(|r| r.function.name == "rename")
+        {
+            for (old, new) in catalog::rename_bindings(&resolved.arguments)
+                .into_iter()
+                .rev()
+            {
+                if keys.remove(new) {
+                    keys.insert(old.into());
+                }
             }
-            _ => true,
-        })
+        } else if !is_call(step, &["select", "head", "tail", "sort", "table"])
+            && !(passes_rows_through(step)
+                && adds_no_rows(step)
+                && keys.iter().all(|key| leaves_value(step, key)))
+        {
+            return Some((index, keys));
+        }
+    }
+    None
 }
 
 /// Outputs of a closing `groupBy()` that are equal in every row of one key. A nested `groupBy()`
@@ -13258,12 +13301,16 @@ fn repeated_outputs(pipeline: &Pipeline, keys: &BTreeSet<String>) -> BTreeSet<St
         }
     }
     let mut outputs = BTreeSet::new();
-    if let Some(Step::Call(call)) = closing_step(pipeline)
+    if let Some((index, keys)) = closing_step(pipeline, keys)
+        && let Step::Call(call) = &pipeline.steps[index]
         && let Some(ambiguous) = catalog::grouped_overwrites(call)
         && catalog::aggregate_outputs(call).is_some_and(|(all, _)| keys.is_subset(&all))
     {
-        collect(call, keys, &mut outputs);
-        outputs.retain(|output| !ambiguous.contains(output));
+        collect(call, &keys, &mut outputs);
+        outputs.retain(|output| {
+            !ambiguous.contains(output)
+                && (pipeline.steps[index + 1..].iter()).all(|step| leaves_value(step, output))
+        });
     }
     outputs
 }
@@ -13279,21 +13326,30 @@ fn subquery_one_row_per_key(pipeline: &Pipeline, keys: &BTreeSet<String>) -> boo
             _ => BTreeSet::new(),
         }
     }
-    bounded_single(pipeline, false)
-        || matches!(closing_step(pipeline), Some(Step::Call(call)) if catalog::resolve(call).is_some_and(|resolved| {
-            let groups = resolved.arguments.get("field").map(|f| catalog::fields(f));
-            resolved.function.name == "groupBy"
-                && groups.as_ref().is_some_and(|groups| {
-                    let rest = keys - groups;
-                    groups.is_subset(keys)
-                        && catalog::grouped_overwrites(call)
-                            .is_some_and(|outputs| outputs.is_disjoint(groups))
-                        && match resolved.arguments.get("function") {
-                            None => rest.is_empty(),
-                            Some(f) => single_aggregate(f) && rest.is_subset(&included(f)),
-                        }
-                })
-        }))
+    let rows = pipeline_row_effect(&pipeline.steps, None).bound;
+    if bounded_single(pipeline, false) || rows.is_some_and(|rows| rows <= 1) {
+        return true;
+    }
+    let Some((index, keys)) = closing_step(pipeline, keys) else {
+        return false;
+    };
+    let Step::Call(call) = &pipeline.steps[index] else {
+        return false;
+    };
+    catalog::resolve(call).is_some_and(|resolved| {
+        let groups = resolved.arguments.get("field").map(|f| catalog::fields(f));
+        resolved.function.name == "groupBy"
+            && groups.as_ref().is_some_and(|groups| {
+                let rest = &keys - groups;
+                groups.is_subset(&keys)
+                    && catalog::grouped_overwrites(call)
+                        .is_some_and(|outputs| outputs.is_disjoint(groups))
+                    && match resolved.arguments.get("function") {
+                        None => rest.is_empty(),
+                        Some(f) => single_aggregate(f) && rest.is_subset(&included(f)),
+                    }
+            })
+    })
 }
 
 fn ordered_comparison_after(mut joined: BTreeSet<String>, steps: &[Step]) -> Option<String> {
@@ -13449,42 +13505,56 @@ fn ordered_comparison_after(mut joined: BTreeSet<String>, steps: &[Step]) -> Opt
         }
         Some(())
     }
-    if joined.is_empty() {
-        return None;
-    }
-    for step in steps {
-        let compared = match step {
-            Step::Filter(filter) => filtered(filter, &joined),
-            Step::Call(call) => tested(call, &joined),
-            _ => None,
-        };
-        if let Some(field) = compared {
-            return Some(field.clone());
-        }
-        match step {
-            Step::Filter(filter) => {
-                for pattern in positive_regexes(filter) {
-                    for capture in regex_guaranteed_captures(pattern) {
-                        joined.remove(&capture);
+    /// The first comparison of a joined field in `steps`. `joined` ends with the fields that
+    /// still hold a joined value after them.
+    fn follow(steps: &[Step], joined: &mut BTreeSet<String>) -> Option<String> {
+        for step in steps {
+            let compared = match step {
+                Step::Filter(filter) => filtered(filter, joined),
+                Step::Call(call) => tested(call, joined),
+                _ => None,
+            };
+            if let Some(field) = compared {
+                return Some(field.clone());
+            }
+            let followed = match step {
+                Step::Filter(filter) => {
+                    for pattern in positive_regexes(filter) {
+                        for capture in regex_guaranteed_captures(pattern) {
+                            joined.remove(&capture);
+                        }
                     }
+                    Some(())
                 }
-            }
-            Step::Call(call) if call.name.eq_ignore_ascii_case("test") => {}
-            Step::Assign { field, value } => {
-                if matches!(value, Value::Call(_)) {
-                    transform(&catalog::aliased_call(field, value)?, &mut joined)?;
-                } else {
-                    assign(field, value, &mut joined);
+                Step::Call(call) if call.name.eq_ignore_ascii_case("test") => Some(()),
+                Step::Assign { field, value } if matches!(value, Value::Call(_)) => {
+                    catalog::aliased_call(field, value).and_then(|call| transform(&call, joined))
                 }
+                Step::Assign { field, value } => {
+                    assign(field, value, joined);
+                    Some(())
+                }
+                Step::Call(call) => transform(call, joined),
+                Step::Case(_) | Step::Match { .. } => {
+                    let incoming = joined.clone();
+                    for branch in step_branches(step) {
+                        let mut left = incoming.clone();
+                        if let Some(field) = follow(&branch.steps, &mut left) {
+                            return Some(field);
+                        }
+                        joined.retain(|field| left.contains(field));
+                    }
+                    Some(())
+                }
+                Step::Link { .. } => None,
+            };
+            if followed.is_none() {
+                joined.retain(|field| leaves_value(step, field));
             }
-            Step::Call(call) => transform(call, &mut joined)?,
-            _ => return None,
         }
-        if joined.is_empty() {
-            return None;
-        }
+        None
     }
-    None
+    follow(steps, &mut joined)
 }
 
 fn joined_comparison(args: &BTreeMap<String, &Value>, steps: &[Step]) -> Option<String> {
