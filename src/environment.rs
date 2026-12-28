@@ -4235,6 +4235,13 @@ fn merge_fields(
     let mut folded_fields = BTreeMap::new();
     let mut held_fields = BTreeMap::<_, HeldFields<'_>>::new();
     let mut undated_negatives = BTreeMap::<_, BTreeSet<_>>::new();
+    let declaration_proofs: BTreeSet<_> = candidate
+        .data
+        .provenance
+        .iter()
+        .filter(|p| p["coverage_status"] == "declared-only" && !is_source_boundary_record(p))
+        .map(id)
+        .collect();
     let mut retained_fields: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for prior in &old.data.fields {
         let (source, path, is_tag) = record_field_parts(prior);
@@ -4345,6 +4352,19 @@ fn merge_fields(
                     .insert(name());
             }
             if !replace {
+                if field_merge == FieldMerge::Canonical && record["coverage"]["declared"] == true {
+                    for &prior in matches.iter().filter(|p| p["coverage"]["declared"] != true) {
+                        let mut kept = prior.clone();
+                        kept["coverage"]["declared"] = Value::Bool(true);
+                        let proofs = fresh
+                            .provenance_ids
+                            .iter()
+                            .filter(|proof| declaration_proofs.contains(proof.as_str()))
+                            .map(|proof| Value::String(proof.clone()));
+                        union_proof(&mut kept, proofs);
+                        fresh_fields.push(kept);
+                    }
+                }
                 if field_merge == FieldMerge::Canonical
                     && let Some(conflict) = detect_shape_conflict(record, matches)
                 {

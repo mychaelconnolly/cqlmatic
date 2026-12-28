@@ -3,7 +3,7 @@ mod cli_support;
 
 use cqlmatic::{
     app,
-    contracts::{Diagnostic, GenerateRequest, Outcome, Severity},
+    contracts::{CheckRequest, Context, Diagnostic, GenerateRequest, Outcome, Severity},
     discovery::{self, DiscoverRequest, DiscoveryDepth, Probe},
     environment::{Pack, PackData},
     mcp::{self, State, StepOutput},
@@ -389,6 +389,102 @@ fn held_field_measurements_complete_relay_and_one_shot_activation() {
         );
         assert!(committed.data.fields.contains(&retained));
     }
+}
+
+#[test]
+fn discovery_declares_a_field_while_keeping_the_maps_newer_zero() {
+    let dir = Temp::new();
+    let pack = dir.path().join("pack.json");
+    let run = |day, count, declare| {
+        let mut r = request();
+        r.start = format!("2026-01-{day:02}T00:00:00Z");
+        r.end = format!("2026-01-{day:02}T01:00:00Z");
+        r.value_fields.clear();
+        if declare {
+            r.contracts = serde_json::from_value(json!([{
+                "source":{"repo":"synthetic_repo"},
+                "contract":{
+                    "source":"Synthetic parser declaration", "parser":"synthetic",
+                    "retrieved_at":"2025-12-31T00:00:00Z", "declared_fields":["user"],
+                    "fields_to_tag":[]
+                }
+            }]))
+            .unwrap();
+        }
+        let state = dir.path().join(format!("state-{day}.json"));
+        let receipt = dir.path().join(format!("receipt-{day}.json"));
+        let mut step = mcp::init(r, &state, &pack, &receipt).unwrap();
+        while step.status == "needs-probes" {
+            step = answer_batch_with(dir.path(), &state, &step, |kind, answer| {
+                if kind == "population" {
+                    answer["result"][0]["c0"] = json!(count);
+                }
+            });
+        }
+        assert_eq!(step.status, "complete", "{step:?}");
+        assert!(step.active_pack_updated);
+        let bytes = fs::read(&pack).unwrap();
+        assert_eq!(mcp::step(&state, &[]).unwrap().status, "complete");
+        assert_eq!(fs::read(&pack).unwrap(), bytes);
+        storage::read_pack(&pack).unwrap()
+    };
+    let check = |pack: &Pack, require_observed| {
+        app::check(
+            CheckRequest {
+                schema_version: 1,
+                id: None,
+                query: "#repo=synthetic_repo | user=*".into(),
+                context: Context {
+                    require_observed,
+                    ..Context::default()
+                },
+            },
+            Some(pack),
+        )
+    };
+    let old = run(5, "0", false);
+    let before = check(&old, false);
+    assert_eq!(
+        before.outcome,
+        Outcome::NeedsFix,
+        "{:?}",
+        before.diagnostics
+    );
+    assert!(
+        before
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNMAPPED_FIELD")
+    );
+    let after = run(1, "2", true);
+    let result = check(&after, false);
+    assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+    let user = after
+        .data
+        .fields
+        .iter()
+        .find(|f| f["path"] == "user")
+        .unwrap();
+    assert_eq!(
+        user["coverage"],
+        json!({"declared":true,"observed":false,"rate":0.0})
+    );
+    let strict_before = check(&old, true);
+    let strict_after = check(&after, true);
+    assert_eq!(strict_after.outcome, strict_before.outcome);
+    assert_eq!(strict_after.grounding.basis, strict_before.grounding.basis);
+
+    let newer = run(6, "2", false);
+    let user = newer
+        .data
+        .fields
+        .iter()
+        .find(|f| f["path"] == "user")
+        .unwrap();
+    assert_eq!(
+        user["coverage"],
+        json!({"declared":true,"observed":true,"rate":2.0/3.0})
+    );
 }
 
 #[test]
