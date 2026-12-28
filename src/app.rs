@@ -1972,6 +1972,7 @@ struct Flow {
     lookup_arrays: BTreeMap<String, LookupArray>,
     locals: BTreeMap<String, ElementBinding>,
     available: Option<BTreeSet<String>>,
+    implicit_time: bool,
     removed: BTreeSet<String>,
     unwritten_removals: BTreeSet<String>,
     removing: BTreeSet<String>,
@@ -2107,6 +2108,9 @@ impl Flow {
             && !self.produces(field)
     }
     fn remove(&mut self, field: String) {
+        if field == crate::catalog::SELECT_IMPLICIT_TIMESTAMP {
+            self.implicit_time = false;
+        }
         self.named_inputs
             .retain(|name| !field_change_covers(&field, name));
         self.removing.insert(field.clone());
@@ -2300,6 +2304,9 @@ fn define(state: &mut Flow, field: String) {
     state.derived.insert(field);
 }
 fn write(state: &mut Flow, field: String, definite: bool) {
+    if field == crate::catalog::SELECT_IMPLICIT_TIMESTAMP {
+        state.implicit_time = false;
+    }
     if definite {
         state.definite.insert(field.clone());
     } else {
@@ -2409,6 +2416,7 @@ fn project(state: &mut Flow, fields: BTreeSet<String>) {
     state.clause_only.clear();
     state.lookup_arrays.clear();
     state.available = Some(fields);
+    state.implicit_time = false;
     state.export = None;
     state.split_unknown.clear();
     state.unknown_enrichment = false;
@@ -3263,6 +3271,7 @@ fn correlation_input_fields(
     state: &Flow,
     args: &BTreeMap<String, &Value>,
     out: &mut GroundingScan<'_>,
+    aggregation: bool,
 ) {
     if let Some(globals) = args.get("globalConstraints") {
         for field in fields_of(globals) {
@@ -3271,9 +3280,14 @@ fn correlation_input_fields(
     }
     if let Some(dimension) = args.get("sequenceBy") {
         for field in fields_of(dimension) {
-            add(state, &field, out);
+            if aggregation
+                || !matches!(field.as_str(), "@timestamp" | "@id")
+                || !state.absent(&field)
+            {
+                add(state, &field, out);
+            }
         }
-    } else {
+    } else if aggregation || !state.absent("@timestamp") {
         add(state, "@timestamp", out);
     }
 }
@@ -3322,7 +3336,7 @@ fn correlation_inputs(
         trace.requirements.clear();
         if step_aggregates(step) {
             state.export = out.query.clone().map(Export::Query);
-            correlation_input_fields(&state, args, out);
+            correlation_input_fields(&state, args, out, true);
             return None;
         }
         let pending = match step {
@@ -3427,13 +3441,13 @@ fn scan_call(
                         correlation_inputs(pipeline, branch.clone(), &resolved.arguments, out)
                     {
                         input.export = export.clone();
-                        correlation_input_fields(&input, &resolved.arguments, out);
+                        correlation_input_fields(&input, &resolved.arguments, out, true);
                     }
                 } else {
                     out.skip_next_kind_check = true;
                     let mut input = scan_pipeline(pipeline, branch, out);
                     input.export = export;
-                    correlation_input_fields(&input, &resolved.arguments, out);
+                    correlation_input_fields(&input, &resolved.arguments, out, false);
                     contexts.insert(name.clone(), input);
                     continue;
                 }
@@ -4391,6 +4405,7 @@ fn merge_branches(incoming: &Flow, branches: Vec<Flow>, ignore_event: bool) -> F
         .flat_map(|b| b.split_unknown.iter().cloned())
         .collect();
     merged.available = branches_available(&branches);
+    merged.implicit_time = branches.iter().all(|branch| branch.implicit_time);
     merged.lookup_arrays = branches.first().map_or_else(BTreeMap::new, |first| {
         first
             .lookup_arrays
@@ -5190,6 +5205,12 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                                 exported.derived = fields;
                             }
                         }
+                        if exported.implicit_time {
+                            exported.drop_field(
+                                crate::catalog::SELECT_IMPLICIT_TIMESTAMP.into(),
+                                &out.projection_names,
+                            );
+                        }
                         exported.tables.clear();
                         state.tables.insert(name.into(), exported);
                     }
@@ -5445,24 +5466,39 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                             }
                         }
                         "select" | "table" => {
+                            let time = crate::catalog::SELECT_IMPLICIT_TIMESTAMP;
                             if let Some(fields) = resolved.arguments.get("fields") {
                                 match crate::catalog::static_field_list(fields) {
-                                    Some(names)
-                                        if !names.iter().any(|name| name.contains(['*', '?'])) =>
-                                    {
-                                        project(
-                                            &mut state,
-                                            names.into_iter().map(str::to_owned).collect(),
-                                        );
+                                    Some(mut names) => {
+                                        let has_time = !state.absent(time);
+                                        let implicit_time = spec.name == "select"
+                                            && has_time
+                                            && !names.iter().any(|name| {
+                                                crate::catalog::projection_matches(name, time)
+                                            });
+                                        if implicit_time {
+                                            names.push(time);
+                                        }
+                                        if names.iter().any(|name| name.contains(['*', '?'])) {
+                                            project_patterns(
+                                                &mut state,
+                                                &names,
+                                                &out.projection_names,
+                                            );
+                                        } else {
+                                            let mut fields: BTreeSet<_> =
+                                                names.into_iter().map(str::to_owned).collect();
+                                            if spec.name == "select" && !has_time {
+                                                fields.remove(time);
+                                            }
+                                            project(&mut state, fields);
+                                        }
+                                        state.implicit_time = implicit_time;
                                     }
-                                    Some(patterns) => project_patterns(
-                                        &mut state,
-                                        &patterns,
-                                        &out.projection_names,
-                                    ),
                                     None => {
                                         state.available = None;
                                         state.export = None;
+                                        state.implicit_time = false;
                                     }
                                 }
                             }
@@ -5478,7 +5514,11 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                         _ if spec.resolved_effect(&resolved.arguments)
                             == crate::catalog::Effect::Aggregate =>
                         {
-                            if let Some((outputs, retains)) = crate::catalog::aggregate_outputs(c) {
+                            let input_time =
+                                !state.absent(crate::catalog::SELECT_IMPLICIT_TIMESTAMP);
+                            if let Some((outputs, retains)) =
+                                crate::catalog::aggregate_outputs_with_time(c, input_time)
+                            {
                                 if spec.name == "appendAggregation" {
                                     let mut summary = state.clone();
                                     project(&mut summary, outputs.clone());

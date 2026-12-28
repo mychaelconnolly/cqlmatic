@@ -1,0 +1,5 @@
+- Keep existing event timestamps available to later stages after select() without adding an unlisted column to returned rows or table exports.
+- Flag named correlate() queries that drop @id or @timestamp, including queries with a custom sequence order.
+- Warn when tail(), bucket(), timeChart() or slidingTimeWindow() needs event time that earlier stages dropped or that a file may lack.
+- Detect head() selecting the other end of an ordered result after sequence calculations and reverse DNS lookups.
+- Clarify which rows select(), table() and head() keep when fields are missing.

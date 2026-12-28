@@ -5396,3 +5396,25 @@ fn boolean_operands_in_assignments_preserve_row_bounds() {
         result.findings
     );
 }
+
+#[test]
+fn select_assessment_allows_implicit_time_without_requiring_it() {
+    for query in [
+        "select(user) | tail(1)",
+        r#"select(user) | select("*") | tail(1)"#,
+        "select(user) | select(user) | tail(1)",
+    ] {
+        for row in [
+            json!({"user":"example"}),
+            json!({"user":"example", "@timestamp":1700000000000i64}),
+        ] {
+            let result = assess(query, json!({"result":[row]}));
+            assert_eq!(
+                result.outcome,
+                AssessOutcome::NoFindings,
+                "{query}: {:?}",
+                result.findings
+            );
+        }
+    }
+}

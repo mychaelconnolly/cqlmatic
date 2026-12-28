@@ -834,7 +834,7 @@ fn concrete_repairs_see_the_pipeline_input() {
         "eventstats count as total by panel",
         "",
     );
-    assert!(repair.contains("sort(panel,"), "{repair}");
+    assert!(repair.contains("sort(@timestamp,"), "{repair}");
 
     for (query, function) in [
         ("groupBy(panel) | delta _count as change", "neighbor()"),

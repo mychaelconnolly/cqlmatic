@@ -845,7 +845,7 @@ fn tail_timestamp() {
         "table([n]) | tail(2)",
         "count() | tail(1)",
         "top(a) | tail(1)",
-        "select([n]) | tail(2)",
+        "drop(@timestamp) | select([n]) | tail(2)",
     ] {
         let r = check(q);
         assert_eq!(r.validation.status, Acceptance::Accepted, "{q}: {r:?}");
@@ -858,6 +858,7 @@ fn tail_timestamp() {
     }
     for q in [
         "tail(2)",
+        "select([n]) | tail(2)",
         "sort(n) | tail(2)",
         "head(10) | tail(2)",
         "table([@timestamp, n]) | tail(2)",

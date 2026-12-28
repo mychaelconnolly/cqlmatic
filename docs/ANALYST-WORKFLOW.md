@@ -59,7 +59,7 @@ When typed construction or local checking lacks coverage, reference-reviewed raw
 | Aggregation | Key scope, exact versus estimated cardinality, aggregate outputs, thresholds/rates, sort/ties and group/memory ceilings. `limit=max` is still bounded. |
 | Arrays | Flat versus structured element bindings, physical indices, gaps, missing members and output reuse. Fresh temporary namespaces can avoid stale indexed values; cleanup must be deliberate. |
 | Mixed sources | Independent source/target contexts, corresponding multikeys, unmatched/duplicate policy, lookup includes and row caps. External files and IOC/geo/ASN availability need evidence. |
-| Temporal work | Actual timestamp meaning, window/timezone, sequence and equality links, anchor offsets, per-key stream scope and order. Gap and correlation behavior depend on the target data and query constraints. |
+| Temporal work | Verify the timestamp, window, timezone, sequence and links. Keep `@id` and `@timestamp` in each named event query of `correlate()`. `select()` carries event time forward. Name it explicitly when exporting it as a column. |
 
 Do not turn OR into successive filters, change literal matching to a glob, replace an exact calculation with an estimate, add a catch-all branch, or discard source constraints to obtain a ready result. An aggregate or projection can remove fields needed later. Nullable outputs and unknown all-field exports remain uncertain.
 

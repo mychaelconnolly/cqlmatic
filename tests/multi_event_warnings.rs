@@ -297,12 +297,12 @@ fn correlate_names_a_field_it_does_not_export_and_its_query() {
             "host is not exported by correlate, which names the fields of each query QUERY.FIELD. Prefix it with the query label (QUERY.FIELD) and, for a mandatory query, list non-metadata fields in its include: [...] clause after the closing brace.",
         ),
         (
-            // Sequence order reads @timestamp from each query.
+            // Every named event query needs an event ID and a timestamp.
             "correlate(first: { kind=a | select([user]) } include: [user], second: { kind=b | user <=> first.user }, sequence=true, within=5m) | groupBy([first.user], limit=max)".into(),
-            "@timestamp is not exported by correlate query first. Keep or compute it inside first's pipeline.",
+            "correlate() needs @id and @timestamp from each query, and query first drops @id. Include the missing fields in select(), or keep them through drop() and rename().",
         ),
         (
-            "correlate(first: { kind=a | select([user, @timestamp]) } include: [user], second: { kind=b | user <=> first.account }, sequence=true, within=5m) | groupBy([first.user], limit=max)".into(),
+            "correlate(first: { kind=a | select([user, @id]) } include: [user], second: { kind=b | user <=> first.account }, sequence=true, within=5m) | groupBy([first.user], limit=max)".into(),
             "account is not exported by correlate query first. Keep or compute it inside first's pipeline.",
         ),
     ];
@@ -341,9 +341,9 @@ fn a_read_gets_one_export_warning_and_unrelated_drops_are_kept() {
         ),
         (
             // A removes user and reads it; B, separately, does not export it.
-            "correlate(A: { select([other, @timestamp]) | user=* }, B: { select(@timestamp) | user <=> A.other })".into(),
+            "correlate(A: { select([other, @id]) | user=* }, B: { select(@id) | user <=> A.other })".into(),
             "user is not exported by correlate query B. Keep or compute it inside B's pipeline.",
-            Some("'user' is not among the known projected/aggregate outputs. Available fields are @timestamp, other. To keep it, name it in the earlier select([...]) or table([...]), or add collect(user) to the functions of groupBy() or bucket(). A further key changes the groups."),
+            Some("'user' is not among the known projected/aggregate outputs. Available fields are @id, @timestamp, other. To keep it, name it in the earlier select([...]) or table([...]), or add collect(user) to the functions of groupBy() or bucket(). A further key changes the groups."),
         ),
     ] {
         let result = ready(&query);
@@ -360,11 +360,11 @@ fn a_read_gets_one_export_warning_and_unrelated_drops_are_kept() {
 fn correlate_names_a_field_its_query_removed_before_correlate_reads_it() {
     for (query, message) in [
         (
-            "correlate(first: { kind=a }, second: { kind=b | select([@timestamp]) | user <=> first.user }, within=5m)",
+            "correlate(first: { kind=a }, second: { kind=b | select([@id]) | user <=> first.user }, within=5m)",
             "user is not exported by correlate query second. Keep or compute it inside second's pipeline.",
         ),
         (
-            "correlate(query=first: { kind=a }, aggregation=[later: { kind=b | select([user]) | user <=> first.user | count() }], within=5m, root=\"first\")",
+            "correlate(query=first: { kind=a }, aggregation=[later: { kind=b | select([user]) | drop(@timestamp) | user <=> first.user | count() }], within=5m, root=\"first\")",
             "@timestamp is not exported by correlate query later. Keep or compute it inside later's pipeline.",
         ),
         (
@@ -414,7 +414,7 @@ fn generate_reports_a_field_correlate_does_not_export() {
         "queries": [
             {"name": "first", "plan": {"source": {}, "filters": [{"op": "eq", "field": "kind", "value": "a"}]}},
             {"name": "second", "plan": {"source": {}, "filters": [{"op": "eq", "field": "kind", "value": "b"}],
-                "steps": [{"op": "select", "fields": ["@timestamp"]}]}}
+                "steps": [{"op": "select", "fields": ["@id"]}]}}
         ],
         "links": [{"from": "second", "field": "user", "to": "first", "key": "user"}]}]}),
     );

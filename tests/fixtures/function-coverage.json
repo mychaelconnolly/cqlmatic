@@ -3560,8 +3560,7 @@
       "query": "series([\"user\"], maxpause=\"1m\")",
       "canonical": "series([\"user\"], maxpause=\"1m\")",
       "inputs": [
-        "user",
-        "@timestamp"
+        "user"
       ]
     },
     {
@@ -3666,7 +3665,10 @@
       ],
       "placement": "ordered-sequence",
       "query": "head(10) | slidingTimeWindow(count(), span=\"5s\")",
-      "canonical": "head(10) | slidingTimeWindow(count(), span=\"5s\")"
+      "canonical": "head(10) | slidingTimeWindow(count(), span=\"5s\")",
+      "inputs": [
+        "@timestamp"
+      ]
     },
     {
       "id": "slidingWindow",
@@ -3959,7 +3961,9 @@
       "placement": "ordered-sequence",
       "query": "tail(10)",
       "canonical": "tail(10)",
-      "inputs": []
+      "inputs": [
+        "@timestamp"
+      ]
     },
     {
       "id": "test",

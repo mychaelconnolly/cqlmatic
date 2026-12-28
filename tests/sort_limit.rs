@@ -395,6 +395,7 @@ fn original_time_order_and_full_row_caps_are_quiet() {
     for query in [
         "sort(@timestamp, order=asc, limit=1000) | head(4)",
         "sort(@timestamp, order=Asc, type=number, limit=1000) | head(4)",
+        "sort(@timestamp, order=asc, limit=1000) | select([color]) | head(4)",
         "sort(@timestamp, order=Ascending, limit=1000) | select([@timestamp, color]) | tail(4)",
         "color=blue | sort(@timestamp, order=asc, limit=1000) | score>0 | head(4)",
         "in(color, values=[blue]) | sort(@timestamp, order=asc, limit=1000) | head(4)",
@@ -405,6 +406,9 @@ fn original_time_order_and_full_row_caps_are_quiet() {
         "top(color) | head(10)",
         "top(color, rest=true) | head(11)",
         "top(color, limit=4) | color=blue | head(4)",
+        "table([color], limit=20) | head(1)",
+        "bucket(span=1h) | head(1)",
+        "timeChart(span=1h) | head(1)",
         "groupBy(color) | head(4)",
         "stats([count(), max(score)]) | head(4)",
     ] {
@@ -419,7 +423,6 @@ fn original_time_order_and_full_row_caps_are_quiet() {
         "sort(@timestamp, order=asc, type=string, limit=1000) | head(4)",
         "@timestamp := score | sort(@timestamp, order=asc, limit=1000) | head(4)",
         "sort(@timestamp, order=asc, limit=1000) | @timestamp := score | head(4)",
-        "sort(@timestamp, order=asc, limit=1000) | select([color]) | head(4)",
         "groupBy(color, function=max(score, as=@timestamp)) | sort(@timestamp, order=asc) | head(4)",
         "top(color, rest=true) | head(10)",
         r#"top(color, limit=4) | "items[0]":="x" | "items[1]":="y" | split(items) | head(4)"#,
@@ -983,6 +986,53 @@ fn typed_top_keeps_out_of_range_limits_visible_before_folding_head() {
                 .iter()
                 .any(|d| d.code == "CQL_ARGUMENT_RANGE"),
             "{limit}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn sequence_functions_and_dns_keep_the_earlier_order_relevant() {
+    for stage in [
+        "accumulate(function=count())",
+        "slidingWindow(events=3, function=count())",
+        "slidingTimeWindow(span=1h, function=count())",
+        "neighbor(include=score)",
+        "rdns(ip)",
+        "reverseDns(ip)",
+    ] {
+        let query = format!("sort(score, limit=20) | {stage} | head(3)");
+        assert!(sort_head_message(&query).contains("other end"), "{query}");
+        let query = format!("sort(score, limit=3) | {stage}");
+        let result = check(&query);
+        assert_eq!(
+            result.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        let query = format!("sort(score) | {stage} | head(300)");
+        let result = check(&query);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_DEFAULT_ROW_LIMIT"
+                    && d.message.contains("later row limit requests")),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    for stage in [
+        "partition(condition=score>0, function=count())",
+        "appendAggregation(count())",
+    ] {
+        let query = format!("sort(score, limit=20) | {stage} | head(3)");
+        assert!(
+            !check(&query)
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_SORT_HEAD"),
+            "{query}"
         );
     }
 }

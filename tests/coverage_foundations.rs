@@ -332,6 +332,8 @@ fn assigned_aggregates_establish_single_row_bounds_in_sequence_and_reduce_childr
         "head(10)|accumulate({top(user,limit=1)|count()})",
         "head(10)|slidingWindow(rdns(ip,limit=1),events=2)",
         "head(10)|accumulate({match(file=\"users.csv\",field=user)|count()})",
+        r#"head(10)|accumulate({selectLast(user)|regex("(?<hit>.)",field=user,repeat=true)|count()})"#,
+        "head(10)|slidingWindow({selectLast(user)|user=/(?<hit>.)/g|count()},events=2)",
     ] {
         let result = check(query, false);
         assert_eq!(

@@ -837,6 +837,13 @@ impl Function {
             ArgumentRole::Output | ArgumentRole::Value | ArgumentRole::Expression => false,
         }
     }
+    pub(crate) fn needs_event_time(&self) -> bool {
+        matches!(
+            self.name,
+            "bucket" | "timeChart" | "tail" | "slidingTimeWindow"
+        )
+    }
+
     pub fn default_read_fields(&self, args: &BTreeMap<String, &Value>) -> &'static [&'static str] {
         if self.name == "geohash" {
             return match (args.contains_key("lat"), args.contains_key("lon")) {
@@ -876,7 +883,9 @@ impl Function {
         {
             return &["<original-event-fields>"];
         }
-        if matches!(self.name, "bucket" | "timeChart" | "session" | "series") {
+        if self.needs_event_time()
+            && (self.name != "slidingTimeWindow" || !args.contains_key("timestampField"))
+        {
             return &["@timestamp"];
         }
         if self.name == "parseTimestamp"
@@ -1762,6 +1771,9 @@ pub fn field_pattern_matches(pattern: &str, text: &str) -> bool {
     match_pattern(pattern, text, false)
 }
 
+/// The field select() carries between stages even when it is not listed.
+pub(crate) const SELECT_IMPLICIT_TIMESTAMP: &str = "@timestamp";
+
 /// An empty array index represents all possible index widths. Only a star can
 /// cover that span. Single-character matches are checked on concrete reads.
 pub(crate) fn projection_matches(pattern: &str, field: &str) -> bool {
@@ -1952,6 +1964,13 @@ pub fn grouped_overwrites(call: &Call) -> Option<BTreeSet<String>> {
 
 /// Known aggregate outputs and whether an aggregator also retains input fields.
 pub fn aggregate_outputs(call: &Call) -> Option<(BTreeSet<String>, bool)> {
+    aggregate_outputs_with_time(call, false)
+}
+
+pub(crate) fn aggregate_outputs_with_time(
+    call: &Call,
+    input_time: bool,
+) -> Option<(BTreeSet<String>, bool)> {
     let resolved = resolve(call)?;
     let args = &resolved.arguments;
     if matches!(
@@ -2003,7 +2022,7 @@ pub fn aggregate_outputs(call: &Call) -> Option<(BTreeSet<String>, bool)> {
                     _ => std::slice::from_ref(*value),
                 };
                 for value in functions {
-                    let (fields, input) = aggregate_value_outputs(value)?;
+                    let (fields, input) = aggregate_value_outputs_with_time(value, input_time)?;
                     outputs.extend(fields);
                     retains |= input;
                 }
@@ -2034,7 +2053,7 @@ pub fn aggregate_outputs(call: &Call) -> Option<(BTreeSet<String>, bool)> {
                     value => std::slice::from_ref(value),
                 };
                 for value in values {
-                    let (fields, input) = aggregate_value_outputs(value)?;
+                    let (fields, input) = aggregate_value_outputs_with_time(value, input_time)?;
                     outputs.extend(fields);
                     child_retains |= input;
                 }
@@ -2173,15 +2192,24 @@ pub fn assigned_aggregate(value: &Value) -> Option<&Call> {
 }
 
 pub fn aggregate_value_outputs(value: &Value) -> Option<(BTreeSet<String>, bool)> {
+    aggregate_value_outputs_with_time(value, false)
+}
+
+fn aggregate_value_outputs_with_time(
+    value: &Value,
+    input_time: bool,
+) -> Option<(BTreeSet<String>, bool)> {
+    let time = SELECT_IMPLICIT_TIMESTAMP;
     match value {
-        Value::Call(call) => aggregate_outputs(call),
+        Value::Call(call) => aggregate_outputs_with_time(call, input_time),
         Value::Word(name)
             if function(name)
                 .is_some_and(|f| f.effect == Effect::Aggregate && f.required.is_empty()) =>
         {
-            aggregate_outputs(&Call::new(name, vec![]))
+            aggregate_outputs_with_time(&Call::new(name, vec![]), input_time)
         }
         Value::Query { pipeline, .. } => {
+            let mut keeps_time = input_time;
             let mut outputs = BTreeSet::new();
             let mut retains = true;
             // Later reducers can replace an uncertain intermediate schema.
@@ -2197,7 +2225,9 @@ pub fn aggregate_value_outputs(value: &Value) -> Option<(BTreeSet<String>, bool)
                 match step {
                     Step::Call(call) => {
                         let resolved = resolve(call)?;
-                        if let Some((fields, input)) = aggregate_outputs(call) {
+                        if let Some((fields, input)) = aggregate_outputs_with_time(call, keeps_time)
+                        {
+                            keeps_time = fields.contains(time) || input && keeps_time;
                             if !input {
                                 outputs.clear();
                                 retains = false;
@@ -2208,12 +2238,16 @@ pub fn aggregate_value_outputs(value: &Value) -> Option<(BTreeSet<String>, bool)
                             outputs.clear();
                             retains = false;
                             complete = false;
+                            keeps_time = false;
                         } else if resolved.function.name == "select" {
                             outputs = resolved
                                 .arguments
                                 .get("fields")
                                 .map(|v| fields(v))
                                 .unwrap_or_default();
+                            if keeps_time {
+                                outputs.insert(time.into());
+                            }
                             retains = false;
                             complete = true;
                         } else if resolved.function.name == "drop" {
@@ -2222,11 +2256,13 @@ pub fn aggregate_value_outputs(value: &Value) -> Option<(BTreeSet<String>, bool)
                                 complete = false;
                             }
                             outputs.retain(|field| drops.takes(field) != Some(true));
+                            keeps_time &= drops.takes(time) != Some(true);
                         } else if resolved.function.name == "rename" {
                             if retains {
                                 complete = false;
                             }
                             for (old, new) in rename_bindings(&resolved.arguments) {
+                                keeps_time = new == time || old != time && keeps_time;
                                 if outputs.remove(old) {
                                     outputs.insert(new.into());
                                 }
@@ -2247,6 +2283,7 @@ pub fn aggregate_value_outputs(value: &Value) -> Option<(BTreeSet<String>, bool)
                             {
                                 complete = false;
                             }
+                            keeps_time |= writes.fields.contains(time);
                             outputs.extend(writes.fields);
                         }
                     }
@@ -2255,7 +2292,9 @@ pub fn aggregate_value_outputs(value: &Value) -> Option<(BTreeSet<String>, bool)
                             outputs.clear();
                             retains = false;
                             complete = true;
+                            keeps_time = false;
                         }
+                        keeps_time |= field == time;
                         outputs.insert(field.clone());
                     }
                     Step::Case(branches) => {
@@ -2264,13 +2303,14 @@ pub fn aggregate_value_outputs(value: &Value) -> Option<(BTreeSet<String>, bool)
                         let mut retains_branch = false;
                         let mut branches_complete = !branches.is_empty();
                         for branch in branches {
-                            let Some((mut fields, input)) =
-                                aggregate_value_outputs(&Value::Query {
+                            let Some((mut fields, input)) = aggregate_value_outputs_with_time(
+                                &Value::Query {
                                     label: None,
                                     pipeline: branch.clone(),
                                     attributes: vec![],
-                                })
-                            else {
+                                },
+                                keeps_time,
+                            ) else {
                                 branches_complete = false;
                                 retains_branch = true;
                                 continue;
@@ -2282,6 +2322,7 @@ pub fn aggregate_value_outputs(value: &Value) -> Option<(BTreeSet<String>, bool)
                             branch_outputs.extend(fields);
                             retains_branch |= input;
                         }
+                        keeps_time = branch_outputs.contains(time) || retains_branch && keeps_time;
                         outputs = branch_outputs;
                         retains &= retains_branch;
                         complete = branches_complete;
@@ -2292,13 +2333,14 @@ pub fn aggregate_value_outputs(value: &Value) -> Option<(BTreeSet<String>, bool)
                         let mut retains_branch = false;
                         let mut branches_complete = !arms.is_empty();
                         for (_, branch) in arms {
-                            let Some((mut fields, input)) =
-                                aggregate_value_outputs(&Value::Query {
+                            let Some((mut fields, input)) = aggregate_value_outputs_with_time(
+                                &Value::Query {
                                     label: None,
                                     pipeline: branch.clone(),
                                     attributes: vec![],
-                                })
-                            else {
+                                },
+                                keeps_time,
+                            ) else {
                                 branches_complete = false;
                                 retains_branch = true;
                                 continue;
@@ -2310,12 +2352,14 @@ pub fn aggregate_value_outputs(value: &Value) -> Option<(BTreeSet<String>, bool)
                             branch_outputs.extend(fields);
                             retains_branch |= input;
                         }
+                        keeps_time = branch_outputs.contains(time) || retains_branch && keeps_time;
                         outputs = branch_outputs;
                         retains &= retains_branch;
                         complete = branches_complete;
                     }
                     Step::Filter(filter) => {
                         complete &= filter_writes_for_aggregate(filter, &mut outputs);
+                        keeps_time |= outputs.contains(time);
                     }
                     _ => {}
                 }

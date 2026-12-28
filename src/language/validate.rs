@@ -267,6 +267,7 @@ fn check(
         correlation_seen: false,
         profiling_seen: false,
         table_columns: BTreeMap::new(),
+        tables_with_time: BTreeSet::new(),
         table_queries: BTreeMap::new(),
         unused_tables: BTreeSet::new(),
         dynamic_table_name: false,
@@ -649,6 +650,7 @@ enum ProjectionOrigin {
     Projected,
     Correlate,
     ReadFile,
+    UnverifiedFileTime,
     ReadPersistedAggregation,
     CreateEvents,
 }
@@ -702,6 +704,7 @@ struct PipelineState {
     removed: BTreeSet<String>,
     present: BTreeSet<String>,
     timestamp_written: bool,
+    implicit_time: bool,
     times: TimeFields,
     /// Fields that the events hold, as far as the steps so far tell.
     held: BTreeSet<String>,
@@ -709,6 +712,16 @@ struct PipelineState {
     rows: Option<u64>,
 }
 impl PipelineState {
+    /// Whether open rows still have event time. Rows of a file need a written value or a filter
+    /// that asks for it; other rows have it until a step removes it.
+    fn keeps_event_time(&self) -> bool {
+        self.projected.is_none()
+            && !self.removed.contains("@timestamp")
+            && (self.projected_origin != ProjectionOrigin::UnverifiedFileTime
+                || self.timestamp_written
+                || self.present.contains("@timestamp"))
+    }
+
     fn merge(branches: &[Self]) -> Self {
         let Some(first) = branches.first() else {
             return Self::default();
@@ -718,7 +731,15 @@ impl PipelineState {
         merged.aggregated = branches.iter().any(|b| b.aggregated);
         merged.after_aggregate = branches.iter().any(|b| b.after_aggregate);
         merged.synthetic = branches.iter().any(|b| b.synthetic);
-        merged.timestamp_written = branches.iter().any(|b| b.timestamp_written);
+        merged.timestamp_written = if first.projected_origin == ProjectionOrigin::UnverifiedFileTime
+        {
+            branches
+                .iter()
+                .all(|b| b.timestamp_written || b.present.contains("@timestamp"))
+        } else {
+            branches.iter().any(|b| b.timestamp_written)
+        };
+        merged.implicit_time = branches.iter().all(|b| b.implicit_time);
         merged.replaced = branches.iter().any(|b| b.replaced);
         merged.ordered = branches.iter().all(|b| b.ordered);
         merged.unknown_rows = branches.iter().any(|b| b.unknown_rows);
@@ -817,6 +838,7 @@ struct Checker<'a> {
     correlation_seen: bool,
     profiling_seen: bool,
     table_columns: BTreeMap<String, Option<BTreeSet<String>>>,
+    tables_with_time: BTreeSet<String>,
     table_queries: BTreeMap<String, Pipeline>,
     unused_tables: BTreeSet<String>,
     dynamic_table_name: bool,
@@ -1387,7 +1409,6 @@ impl Checker<'_> {
             } else {
                 (available, origin, removed, &patterns)
             };
-            let default = defaults.iter().find(|read| read.field == field);
             let absent = available.is_some_and(|fields| {
                 !fields.contains(field)
                     && !element_of(fields, field)
@@ -1395,25 +1416,57 @@ impl Checker<'_> {
                         .iter()
                         .any(|p| catalog::field_pattern_matches(p, field))
             });
-            if !(absent || removed.contains(field) && (available.is_some() || default.is_some())) {
-                continue;
-            }
-            self.dropped.insert(field.clone());
-            if let Some(read) = default
-                && (origin != ProjectionOrigin::ReadPersistedAggregation || removed.contains(field))
-            {
-                self.emit(
-                    "CQL_DROPPED_FIELD",
-                    missing_default_field(read, available),
-                    None,
-                    true,
-                );
+            let unverified_time = origin == ProjectionOrigin::UnverifiedFileTime
+                && !self.timestamp_written
+                && !removed.contains(field)
+                && field == "@timestamp";
+            let mut missing_default = false;
+            for read in defaults.iter().filter(|read| read.field == field) {
+                let from_file = unverified_time
+                    && catalog::function(read.function)
+                        .is_some_and(catalog::Function::needs_event_time);
+                if !(from_file
+                    || removed.contains(field)
+                    || absent
+                        && (origin != ProjectionOrigin::ReadPersistedAggregation
+                            || read.function == "tail"))
+                {
+                    continue;
+                }
+                let (code, message) = if from_file {
+                    (
+                        missing_default_code(read),
+                        format!(
+                            "{}() needs @timestamp. Rows from readFile() have @timestamp only if the file has that column. If it does, add @timestamp=* before this call. Otherwise write @timestamp first.{}",
+                            read.function,
+                            if read.function == "slidingTimeWindow" {
+                                " Use timestampField to name a different time column."
+                            } else {
+                                ""
+                            }
+                        ),
+                    )
+                } else {
+                    (
+                        missing_default_code(read),
+                        missing_default_field(read, available),
+                    )
+                };
+                self.emit(code, message, None, true);
                 let diagnostic = self.diagnostics.last_mut().expect("just emitted");
                 diagnostic.span = Some(Box::new(span(self.query, read.start, read.end)));
                 diagnostic.reference =
                     catalog::function(read.function).map(|f| f.reference_id.into());
+                missing_default = true;
+            }
+            if missing_default {
+                self.dropped.insert(field.clone());
                 continue;
             }
+            if !(absent || removed.contains(field) && available.is_some()) {
+                continue;
+            }
+            self.dropped.insert(field.clone());
             let mut code = "CQL_DROPPED_FIELD";
             let shown = named_field(field);
             let one_field = field
@@ -1436,7 +1489,7 @@ impl Checker<'_> {
                     ProjectionOrigin::ReadPersistedAggregation => format!(
                         "'{field}' is absent from the stored fields selected here. Add '{field}' to the include list of readPersistedAggregation."
                     ),
-                    ProjectionOrigin::Projected => format!(
+                    ProjectionOrigin::Projected | ProjectionOrigin::UnverifiedFileTime => format!(
                         "{shown} is not among the known projected/aggregate outputs.{} {}",
                         available_fields(available),
                         missing_output(field, available, self.query.contains("percentile("))
@@ -1573,6 +1626,7 @@ impl Checker<'_> {
             mut removed,
             mut present,
             mut timestamp_written,
+            mut implicit_time,
             times: _,
             mut held,
             rows,
@@ -1710,6 +1764,9 @@ impl Checker<'_> {
             self.unknown_rows = unknown_rows;
             self.stored_input = !synthetic && !replaced;
             self.synthetic_input = synthetic;
+            // A filter that needs @timestamp leaves only file rows that have it.
+            timestamp_written |= projected_origin == ProjectionOrigin::UnverifiedFileTime
+                && present.contains("@timestamp");
             self.timestamp_written = timestamp_written;
             if let Some(probe) = &self.command_probe
                 && let Some((start, _)) = self.stage_range
@@ -2000,6 +2057,7 @@ impl Checker<'_> {
                         }
                     }
                     timestamp_written |= field == "@timestamp";
+                    implicit_time &= field != catalog::SELECT_IMPLICIT_TIMESTAMP;
                     if self.track_times {
                         self.assign_time(field, value);
                     }
@@ -2055,6 +2113,7 @@ impl Checker<'_> {
                             removed: removed.clone(),
                             present: present.clone(),
                             timestamp_written,
+                            implicit_time,
                             times: self.times.clone(),
                             ..PipelineState::default()
                         },
@@ -2082,6 +2141,7 @@ impl Checker<'_> {
                     removed = merged.removed;
                     present = merged.present;
                     timestamp_written = merged.timestamp_written;
+                    implicit_time = merged.implicit_time;
                     self.times = merged.times;
                 }
                 Step::Match { field, arms } => {
@@ -2160,6 +2220,7 @@ impl Checker<'_> {
                             removed: removed.clone(),
                             present: present.clone(),
                             timestamp_written,
+                            implicit_time,
                             times: self.times.clone(),
                             ..PipelineState::default()
                         },
@@ -2182,6 +2243,7 @@ impl Checker<'_> {
                     removed = merged.removed;
                     present = merged.present;
                     timestamp_written = merged.timestamp_written;
+                    implicit_time = merged.implicit_time;
                     self.times = merged.times;
                 }
                 Step::Link { field, target } => {
@@ -2319,6 +2381,12 @@ impl Checker<'_> {
                                 _ => message.push_str(" Apply the sort after intervening filters so its limit applies to the buckets they keep."),
                             }
                         }
+                        if p.steps[order + 1..index].iter().any(sequence_calculation) {
+                            message = format!(
+                                "{} after {producer} can return rows from the other end. Keep the full input to the sequence calculation. Sort its output with the intended keys and an explicit limit.",
+                                spec.name
+                            );
+                        }
                         self.emit("CQL_SORT_HEAD", message, Some(c), true);
                     }
                     if spec.name == "table"
@@ -2420,27 +2488,25 @@ impl Checker<'_> {
                             }
                         }
                     }
-                    if spec.name == "tail"
-                        && projected
-                            .as_ref()
-                            .is_some_and(|fields| !fields.contains("@timestamp"))
-                    {
-                        self.emit("CQL_TAIL_WITHOUT_TIMESTAMP", "tail requires @timestamp; the preceding steps removed it, so tail returns no events.", Some(c), true);
-                    }
                     let enclosing = (
                         std::mem::replace(&mut self.held_input, std::mem::take(&mut held)),
                         self.rows_input,
                     );
-                    self.rows_input = c
-                        .args
-                        .iter()
-                        .any(|arg| matches!(arg.value, Value::Array(_) | Value::Query { .. }))
-                        .then(|| pipeline_row_effect(&p.steps[..index], rows).bound)
-                        .flatten();
+                    self.rows_input = (spec.name == "slidingTimeWindow"
+                        || c.args
+                            .iter()
+                            .any(|arg| matches!(arg.value, Value::Array(_) | Value::Query { .. })))
+                    .then(|| pipeline_row_effect(&p.steps[..index], rows).bound)
+                    .flatten();
                     let args = self.function(c, tables, false, false, preamble);
                     held = std::mem::replace(&mut self.held_input, enclosing.0);
                     self.rows_input = enclosing.1;
-                    let aggregate_outputs = catalog::aggregate_outputs(c);
+                    let time = catalog::SELECT_IMPLICIT_TIMESTAMP;
+                    let time_available = !removed.contains(time)
+                        && projected
+                            .as_ref()
+                            .is_none_or(|fields| projection_has(fields, time));
+                    let aggregate_outputs = catalog::aggregate_outputs_with_time(c, time_available);
                     if self.track_times && spec.name != "eval" && aggregate_outputs.is_none() {
                         self.record_time_writes(c, spec, &args);
                     }
@@ -2523,6 +2589,7 @@ impl Checker<'_> {
                         }
                     }
                     if effect == Effect::Source {
+                        implicit_time = false;
                         if has_input {
                             self.emit("CQL_SOURCE_DISCARDS_INPUT","This source replaces the event stream; preceding filters do not constrain its rows.",Some(c),true);
                         }
@@ -2551,6 +2618,12 @@ impl Checker<'_> {
                             false,
                         );
                     }
+                    if implicit_time
+                        && catalog::output_writes(c)
+                            .is_some_and(|writes| writes.fields.contains(time))
+                    {
+                        implicit_time = false;
+                    }
                     let incoming_projection = projected.clone();
                     let name = c.name.to_ascii_lowercase();
                     if name == "text:substring" {
@@ -2558,16 +2631,30 @@ impl Checker<'_> {
                     }
                     match name.as_str() {
                         "select" => {
+                            let time = catalog::SELECT_IMPLICIT_TIMESTAMP;
+                            implicit_time = false;
                             let selected = literal_selection(c).map(|fields| {
-                                expand_projection(
+                                let mut selected = expand_projection(
                                     fields,
                                     projected.as_ref(),
                                     &self.projection_names,
-                                )
+                                );
+                                if removed.contains(time)
+                                    || projected
+                                        .as_ref()
+                                        .is_some_and(|fields| !projection_has(fields, time))
+                                {
+                                    selected.remove(time);
+                                } else if selected.insert(time.into()) {
+                                    implicit_time = true;
+                                }
+                                selected
                             });
                             present.retain(|f| selected.as_ref().is_some_and(|s| s.contains(f)));
                             projected = selected;
-                            projected_origin = ProjectionOrigin::Projected;
+                            if projected_origin != ProjectionOrigin::UnverifiedFileTime {
+                                projected_origin = ProjectionOrigin::Projected;
+                            }
                         }
                         "drop" => {
                             let drops = catalog::Drops::new(&args);
@@ -2583,6 +2670,7 @@ impl Checker<'_> {
                             rename_present(&args, &mut present);
                             for (old, new) in catalog::rename_bindings(&args) {
                                 timestamp_written |= new == "@timestamp" && old != new;
+                                implicit_time &= new != time || old == new;
                                 if old != new {
                                     removed.insert(old.into());
                                     removed.remove(new);
@@ -2612,9 +2700,22 @@ impl Checker<'_> {
                                     true,
                                 );
                             }
+                            let imports_time = args.get("include").is_some_and(|include| {
+                                has_parameter(include)
+                                    || catalog::fields(include)
+                                        .iter()
+                                        .any(|field| field == time || field == "*")
+                            });
                             projected = None;
-                            projected_origin = ProjectionOrigin::Projected;
+                            if imports_time
+                                || projected_origin != ProjectionOrigin::UnverifiedFileTime
+                            {
+                                projected_origin = ProjectionOrigin::Projected;
+                            }
                             removed.clear();
+                            if !time_available && !imports_time {
+                                removed.insert(time.into());
+                            }
                         }
                         "parsejson" | "kvparse" => {
                             projected = None;
@@ -2751,11 +2852,11 @@ impl Checker<'_> {
                                 .get("include")
                                 .map(|v| catalog::fields(v))
                                 .filter(|fields| !fields.contains("*"));
-                            if !args.contains_key("include") {
+                            let names = catalog::resolve(c)
+                                .expect("known function")
+                                .resource_names();
+                            if projected.is_none() {
                                 let mut columns = BTreeSet::new();
-                                let names = catalog::resolve(c)
-                                    .expect("known function")
-                                    .resource_names();
                                 let known = !names.is_empty()
                                     && names.iter().all(|name| {
                                         if let Some(Some(fields)) = self.table_columns.get(name) {
@@ -2767,7 +2868,16 @@ impl Checker<'_> {
                                     });
                                 projected = known.then_some(columns);
                             }
-                            projected_origin = ProjectionOrigin::ReadFile;
+                            projected_origin = if projected.is_some()
+                                || !names.is_empty()
+                                    && names
+                                        .iter()
+                                        .all(|name| self.tables_with_time.contains(name))
+                            {
+                                ProjectionOrigin::ReadFile
+                            } else {
+                                ProjectionOrigin::UnverifiedFileTime
+                            };
                             removed.clear();
                         }
                         "readpersistedaggregation" => {
@@ -2846,6 +2956,7 @@ impl Checker<'_> {
                         }
                     }
                     if let Some((outputs, retains)) = aggregate_outputs {
+                        implicit_time &= retains && !outputs.contains(time);
                         if self.track_times && !outputs.is_empty() {
                             let times = self.aggregate_times(c, &args);
                             match spec.name {
@@ -2920,6 +3031,9 @@ impl Checker<'_> {
                             .find(|(argument, _)| spec.field_pattern_argument(argument));
                         if selected.is_none() {
                             removed.clear();
+                            if name == "explain:astable" {
+                                removed.insert("@timestamp".into());
+                            }
                             self.times.sensor_aliases.clear();
                         }
                         projected = selected.map(|(_, value)| {
@@ -2931,6 +3045,7 @@ impl Checker<'_> {
                         });
                         projected_origin = ProjectionOrigin::Projected;
                     } else if effect == Effect::Correlation {
+                        implicit_time = false;
                         present.clear();
                     }
                     if matches!(effect, Effect::Aggregate | Effect::Correlation) {
@@ -3007,6 +3122,9 @@ impl Checker<'_> {
                     }
                 }
             }
+            implicit_time &= projected
+                .as_ref()
+                .is_some_and(|fields| fields.contains(catalog::SELECT_IMPLICIT_TIMESTAMP));
             if own_stages
                 && !self.in_branch
                 && let Step::Call(call) = original_step
@@ -3089,6 +3207,7 @@ impl Checker<'_> {
             removed,
             present,
             timestamp_written,
+            implicit_time,
             times,
             held,
             rows,
@@ -4620,6 +4739,10 @@ impl Checker<'_> {
             self.emit("CQL_CONCAT_SEPARATOR", message, Some(c), true);
         }
         for field in spec.default_read_fields(&args) {
+            // A window on at most one row does not compare event timestamps.
+            if spec.name == "slidingTimeWindow" && self.rows_input.is_some_and(|rows| rows <= 1) {
+                continue;
+            }
             if field.starts_with('<') {
                 self.opaque_reads = true;
             } else if spec.name != "writeJson" {
@@ -5205,6 +5328,7 @@ impl Checker<'_> {
             self.raw_scan_note(Some(c));
         }
         let mut query_projection = None;
+        let mut query_keeps_open_time = false;
         if matches!(
             spec.name,
             "readPersistedAggregation" | "persistedAggregationTable"
@@ -6104,7 +6228,13 @@ impl Checker<'_> {
                         &mut state,
                     );
                     if name == "query" {
+                        query_keeps_open_time = state.keeps_event_time();
                         query_projection = state.projected;
+                        if state.implicit_time
+                            && let Some(columns) = &mut query_projection
+                        {
+                            columns.remove(catalog::SELECT_IMPLICIT_TIMESTAMP);
+                        }
                     }
                 } else {
                     self.value(value, tables);
@@ -6133,6 +6263,10 @@ impl Checker<'_> {
             } else {
                 args.get("include").map(|v| catalog::fields(v))
             };
+            if query_keeps_open_time && args.get("include").is_some_and(|v| catalog::all_columns(v))
+            {
+                self.tables_with_time.insert(name.into());
+            }
             self.table_columns.insert(name.into(), columns);
             if spec.name == "defineTable"
                 && let Some(Value::Query { pipeline, .. }) = args.get("query")
@@ -7574,6 +7708,26 @@ impl Checker<'_> {
                     Some(false) => self.emit("CQL_CORRELATION_BRANCH","An aggregation query of correlate() must return at most one event, and the last step that sets the number of rows here can return several. End the query with one aggregate such as count(), or with head(1) or tail(1).",Some(call),false),
                     None => self.unsupported("CQL_UNSUPPORTED_CORRELATION_ROWS","The aggregation pipeline must be statically bounded to at most one output row; use a qualified scalar aggregate or explicit head(1)/tail(1).",Some(call),false),
                 }
+            } else {
+                let missing = ["@id", "@timestamp"]
+                    .into_iter()
+                    .filter(|field| {
+                        state.removed.contains(*field)
+                            || state
+                                .projected
+                                .as_ref()
+                                .is_some_and(|columns| !projection_has(columns, field))
+                    })
+                    .collect::<Vec<_>>();
+                if !missing.is_empty() {
+                    let missing = missing.join(" and ");
+                    self.emit(
+                        "CQL_UNEXPORTED_FIELD",
+                        format!("correlate() needs @id and @timestamp from each query, and query {name} drops {missing}. Include the missing fields in select(), or keep them through drop() and rename()."),
+                        Some(call),
+                        true,
+                    );
+                }
             }
             projections.insert(name.clone(), state.projected);
             branch_removed.extend(state.removed.into_iter().map(|f| format!("{name}.{f}")));
@@ -8173,7 +8327,18 @@ fn append_format_parts(value: &Value, format: &mut String, fields: &mut Vec<Stri
     true
 }
 
+fn missing_default_code(read: &DefaultRead) -> &'static str {
+    if read.function == "tail" {
+        "CQL_TAIL_WITHOUT_TIMESTAMP"
+    } else {
+        "CQL_DROPPED_FIELD"
+    }
+}
+
 fn missing_default_field(read: &DefaultRead, available: Option<&BTreeSet<String>>) -> String {
+    if read.function == "tail" {
+        return "tail requires @timestamp; the preceding steps removed it, so tail returns no events.".into();
+    }
     if read.function == "parseTimestamp" {
         return "The pattern has no time zone, so parseTimestamp() reads @timezone, which is not available here, and writes no time. Add timezone=\"UTC\", or the zone in which the text was written.".into();
     }
@@ -8185,8 +8350,9 @@ fn missing_default_field(read: &DefaultRead, available: Option<&BTreeSet<String>
     };
     let remedy = match read.function {
         "sort" => "Name the field to sort by.",
-        "bucket" | "timeChart" | "session" | "series" => {
-            "Keep or restore @timestamp before this call."
+        "bucket" | "timeChart" => "Keep or restore @timestamp before this call.",
+        "slidingTimeWindow" => {
+            "Keep or restore @timestamp, or use timestampField to name an available time field."
         }
         "split" => "Name the array field to split.",
         "asn" | "ipLocation" => "Name the IP address field.",
@@ -8727,6 +8893,7 @@ fn call_writes(call: &Call, output: &str, initial: bool) -> bool {
             .is_some_and(|(fields, retains)| fields.contains(output) || retains && initial);
     }
     match resolved.function.name {
+        "select" if output == catalog::SELECT_IMPLICIT_TIMESTAMP => initial,
         "splitString" if !args.contains_key("index") => initial,
         "eval" => initial || args.contains_key(output),
         "drop" => initial && catalog::Drops::new(args).takes(output) == Some(false),
@@ -9102,7 +9269,18 @@ impl<'a> LiteralScan<'a> {
                             "select" | "table" => {
                                 events.clear();
                                 if let Some(fields) = args.get("fields") {
-                                    live.project(catalog::fields(fields));
+                                    let mut fields = catalog::fields(fields);
+                                    let time = catalog::SELECT_IMPLICIT_TIMESTAMP;
+                                    if spec.name == "select"
+                                        && !live.removed.contains(time)
+                                        && live
+                                            .projected
+                                            .as_ref()
+                                            .is_none_or(|fields| projection_has(fields, time))
+                                    {
+                                        fields.insert(time.into());
+                                    }
+                                    live.project(fields);
                                 }
                             }
                             "array:drop" | "array:rename" => {
@@ -10015,6 +10193,22 @@ fn passes_rows_through(step: &Step) -> bool {
     }
 }
 
+fn sequence_calculation(step: &Step) -> bool {
+    is_call(
+        step,
+        &[
+            "accumulate",
+            "slidingWindow",
+            "slidingTimeWindow",
+            "neighbor",
+        ],
+    )
+}
+
+fn passes_order_through(step: &Step) -> bool {
+    passes_rows_through(step) || sequence_calculation(step) || is_call(step, &["rdns"])
+}
+
 /// The nearest relevant ordering stage with only row-passing stages after it.
 fn preceding_order(steps: &[Step], index: usize, cap_name: &str) -> Option<(usize, &'static str)> {
     for (at, step) in steps[..index].iter().enumerate().rev() {
@@ -10028,7 +10222,7 @@ fn preceding_order(steps: &[Step], index: usize, cap_name: &str) -> Option<(usiz
         {
             return Some((at, spec.name));
         }
-        if !passes_rows_through(step) {
+        if !passes_order_through(step) {
             return None;
         }
     }
@@ -10043,7 +10237,7 @@ fn following_row_cap(steps: &[Step], head_only: bool) -> Option<(&Call, &'static
         {
             return Some((call, spec.name));
         }
-        if !passes_rows_through(step) {
+        if !passes_order_through(step) {
             return None;
         }
     }
@@ -10060,6 +10254,9 @@ fn order_ignored_by_row_cap(
 ) -> Option<(usize, &'static str)> {
     let (order, producer) = preceding_order(steps, index, cap_name)?;
     if row_cap_covers(&steps[..index], cap, cap_name)
+        || cap_name == "head"
+            && row_cap(cap, None) == Some(1)
+            && matches!(producer, "table" | "bucket" | "timeChart")
         || producer == "sort"
             && has_original_time
             && chronological_sort(steps, order, index, "ascending")
@@ -12442,9 +12639,10 @@ fn ordered_comparison_after(mut joined: BTreeSet<String>, steps: &[Step]) -> Opt
             "select" => {
                 let fields = catalog::static_field_list(args.get("fields")?)?;
                 joined.retain(|field| {
-                    fields
-                        .iter()
-                        .any(|name| catalog::projection_matches(name, field))
+                    field == catalog::SELECT_IMPLICIT_TIMESTAMP
+                        || fields
+                            .iter()
+                            .any(|name| catalog::projection_matches(name, field))
                 });
             }
             "array:drop" | "array:rename" => {

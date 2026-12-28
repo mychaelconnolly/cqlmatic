@@ -366,8 +366,11 @@ fn omitted_persisted_fields_name_the_include_list() {
         ));
     }
     ready(r#"readPersistedAggregation("hourly", view=v) | bucket(span=1h)"#);
-    let projected = check(
+    ready(
         r#"readPersistedAggregation("hourly", view=v, include=[host, @timestamp]) | select(host) | bucket(span=1h)"#,
+    );
+    let projected = check(
+        r#"readPersistedAggregation("hourly", view=v, include=[host]) | select(host) | bucket(span=1h)"#,
     );
     assert!(has(&projected, "CQL_DROPPED_FIELD"));
     assert!(
