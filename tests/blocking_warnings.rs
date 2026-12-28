@@ -431,6 +431,11 @@ const CASES: &[(&str, &str, &str)] = &[
         "test(LogonTime * 1000 > start())",
     ),
     (
+        "CQL_FUTURE_TIME",
+        "kind=a | join({kind=b}, field=user, start=2d, end=-1d) | count()",
+        "kind=a | join({kind=b}, field=user, start=2d, end=1d) | count()",
+    ),
+    (
         "CQL_UNUSED_LOWER",
         "lower(user) | groupBy(user, limit=max)",
         "user := lower(user) | groupBy(user, limit=max)",

@@ -3483,28 +3483,27 @@ impl Checker<'_> {
                         true,
                     );
                 }
-                if matches!(spec.name, "setTimeInterval" | "defineTable")
-                    && let Value::String(text) = value
-                    && let Some(duration) = text.strip_prefix('-')
-                    && duration.starts_with(char::is_whitespace)
-                    && super::plan::duration(duration.trim_start())
-                {
+                if let Some(lookback) = after_minus_sign(value, runtime_forms) {
+                    let target = if spec.name == "setTimeInterval" {
+                        "to the future"
+                    } else {
+                        "past the end of the main query's time interval"
+                    };
                     self.emit(
-                        "CQL_ARGUMENT_VALUE",
-                        format!("Put the minus sign in '{name}' immediately before the duration, as in \"-5m\"."),
+                        "CQL_FUTURE_TIME",
+                        format!("A minus sign in '{name}' points {target}. A time without a sign looks back, so write {name}={}.", lookback.render()),
                         Some(c),
-                        false,
+                        true,
                     );
                     continue;
                 }
-                if spec.name != "join"
-                    && value
-                        .text()
-                        .is_some_and(|text| text.trim_start().starts_with('+'))
+                if value
+                    .text()
+                    .is_some_and(|text| text.trim_start().starts_with('+'))
                 {
                     self.unsupported(
                         "CQL_UNSUPPORTED_DURATION",
-                        format!("'{name}' starts with a plus sign, which {} does not support. Write a lookback such as 5m, or epoch milliseconds.", spec.name),
+                        format!("'{name}' starts with a plus sign, which {} does not support. Write now, a lookback such as 5m, or epoch milliseconds.", spec.name),
                         Some(c),
                         false,
                     );
@@ -3514,23 +3513,21 @@ impl Checker<'_> {
                     && argument_type(value, spec.argument_kind(name).expect("interval argument"))
                 {
                     let runtime = if runtime_forms {
-                        ", an anchored time, a calendar time,"
+                        ", an anchored time such as now@d, a calendar time,"
                     } else {
                         ","
                     };
                     self.unsupported(
                         "CQL_UNSUPPORTED_DURATION",
-                        format!("For '{name}', write now, a positive duration, a signed offset{runtime} or epoch milliseconds."),
+                        format!("For '{name}', write now, a lookback such as 2d{runtime} or epoch milliseconds."),
                         Some(c),
                         false,
                     );
                 }
             }
             let [start, end] = endpoints;
-            let end = end.or_else(|| {
-                (spec.name == "setTimeInterval" && !args.contains_key("end"))
-                    .then_some(IntervalValue::Relative(0))
-            });
+            let end =
+                end.or_else(|| (!args.contains_key("end")).then_some(IntervalValue::Relative(0)));
             if matches!(start, Some(IntervalValue::Runtime))
                 || matches!(end, Some(IntervalValue::Runtime))
             {
@@ -3544,11 +3541,11 @@ impl Checker<'_> {
                 (start, end),
                 (Some(IntervalValue::Relative(start)), Some(IntervalValue::Relative(end)))
                     | (Some(IntervalValue::Absolute(start)), Some(IntervalValue::Absolute(end)))
-                    if start > end
+                    if start >= end
             ) {
                 self.emit(
                     "CQL_TIME_INTERVAL_ORDER",
-                    "The start of the interval must not follow its end.",
+                    "The start of the interval must come before its end.",
                     Some(c),
                     false,
                 );
@@ -8151,16 +8148,37 @@ pub(super) fn anchored_time_point(text: &str) -> bool {
     true
 }
 
+/// The time after a leading minus sign. The platform reads `1d` as a day before the reference
+/// time and `-1d` as a day after it.
+fn after_minus_sign(value: &Value, runtime_forms: bool) -> Option<Value> {
+    let time = match value {
+        Value::Unary { op, value } if op == "-" => value.as_ref().clone(),
+        Value::String(text) => Value::String(text.strip_prefix('-')?.trim_start().into()),
+        _ => return None,
+    };
+    time.text()
+        .is_some_and(|text| {
+            super::plan::duration(text) || runtime_forms && anchored_time_point(text)
+        })
+        .then_some(time)
+}
+
 fn interval_value(value: &Value, runtime_forms: bool) -> Option<IntervalValue> {
     if let Some(epoch) = long_literal(value) {
-        return Some(IntervalValue::Absolute(i128::from(epoch) * 1_000_000));
+        return (epoch >= 0).then_some(IntervalValue::Absolute(i128::from(epoch) * 1_000_000));
+    }
+    if let Some(ahead) = after_minus_sign(value, runtime_forms) {
+        return Some(match super::plan::duration_millis(ahead.text()?) {
+            Some(duration) => IntervalValue::Relative(i128::from(duration) * 1_000_000),
+            None => IntervalValue::Runtime,
+        });
     }
     match value {
         Value::String(text) | Value::Word(text) => {
             if text == "now" {
                 Some(IntervalValue::Relative(0))
             } else if let Ok(epoch) = text.parse::<i64>() {
-                Some(IntervalValue::Absolute(i128::from(epoch) * 1_000_000))
+                (epoch >= 0).then_some(IntervalValue::Absolute(i128::from(epoch) * 1_000_000))
             } else if runtime_forms
                 && (anchored_time_point(text)
                     || text.strip_prefix("calendar: ").is_some_and(|calendar| {
@@ -8169,28 +8187,11 @@ fn interval_value(value: &Value, runtime_forms: bool) -> Option<IntervalValue> {
                     }))
             {
                 Some(IntervalValue::Runtime)
-            } else if let Some(duration) =
-                super::plan::duration_millis(text).filter(|duration| *duration > 0)
-            {
-                Some(IntervalValue::Relative(-i128::from(duration) * 1_000_000))
             } else {
-                super::plan::signed_duration(text)
-                    .filter(|duration| *duration != 0)
-                    .map(|duration| IntervalValue::Relative(duration * 1_000_000))
+                super::plan::duration_millis(text)
+                    .filter(|duration| *duration > 0)
+                    .map(|duration| IntervalValue::Relative(-i128::from(duration) * 1_000_000))
             }
-        }
-        Value::Unary { op, value } if matches!(op.as_str(), "+" | "-") => {
-            let Value::Word(text) = value.as_ref() else {
-                return None;
-            };
-            let duration =
-                i128::from(super::plan::duration_millis(text).filter(|duration| *duration > 0)?)
-                    * 1_000_000;
-            Some(IntervalValue::Relative(if op == "-" {
-                -duration
-            } else {
-                duration
-            }))
         }
         _ => None,
     }

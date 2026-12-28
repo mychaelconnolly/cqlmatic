@@ -2771,10 +2771,11 @@ impl Parser<'_> {
                             || super::validate::anchored_time_point(text)))
                 {
                     p.pos = start + 1;
-                    return p.fail(
-                        "Put the minus sign immediately before the time value, as in -5m.",
-                        false,
+                    let message = format!(
+                        "Remove the minus sign and write {}. A time without a sign looks back.",
+                        value.render()
                     );
+                    return p.fail(&message, false);
                 }
                 Value::Unary {
                     op: "-".into(),
