@@ -1003,6 +1003,64 @@ fn census_sources(rows: &[Value], sources: &mut Vec<Scope>) -> Result<(), Diagno
     }
     Ok(())
 }
+/// Stop after the census if the run can never measure all its sources. `lost` is the number of
+/// searches that were counted and gave no answer.
+pub(crate) fn check_census(
+    r: &DiscoverRequest,
+    answers: &BTreeMap<String, Vec<Value>>,
+    lost: usize,
+) -> Result<(), Diagnostic> {
+    let answer = |p: &Probe| answers.get(&probe_id(r.repository(), p));
+    let (mut found, mut sources) = (Vec::new(), r.sources.clone());
+    if r.census
+        && let Some(rows) = answer(&census_probe(r)?)
+    {
+        census_sources(rows, &mut found)?;
+        census_sources(rows, &mut sources)?;
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    let (mut least, mut most) = (1, 1);
+    for s in &sources {
+        let (low, high) = live_source_searches(r, s, Graph::Current)?;
+        let p = volume_probe(r, s)?;
+        // Before its first search, only the census knows that a source has events.
+        let live = match answer(&p) {
+            Some(rows) => base_measurement(&p.kind, rows)?.0 > 0,
+            None => found.contains(s),
+        };
+        least += if live { low } else { 1 };
+        most += high;
+    }
+    let limit = r.max_queries as usize;
+    if least + lost <= limit {
+        return Ok(());
+    }
+    let needed = if least < most {
+        format!("at least {least} searches, and more if sources have many fields")
+    } else {
+        format!("{least} searches")
+    };
+    let without = match lost {
+        0 => String::new(),
+        1 => " and 1 search gave no answer".into(),
+        _ => format!(" and {lost} searches gave no answer"),
+    };
+    let way_on = if least > MAX_QUERIES as usize {
+        format!(
+            "One run sends at most {MAX_QUERIES}. Start new runs that set `census` to false and name fewer sources in `sources`."
+        )
+    } else if least > limit {
+        "Start a new run with a larger max_queries, or set `census` to false and name fewer sources in `sources`.".into()
+    } else {
+        "Start a new run. With a larger max_queries, it can also repeat searches that give no answer.".into()
+    };
+    Err(fail(&format!(
+        "The census is done, and this run has {} sources to measure. The whole run takes {needed}, but max_queries is {limit}{without}. No further search was sent. {way_on} The saved census answer lists the sources.",
+        sources.len()
+    )))
+}
 fn fieldset_name(row: &Value) -> Option<&str> {
     ["field", "fieldname", "name", "_field"]
         .into_iter()
@@ -3362,9 +3420,13 @@ impl<B: SearchBackend> Run<'_, B> {
     }
     fn measure(&mut self) -> Result<Pack, Diagnostic> {
         let mut sources = self.request.sources.clone();
+        let mut census = BTreeMap::new();
         if self.request.census {
-            let rows = self.execute(census_probe(self.request)?)?;
+            let p = census_probe(self.request)?;
+            let id = probe_id(self.request.repository(), &p);
+            let rows = self.execute(p)?;
             census_sources(&rows, &mut sources)?;
+            census.insert(id, rows);
         }
         if sources.is_empty() {
             return Err(fail(
@@ -3375,6 +3437,10 @@ impl<B: SearchBackend> Run<'_, B> {
             return Err(fail(
                 "More than 100 sources require an explicitly narrowed discovery run.",
             ));
+        }
+        // A run of an earlier plan and a replay go on as before.
+        if self.graph == Graph::Current && self.saved_captures.is_none() {
+            check_census(self.request, &census, 0)?;
         }
         // A source whose volume is zero takes no further search and stays out of the pack.
         let (mut live, mut bases) = (Vec::new(), Vec::new());

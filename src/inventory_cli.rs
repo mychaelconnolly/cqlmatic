@@ -6043,6 +6043,7 @@ fn action_brief(action: &Value) -> Value {
         "already_imported",
         "sources_registered",
         "parser_count",
+        "parsers_listed",
         "automatic_refresh_available",
         "inventory_work_evidence_limited",
         "run_index",
@@ -7926,7 +7927,13 @@ fn apply(
                 _ => unreachable!(),
             };
             let mut client = network::FalconClient::new(target, credentials)?;
-            let outcome = fetch_parsers(&mut client, max_pages, max_parsers, max_seconds)?;
+            let outcome = fetch_parsers(
+                &mut client,
+                &state.parsers,
+                max_pages,
+                max_parsers,
+                max_seconds,
+            )?;
             apply_parser_fetch(state, outcome, now)
         }
         InventoryAction::InspectParserLines { .. }
@@ -8837,6 +8844,10 @@ fn absolute_path(path: &Path) -> Result<String, Diagnostic> {
 trait ParserBackend {
     fn list(&mut self, offset: u32, limit: u32, deadline: Instant) -> Result<Value, Diagnostic>;
     fn detail(&mut self, id: &str, deadline: Instant) -> Result<Box<RawValue>, Diagnostic>;
+    /// HTTP status of the answer to the last request. None when no answer came.
+    fn last_status(&self) -> Option<u16> {
+        None
+    }
 }
 impl ParserBackend for network::FalconClient {
     fn list(&mut self, offset: u32, limit: u32, deadline: Instant) -> Result<Value, Diagnostic> {
@@ -8844,6 +8855,9 @@ impl ParserBackend for network::FalconClient {
     }
     fn detail(&mut self, id: &str, deadline: Instant) -> Result<Box<RawValue>, Diagnostic> {
         self.raw_parser(id, deadline)
+    }
+    fn last_status(&self) -> Option<u16> {
+        self.last_http_status()
     }
 }
 fn capture(value: &Value) -> Result<RawSnapshot, Diagnostic> {
@@ -8855,6 +8869,8 @@ fn capture(value: &Value) -> Result<RawSnapshot, Diagnostic> {
 struct ParserFetch {
     pages: Vec<ParserPage>,
     details: Vec<ParserSnapshot>,
+    listed: usize,
+    unreadable: Vec<String>,
     run: ParserRun,
 }
 fn apply_parser_fetch(
@@ -8885,18 +8901,24 @@ fn apply_parser_fetch(
             recorded_at: now.into(),
         });
     }
-    let mut reply = json!({"parser_count":state.parsers.len(),"run":outcome.run,"credentials_persisted":false,"parser_reviews":counts});
+    let mut reply = json!({"parser_count":state.parsers.len(),"parsers_listed":outcome.listed,"run":outcome.run,"credentials_persisted":false,"parser_reviews":counts});
+    if !outcome.unreadable.is_empty() {
+        reply["unreadable_parser_ids"] = json!(outcome.unreadable);
+    }
     if counts.suspended > 0 {
         reply["next_action"] = json!(SUSPENDED_PARSER_REVIEWS);
     }
     Ok(reply)
 }
+/// The most pages that one read of the parser list can ask for.
+const MAX_PARSER_PAGES: u32 = 100;
+
 fn validate_parser_budgets(
     max_pages: u32,
     max_parsers: u32,
     max_seconds: u64,
 ) -> Result<(), Diagnostic> {
-    if !(1..=100).contains(&max_pages)
+    if !(1..=MAX_PARSER_PAGES).contains(&max_pages)
         || !(1..=10_000).contains(&max_parsers)
         || !(1..=900).contains(&max_seconds)
     {
@@ -8908,6 +8930,7 @@ fn validate_parser_budgets(
 }
 fn fetch_parsers(
     backend: &mut impl ParserBackend,
+    saved: &[ParserSnapshot],
     max_pages: u32,
     max_parsers: u32,
     max_seconds: u64,
@@ -8916,76 +8939,195 @@ fn fetch_parsers(
     let started = Instant::now();
     let started_at = discovery::timestamp();
     let deadline = started + Duration::from_secs(max_seconds);
+    let out_of_time = "The parser read reached its time limit, max_seconds.";
+    let in_time = || {
+        if Instant::now() < deadline {
+            return Ok(());
+        }
+        Err(Diagnostic::error("HTTP_DEADLINE", out_of_time))
+    };
     let mut pages = Vec::new();
-    let mut details = Vec::new();
     let mut ids = BTreeSet::new();
-    let mut offset = 0;
-    let result = (|| -> Result<(), Diagnostic> {
-        for _ in 0..max_pages {
-            if Instant::now() >= deadline {
-                return Err(fail(
-                    "Parser inventory deadline expired; completion remains pending.",
-                ));
-            }
-            let limit = 100.min(max_parsers.saturating_sub(ids.len() as u32));
-            if limit == 0 {
-                break;
-            }
+    let mut total = None;
+    let mut list_ended = false;
+    let mut result = (|| -> Result<(), Diagnostic> {
+        while !list_ended && pages.len() < max_pages as usize {
+            in_time()?;
+            let offset = ids.len() as u32;
             let page = ParserPage {
                 offset,
-                limit,
-                snapshot: capture(&backend.list(offset, limit, deadline)?)?,
+                limit: 100,
+                snapshot: capture(&backend.list(offset, 100, deadline)?)?,
             };
             let parsed = parse_catalog_page(&page)?;
-            offset += parsed.ids.len() as u32;
-            for id in parsed.ids {
-                if !ids.insert(id) {
-                    return Err(fail("Native parser catalog repeated an ID."));
-                }
+            if parsed.ids.iter().any(|id| ids.contains(id)) {
+                return Err(fail("Native parser catalog repeated an ID."));
             }
-            let complete = parsed.total.is_some_and(|n| n == ids.len() as u64);
+            total = parsed.total;
+            list_ended = parsed.ids.is_empty();
+            ids.extend(parsed.ids);
+            list_ended |= total == Some(ids.len() as u64);
             pages.push(page);
-            if complete {
-                break;
-            }
-            if offset > 9999
-                || pages
-                    .last()
-                    .is_some_and(|p| parse_catalog_page(p).is_ok_and(|p| p.ids.is_empty()))
-            {
-                break;
-            }
-        }
-        for id in ids {
-            if Instant::now() >= deadline {
-                return Err(fail(
-                    "Parser detail deadline expired; completion remains pending.",
-                ));
-            }
-            details.push(parse_parser(
-                &id,
-                RawSnapshot::new(
-                    backend.detail(&id, deadline)?.get().as_bytes(),
-                    &discovery::timestamp(),
-                )?,
-            )?);
         }
         Ok(())
     })();
+    let complete = total == Some(ids.len() as u64);
+    // Only a complete list can tell a deleted parser from one that it does not reach.
+    let replaces = complete || saved.iter().all(|parser| ids.contains(&parser.id));
+    let mut details = Vec::new();
+    let mut unreadable = Vec::new();
+    let mut limit_reached = false;
+    if replaces && result.is_ok() {
+        let dates: BTreeMap<_, _> = saved
+            .iter()
+            .map(|p| {
+                (
+                    &p.id,
+                    environment::exact_time_key(&p.snapshot.retrieved_at).ok(),
+                )
+            })
+            .collect();
+        // Parsers without a saved definition come first, then the oldest definitions.
+        let mut order: Vec<_> = ids.iter().collect();
+        order.sort_by_key(|id| dates.get(id));
+        result = (|| {
+            let mut errors_in_a_row = 0;
+            for id in order {
+                if details.len() == max_parsers as usize {
+                    limit_reached = !dates.contains_key(id);
+                    break;
+                }
+                in_time()?;
+                let read = backend.detail(id, deadline).and_then(|raw| {
+                    parse_parser(
+                        id,
+                        RawSnapshot::new(raw.get().as_bytes(), &discovery::timestamp())?,
+                    )
+                });
+                let error = match read {
+                    Ok(parser) => {
+                        details.push(parser);
+                        errors_in_a_row = 0;
+                        continue;
+                    }
+                    Err(error) => error,
+                };
+                let status = backend.last_status();
+                // The status of a failed sign-in says nothing about this parser.
+                if error.code.starts_with("AUTH_") || matches!(status, None | Some(401 | 429)) {
+                    return Err(error);
+                }
+                let reason = match status {
+                    Some(status) if status >= 400 => format!("HTTP {status}"),
+                    _ => error.message.trim_end_matches('.').to_owned(),
+                };
+                unreadable.push((id.clone(), reason));
+                // Any other answer may concern this parser alone, but not three times in a row.
+                errors_in_a_row = match status {
+                    Some(403 | 404) => 0,
+                    _ => errors_in_a_row + 1,
+                };
+                if errors_in_a_row == 3 {
+                    return Err(error);
+                }
+            }
+            Ok(())
+        })();
+    }
+    let (pages_completed, parsers_completed) = (pages.len(), details.len());
+    if replaces {
+        let read: BTreeSet<_> = details.iter().map(|p| p.id.clone()).collect();
+        details.extend(
+            saved
+                .iter()
+                .filter(|p| ids.contains(&p.id) && !read.contains(&p.id))
+                .cloned(),
+        );
+        details.sort_by(|a, b| a.id.cmp(&b.id));
+    } else {
+        pages.clear();
+    }
+
+    let mut code = None;
+    let mut report = Vec::new();
+    if let Err(error) = result {
+        report.push(if error.code == "HTTP_DEADLINE" {
+            out_of_time.into()
+        } else {
+            format!("{}.", error.message.trim_end().trim_end_matches('.'))
+        });
+        code = Some(error.code);
+    }
+    if !unreadable.is_empty() {
+        let named: Vec<_> = unreadable
+            .iter()
+            .take(10)
+            .map(|(id, reason)| format!("{id} ({reason})"))
+            .collect();
+        let more = match unreadable.len() - named.len() {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        report.push(format!(
+            "These parsers could not be read: {}{more}. Check that they still exist and that the key may read them.",
+            named.join(", ")
+        ));
+        code.get_or_insert_with(|| "PARSER_UNREADABLE".into());
+    }
+    if limit_reached {
+        report.push("The parser read reached its limit, max_parsers.".into());
+        code.get_or_insert_with(|| "PARSER_LIMIT".into());
+    }
+    if !complete && pages_completed > 0 {
+        report.push(format!(
+            "The list is not complete: it has {} of {} parsers.",
+            ids.len(),
+            total.map_or("an unknown number of".into(), |total| total.to_string())
+        ));
+        if !list_ended && pages_completed == max_pages as usize {
+            report.push(if max_pages < MAX_PARSER_PAGES {
+                "Use a larger max_pages.".into()
+            } else {
+                format!("One read lists at most {MAX_PARSER_PAGES} pages, so this list cannot be read in full, and the full map stays incomplete. You can still review and bind the parsers that are saved.")
+            });
+        }
+        code.get_or_insert_with(|| "PARSER_LIMIT".into());
+    }
+    let failure = code.map(|code| {
+        if !replaces {
+            report.push("The saved parsers were not changed.".into());
+        } else if !ids.is_empty() {
+            let earlier = match details.len() - parsers_completed {
+                0 => String::new(),
+                earlier => format!(", {earlier} of them from an earlier read"),
+            };
+            report.push(format!(
+                "{} of {} listed parsers are saved{earlier}.",
+                details.len(),
+                ids.len()
+            ));
+            if details.len() < ids.len() {
+                report.push("Read the parsers again to get the missing ones first.".into());
+            }
+        }
+        Diagnostic::error(&code, report.join(" "))
+    });
     let run = ParserRun {
         started_at,
         max_pages,
         max_parsers,
         max_seconds,
-        pages_completed: pages.len(),
-        parsers_completed: details.len(),
+        pages_completed,
+        parsers_completed,
         elapsed_seconds: started.elapsed().as_secs_f64(),
-        failure: result.err(),
+        failure,
     };
     // Successful captures survive a later deadline or transport failure.
     Ok(ParserFetch {
         pages,
         details,
+        listed: ids.len(),
+        unreadable: unreadable.into_iter().map(|(id, _)| id).collect(),
         run,
     })
 }
@@ -12052,12 +12194,12 @@ mod tests {
     #[test]
     fn native_inventory_is_bounded_and_fetches_exact_ids_offline() {
         let mut backend = Native { calls: vec![] };
-        let captured = fetch_parsers(&mut backend, 2, 5, 10).unwrap();
-        assert_eq!(backend.calls, ["list:0:5", "detail:synthetic-id"]);
+        let captured = fetch_parsers(&mut backend, &[], 2, 5, 10).unwrap();
+        assert_eq!(backend.calls, ["list:0:100", "detail:synthetic-id"]);
         assert_eq!(captured.pages.len(), 1);
         assert_eq!(captured.details[0].declarations.fields, ["user"]);
         assert!(captured.run.failure.is_none());
-        assert!(fetch_parsers(&mut backend, 0, 5, 10).is_err());
+        assert!(fetch_parsers(&mut backend, &[], 0, 5, 10).is_err());
     }
 
     #[test]
@@ -12082,12 +12224,17 @@ mod tests {
                 .unwrap())
             }
         }
-        let capture = fetch_parsers(&mut Partial, 2, 10, 10).unwrap();
+        let capture = fetch_parsers(&mut Partial, &[], 2, 10, 10).unwrap();
         assert_eq!(capture.pages.len(), 1);
         assert_eq!(capture.details.len(), 1);
         assert_eq!(capture.run.pages_completed, 1);
         assert_eq!(capture.run.parsers_completed, 1);
-        assert_eq!(capture.run.failure.as_ref().unwrap().code, "HTTP_DEADLINE");
+        let failure = capture.run.failure.as_ref().unwrap();
+        assert_eq!(failure.code, "HTTP_DEADLINE");
+        assert_eq!(
+            failure.message,
+            "The parser read reached its time limit, max_seconds. 1 of 2 listed parsers are saved. Read the parsers again to get the missing ones first."
+        );
         let brief = action_brief(&json!({"parser_count":1,"run":capture.run}));
         assert_eq!(brief["outcome"], "incomplete");
         assert_eq!(brief["diagnostics"][0]["code"], "HTTP_DEADLINE");
@@ -12102,7 +12249,7 @@ mod tests {
         impl ParserBackend for Interrupted {
             fn list(&mut self, _: u32, _: u32, _: Instant) -> Result<Value, Diagnostic> {
                 if self.first_page {
-                    Ok(json!({"resources":["first","second"],"meta":{"pagination":{"total":2}}}))
+                    Ok(json!({"resources":["first","third"],"meta":{"pagination":{"total":2}}}))
                 } else {
                     Err(fail("Synthetic catalog failure"))
                 }
@@ -12144,7 +12291,14 @@ mod tests {
         state.parsers.push(parser);
         let before = serde_json::to_value(&state).unwrap();
 
-        let failed = fetch_parsers(&mut Interrupted { first_page: false }, 1, 2, 10).unwrap();
+        let failed = fetch_parsers(
+            &mut Interrupted { first_page: false },
+            &state.parsers,
+            1,
+            2,
+            10,
+        )
+        .unwrap();
         let mut preserved = state.clone();
         let reply = apply_parser_fetch(&mut preserved, failed, now).unwrap();
         assert_eq!(preserved.parser_runs.len(), 1);
@@ -12164,7 +12318,14 @@ mod tests {
             json!({"kept":1,"carried":0,"suspended":0,"restored":0})
         );
 
-        let partial = fetch_parsers(&mut Interrupted { first_page: true }, 1, 2, 10).unwrap();
+        let partial = fetch_parsers(
+            &mut Interrupted { first_page: true },
+            &state.parsers,
+            1,
+            2,
+            10,
+        )
+        .unwrap();
         let reply = apply_parser_fetch(&mut state, partial, now).unwrap();
         assert_eq!(state.parsers[0].id, "first");
         assert!(
@@ -12181,5 +12342,270 @@ mod tests {
             );
             assert_eq!(view["next_action"], SUSPENDED_PARSER_REVIEWS);
         }
+    }
+
+    /// A parser catalog with one status per parser that the API does not hand out.
+    #[derive(Default)]
+    struct Catalog {
+        ids: Vec<String>,
+        refused: BTreeMap<String, Option<u16>>,
+        broken: BTreeSet<String>,
+        lists_until: Option<u32>,
+        /// What the list says about its length. It is right without this.
+        total: Option<usize>,
+        signed_out: bool,
+        read: Vec<String>,
+        status: Option<u16>,
+    }
+    impl Catalog {
+        fn new(count: usize) -> Self {
+            Self {
+                ids: (0..count).map(|n| format!("example-{n:03}")).collect(),
+                ..Self::default()
+            }
+        }
+    }
+    impl ParserBackend for Catalog {
+        fn list(&mut self, offset: u32, limit: u32, _: Instant) -> Result<Value, Diagnostic> {
+            if self.lists_until.is_some_and(|until| offset >= until) {
+                return Err(Diagnostic::error("HTTP_STATUS", "Synthetic list failure "));
+            }
+            let page: Vec<_> = self
+                .ids
+                .iter()
+                .skip(offset as usize)
+                .take(limit as usize)
+                .collect();
+            Ok(
+                json!({"resources":page,"meta":{"pagination":{"offset":offset,"total":self.total.unwrap_or(self.ids.len())}}}),
+            )
+        }
+        fn detail(&mut self, id: &str, _: Instant) -> Result<Box<RawValue>, Diagnostic> {
+            self.read.push(id.into());
+            if let Some(status) = self.refused.get(id) {
+                self.status = *status;
+                let code = if self.signed_out {
+                    "AUTH_REJECTED"
+                } else {
+                    "HTTP_STATUS"
+                };
+                return Err(Diagnostic::error(code, "Synthetic refusal."));
+            }
+            self.status = Some(200);
+            let script = if self.broken.contains(id) {
+                Value::Null
+            } else {
+                json!("user := \"synthetic\"")
+            };
+            Ok(serde_json::value::to_raw_value(
+                &json!({"resources":[{"id":id,"name":id,"script":script}]}),
+            )
+            .unwrap())
+        }
+        fn last_status(&self) -> Option<u16> {
+            self.status
+        }
+    }
+    /// One `fetch-parsers` request: the read, and the full reply after it is saved.
+    fn read_parsers(
+        state: &mut InventoryState,
+        backend: &mut impl ParserBackend,
+        max_pages: u32,
+        max_parsers: u32,
+    ) -> Value {
+        let outcome = fetch_parsers(backend, &state.parsers, max_pages, max_parsers, 60).unwrap();
+        apply_parser_fetch(state, outcome, "2026-01-02T00:00:00Z").unwrap()
+    }
+    fn catalog_progress(state: &InventoryState) -> Progress {
+        inventory::assess(state, &[]).unwrap().parser_catalog
+    }
+
+    #[test]
+    fn a_parser_read_goes_on_after_a_parser_that_cannot_be_read() {
+        let mut state = InventoryState::new("2026-01-01T00:00:00Z").unwrap();
+        let mut backend = Catalog::new(12);
+        backend.refused.insert("example-003".into(), Some(404));
+        backend.refused.insert("example-006".into(), Some(403));
+        backend.broken.insert("example-008".into());
+        let reply = read_parsers(&mut state, &mut backend, 10, 100);
+        assert_eq!(backend.read.len(), 12);
+        assert_eq!(state.parsers.len(), 9);
+        let failure = &reply["run"]["failure"];
+        assert_eq!(failure["code"], "PARSER_UNREADABLE");
+        let message = failure["message"].as_str().unwrap();
+        for part in [
+            "example-003 (HTTP 404)",
+            "example-006 (HTTP 403)",
+            "example-008",
+            "9 of 12 listed parsers are saved",
+        ] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        assert_eq!(reply["parsers_listed"], 12);
+        assert_eq!(reply["parser_count"], 9);
+        assert_eq!(
+            reply["unreadable_parser_ids"],
+            json!(["example-003", "example-006", "example-008"])
+        );
+        assert_eq!(catalog_progress(&state), Progress::Pending);
+        let brief = action_brief(&reply);
+        assert_eq!(brief["outcome"], "incomplete");
+        assert_eq!(brief["parsers_listed"], 12);
+        assert_eq!(brief["parser_count"], 9);
+
+        // Readable again: the next read closes the gap, and those three come first.
+        let mut backend = Catalog::new(12);
+        let reply = read_parsers(&mut state, &mut backend, 10, 100);
+        assert_eq!(
+            backend.read[..3],
+            ["example-003", "example-006", "example-008"]
+        );
+        assert!(reply["run"]["failure"].is_null(), "{reply}");
+        assert!(reply.get("unreadable_parser_ids").is_none());
+        assert_eq!(catalog_progress(&state), Progress::Done);
+    }
+
+    #[test]
+    fn a_parser_read_that_reaches_its_limit_says_so_and_the_next_one_reads_the_rest() {
+        let mut state = InventoryState::new("2026-01-01T00:00:00Z").unwrap();
+        let mut backend = Catalog::new(150);
+        let reply = read_parsers(&mut state, &mut backend, 10, 100);
+        assert_eq!(state.parsers.len(), 100);
+        let failure = &reply["run"]["failure"];
+        assert_eq!(failure["code"], "PARSER_LIMIT", "{failure}");
+        let message = failure["message"].as_str().unwrap();
+        assert!(message.contains("max_parsers"), "{message}");
+        assert!(message.contains("100 of 150 listed parsers are saved"));
+        assert_eq!(reply["parsers_listed"], 150);
+        assert_eq!(action_brief(&reply)["outcome"], "incomplete");
+        assert_eq!(catalog_progress(&state), Progress::Pending);
+
+        let first = std::mem::take(&mut backend.read);
+        let reply = read_parsers(&mut state, &mut backend, 10, 100);
+        assert_eq!(backend.read.len(), 100);
+        assert!(backend.read[..50].iter().all(|id| !first.contains(id)));
+        assert_eq!(state.parsers.len(), 150);
+        assert!(reply["run"]["failure"].is_null(), "{reply}");
+        assert_eq!(catalog_progress(&state), Progress::Done);
+
+        // The third read takes the parsers whose saved definitions are the oldest.
+        let second = std::mem::take(&mut backend.read);
+        read_parsers(&mut state, &mut backend, 10, 50);
+        assert_eq!(backend.read.len(), 50);
+        assert!(backend.read.iter().all(|id| !second.contains(id)));
+
+        // A refused parser does not hide that the limit was reached.
+        let mut state = InventoryState::new("2026-01-01T00:00:00Z").unwrap();
+        let mut refusing = Catalog::new(12);
+        refusing.refused.insert("example-000".into(), Some(404));
+        let reply = read_parsers(&mut state, &mut refusing, 10, 5);
+        let message = reply["run"]["failure"]["message"].as_str().unwrap();
+        assert!(message.contains("example-000 (HTTP 404)"), "{message}");
+        assert!(message.contains("max_parsers"), "{message}");
+        assert!(message.contains("5 of 12 listed parsers are saved"));
+
+        // A list that ends too early is not a complete catalog either.
+        let mut state = InventoryState::new("2026-01-01T00:00:00Z").unwrap();
+        let reply = read_parsers(&mut state, &mut backend, 1, 1000);
+        let message = reply["run"]["failure"]["message"].as_str().unwrap();
+        assert!(message.contains("100 of 150"), "{message}");
+        assert!(message.contains("max_pages"), "{message}");
+        assert_eq!(catalog_progress(&state), Progress::Pending);
+    }
+
+    #[test]
+    fn a_parser_read_stops_during_an_outage_and_keeps_the_saved_definitions() {
+        let mut state = InventoryState::new("2026-01-01T00:00:00Z").unwrap();
+        let mut backend = Catalog::new(12);
+        read_parsers(&mut state, &mut backend, 10, 100);
+        let parser = state.parsers[7].clone();
+        state.parser_exclusions.push(ParserExclusion {
+            parser_id: parser.id.clone(),
+            parser_sha256: parser.snapshot.sha256.clone(),
+            reviewed_at: "2026-01-01T00:00:00Z".into(),
+            reason: "Synthetic exclusion".into(),
+        });
+        // Without an answer, or without the right to read, one request is enough.
+        // An error of the server may concern one parser, so that takes three in a row.
+        // A refused sign-in says nothing about a parser.
+        for (status, signed_out, requests) in [
+            (None, false, 3),
+            (Some(401), false, 3),
+            (Some(429), false, 3),
+            (Some(503), false, 5),
+            (Some(403), true, 3),
+            (Some(503), true, 3),
+        ] {
+            let mut state = state.clone();
+            let mut backend = Catalog::new(12);
+            backend.signed_out = signed_out;
+            for id in &backend.ids[2..] {
+                backend.refused.insert(id.clone(), status);
+            }
+            let reply = read_parsers(&mut state, &mut backend, 10, 100);
+            assert_eq!(backend.read.len(), requests, "{status:?}");
+            let message = reply["run"]["failure"]["message"].as_str().unwrap();
+            assert!(message.contains("Synthetic refusal."), "{message}");
+            assert_eq!(message.contains("could not be read"), requests == 5);
+            assert!(message.contains("12 of 12"), "{status:?}: {message}");
+            assert!(message.contains("10 of them from an earlier read"));
+            assert_eq!(state.parsers.len(), 12);
+            assert_eq!(state.parser_exclusions.len(), 1);
+            assert_eq!(reply["parser_reviews"]["suspended"], 0);
+        }
+        // One parser with a lasting server error does not hide the others.
+        let mut state = InventoryState::new("2026-01-01T00:00:00Z").unwrap();
+        let mut backend = Catalog::new(12);
+        backend.refused.insert("example-000".into(), Some(500));
+        backend.refused.insert("example-001".into(), Some(500));
+        backend.refused.insert("example-005".into(), Some(500));
+        read_parsers(&mut state, &mut backend, 10, 100);
+        assert_eq!(state.parsers.len(), 9);
+    }
+
+    #[test]
+    fn a_parser_list_that_ends_early_replaces_nothing_that_it_does_not_reach() {
+        let mut state = InventoryState::new("2026-01-01T00:00:00Z").unwrap();
+        read_parsers(&mut state, &mut Catalog::new(150), 10, 1000);
+        assert_eq!(state.parsers.len(), 150);
+        let mut failing = Catalog::new(150);
+        failing.lists_until = Some(100);
+        // These two end with an empty page before they have the number that they promised.
+        let short = |ids| {
+            let mut backend = Catalog::new(ids);
+            backend.total = Some(150);
+            backend
+        };
+        for (mut backend, max_pages, listed, reason) in [
+            (failing, 10, 100, "Synthetic list failure."),
+            (Catalog::new(150), 1, 100, "max_pages"),
+            (short(0), 10, 0, "not complete"),
+            (short(120), 10, 120, "not complete"),
+        ] {
+            let mut state = state.clone();
+            let reply = read_parsers(&mut state, &mut backend, max_pages, 1000);
+            let message = reply["run"]["failure"]["message"].as_str().unwrap();
+            assert!(message.contains(reason), "{message}");
+            assert!(message.contains(&format!("{listed} of 150")), "{message}");
+            assert!(message.contains("were not changed"), "{message}");
+            assert_eq!(state.parsers.len(), 150);
+            assert_eq!(state.parser_pages.len(), 2);
+            assert_eq!(catalog_progress(&state), Progress::Done);
+        }
+        // No read can list more pages than this, so a larger number is no way on.
+        let mut large = InventoryState::new("2026-01-01T00:00:00Z").unwrap();
+        let reply = read_parsers(&mut large, &mut Catalog::new(10_001), 100, 10);
+        let message = reply["run"]["failure"]["message"].as_str().unwrap();
+        assert!(message.contains("10000 of 10001"), "{message}");
+        assert!(message.contains("at most 100 pages"), "{message}");
+        assert!(!message.contains("larger max_pages"), "{message}");
+        assert_eq!(large.parsers.len(), 10);
+        // A complete list without a saved parser removes its definition.
+        let mut backend = Catalog::new(150);
+        backend.ids.remove(4);
+        let reply = read_parsers(&mut state, &mut backend, 10, 1000);
+        assert!(reply["run"]["failure"].is_null(), "{reply}");
+        assert_eq!(state.parsers.len(), 149);
+        assert_eq!(catalog_progress(&state), Progress::Done);
     }
 }
