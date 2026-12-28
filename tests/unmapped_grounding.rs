@@ -3234,13 +3234,19 @@ fn unnamed_first_arguments_keep_named_field_grounding_and_outputs() {
             Some(&mapped),
             true,
         );
+        assert_eq!(
+            unknown.outcome,
+            Outcome::NeedsContext,
+            "{unnamed}: {unknown:?}"
+        );
         assert!(
             unknown
-                .diagnostics
+                .grounding
+                .missing
                 .iter()
-                .any(|d| d.code == "CQL_UNMAPPED_FIELD" && d.message.contains("unseen")),
+                .any(|requirement| requirement.contains("unseen")),
             "{unnamed}: {:?}",
-            unknown.diagnostics
+            unknown.grounding
         );
         let duplicate = format!("{name}({value}, {argument}={value}, {options})");
         let result = check(&duplicate, None, false);
