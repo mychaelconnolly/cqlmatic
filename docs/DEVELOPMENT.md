@@ -80,6 +80,45 @@ Unit and property tests cover parser contexts/budgets, escaping, strict English 
 
 Use minimal synthetic fixtures with explicit expected results. Cover unsupported inputs and operational errors as well as successful requests. Add a focused regression when changing non-trivial behavior.
 
+### Tests with generated inputs
+
+Some rules have too many cases to list by hand. A `tests/generated_*.rs` file states such rules, builds many small maps, queries or runs, runs the real code on them and compares its answers with the rule.
+
+Write one when a change decides what a check, a generated query, an import or a merge reports, and none of these is true:
+
+| If | Do this instead |
+| --- | --- |
+| Only CrowdStrike's product knows the right answer | Cite its published documentation and keep a fixed example |
+| Every possible input can be listed | Loop over all of them |
+| Two careful people could disagree about the rule | Settle the rule first |
+| The mistake shows only on another system, client or older saved file | Test it there |
+| One case takes seconds | Use fixed examples below, at and above the limit |
+
+1. Write the rule before the fix, in one sentence that someone who uses CQLmatic would agree with. Put it above the test. Whoever writes the test works from that sentence and does not look at the fix.
+2. Get the expected answer without the code under test. Run the query's filter on a few concrete events, compare with a second and simpler implementation, run the same input with one part removed, or write it in another way that the code already answers right.
+3. Show that the test fails on the code before the fix: with the built-in seed, with at least three of five other seeds, and in each mode that it covers, such as ordinary and strict checks. Read the smallest example it prints. If that does not show what a user loses, change the inputs.
+4. With the fix in place, break the code on purpose in several ways a fix could go wrong. For each of them some test has to fail; add an example test where none does.
+5. Count the inputs that exercise the rule and fail when there are too few. A generator that never reaches the rule passes forever. An input exercises the rule if code that breaks the rule would answer it differently. Set the limit just under half of the lowest count over ten seeds.
+6. On failure, print the query, the map and both answers.
+7. Fix the seed, keep no regression file, and stay under about three seconds for the file in a debug build.
+
+`holds` in `tests/generated_grounding.rs` fixes the seed and checks the count.
+
+A generated test does not replace the focused regression for a change. The change that fixes a mistake adds the test and, as a plain example, the input that showed the mistake. When a mistake gets past a generated test, widen its inputs until the test finds it, and only then fix it. If the mistake has happened before, it also adds a row to the rule table of `AGENTS.md`.
+
+Every run uses the same inputs. `PROPTEST_RNG_SEED=1 ./dev test --offline --locked --test generated_grounding` tries others. Before a pull request that changes one of these rules, and before a release, run ten new seeds with many more inputs:
+
+```sh
+for run in 1 2 3 4 5 6 7 8 9 10; do
+  seed=$(date +%s) && echo "seed $seed"
+  PROPTEST_RNG_SEED=$seed PROPTEST_CASES=100000 ./dev test --release --offline --locked --test 'generated_*' || break
+done
+```
+
+To repeat a failure, set the seed that was printed last and the same `PROPTEST_CASES`.
+
+### Tooling and website
+
 For release tooling, run the standard-library checks:
 
 ```sh
