@@ -566,6 +566,265 @@ fn measured(
 }
 
 #[test]
+fn residual_planning_and_update_import_use_the_same_field_date() {
+    for late_import in [false, true] {
+        let wf = Workflow::new();
+        wf.confirm();
+        wf.call(json!({"kind":"set-discovery-mode","mode":"full"}));
+        let mut negative = measured(11, 10, Some(true), Some(false), "prov:original");
+        negative.data.fields[0]["observation_window"] = Value::Null;
+        reseal(&mut negative);
+        if late_import {
+            let mut without_field = negative.clone();
+            without_field.data.fields.clear();
+            reseal(&mut without_field);
+            wf.import(&without_field, None);
+            negative.created_at = day(16);
+            reseal(&mut negative);
+        }
+        let imported = wf.import(&negative, Some("update"));
+        let source_id = &imported["status"]["sources"][0]["source_id"];
+        let overlap = measured(12, 12, Some(true), Some(true), "prov:overlap");
+        let overlapped = wf.import(&overlap, Some("update"));
+        assert_eq!(
+            overlapped["action"]["not_applied"][0]["reason"],
+            "unorderable-against-negative"
+        );
+
+        let prepare = |end, retry| {
+            wf.call(
+                json!({"kind":"prepare-native-residual","source_id":source_id,
+                "start":day(end - 1),"end":day(end),"max_fields":1,
+                "max_queries":40,"max_seconds":600,"retry":retry}),
+            )["action"]
+                .clone()
+        };
+        for retry in [false, true] {
+            let result = prepare(13, retry);
+            if late_import {
+                assert!(result["request"].is_null(), "{result}");
+                assert_eq!(
+                    result["residual"]["blocked_fields"][0]["reason"],
+                    "field-boundary"
+                );
+            } else {
+                assert_eq!(
+                    result["request"]["population_fields"][0]["fields"],
+                    json!(["user"])
+                );
+            }
+        }
+        let end = if late_import { 18 } else { 13 };
+        let request = prepare(end, false);
+        assert_eq!(
+            request["request"]["population_fields"][0]["fields"],
+            json!(["user"])
+        );
+        let accepted = wf.import(
+            &measured(end, end, Some(true), Some(true), "prov:follow-up"),
+            Some("update"),
+        );
+        assert_eq!(accepted["action"]["not_applied"], json!([]));
+        strict(
+            &wf,
+            &Workflow::active(&accepted),
+            "#repo=example_repo #type=example_type | user=*",
+            0,
+            "ready",
+        );
+    }
+}
+
+#[test]
+fn saved_query_results_use_the_field_date_across_map_updates() {
+    let wf = Workflow::new();
+    wf.confirm();
+    let mut negative = measured(16, 10, Some(true), Some(false), "prov:imported-negative");
+    negative.data.fields[0]["observation_window"] = Value::Null;
+    reseal(&mut negative);
+    let mut initial = negative.clone();
+    initial.created_at = day(11);
+    initial.data.fields.clear();
+    reseal(&mut initial);
+    wf.import(&initial, None);
+    let imported = wf.import(&negative, Some("update"));
+    assert_eq!(Workflow::active(&imported).created_at, day(11));
+
+    let query_file = wf.0.join("observation.cql");
+    fs::write(
+        &query_file,
+        "#repo=example_repo #type=example_type | select([user]) | head(10)",
+    )
+    .unwrap();
+    let result_file = wf.0.join("observation.json");
+    write_json(&result_file, &json!({"result":[{"user":"sample"}]}));
+    let save = |start, end| {
+        wf.call(
+            json!({"kind":"import-query-observations", "query_file":query_file,
+            "result_file":result_file,"environment":target(),"source":selectors(),
+            "start":day(start),"end":day(end),"retrieved_at":day(end + 1),
+            "caller_assertion":"exact-query-result-target-window"}),
+        );
+    };
+    let check = |code, outcome| {
+        let output = wf
+            .command()
+            .args([
+                "check",
+                "#repo=example_repo #type=example_type | user=* | count()",
+                "--require-observed",
+                "--json",
+                "--inventory-state",
+            ])
+            .arg(wf.state())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["outcome"], outcome, "{result}");
+    };
+    save(13, 14);
+    check(1, "needs-context");
+    save(17, 18);
+    check(0, "ready");
+
+    let mut daily = measured(19, 19, Some(true), Some(true), "prov:daily-source");
+    daily.data.fields.clear();
+    reseal(&mut daily);
+    let refreshed = wf.import(&daily, Some("update"));
+    assert_eq!(Workflow::active(&refreshed).created_at, day(19));
+    assert_eq!(
+        Workflow::active(&refreshed).data.fields,
+        negative.data.fields
+    );
+    check(0, "ready");
+}
+
+#[test]
+fn wide_imports_keep_one_compact_date_and_drop_it_when_fields_are_measured() {
+    let make_wide = |pack: &mut Pack| {
+        let template = pack.data.fields[0].clone();
+        pack.data.fields = (0..4_000)
+            .map(|index| {
+                let mut field = template.clone();
+                field["id"] = json!(format!("env:field:wide:column{index}"));
+                field["path"] = json!(format!("column{index}"));
+                field
+            })
+            .collect();
+        reseal(pack);
+    };
+    let boundary_dates = |pack: &Pack| {
+        pack.data
+            .provenance
+            .iter()
+            .filter(|proof| {
+                proof["id"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("prov:field-boundary:")
+            })
+            .map(|proof| proof["retrieved_at"].clone())
+            .collect::<Vec<_>>()
+    };
+    let mut incoming = measured(21, 20, Some(true), Some(false), "prov:wide-original");
+    incoming.data.fields[0]["observation_window"] = Value::Null;
+    make_wide(&mut incoming);
+    let original_size = serde_json::to_vec_pretty(&incoming).unwrap().len();
+    let mut initial = incoming.clone();
+    initial.data.fields.clear();
+    reseal(&mut initial);
+    let appended = environment::import_history(&initial, &incoming).unwrap();
+    assert_eq!(boundary_dates(&appended), vec![json!(day(21))]);
+    assert_eq!(appended.data.fields, incoming.data.fields);
+    assert!(serde_json::to_vec_pretty(&appended).unwrap().len() * 10 < original_size * 11);
+
+    let mut measured = measured(23, 23, Some(true), Some(true), "prov:wide-refreshed");
+    make_wide(&mut measured);
+    let refreshed = update(&appended, &measured).pack;
+    assert_eq!(refreshed.data.fields, measured.data.fields);
+    assert!(boundary_dates(&refreshed).is_empty());
+}
+
+#[test]
+fn a_large_import_shares_one_date_across_sources() {
+    let mut retained = measured(23, 22, Some(true), Some(true), "prov:small");
+    retained.data.fields.clear();
+    reseal(&mut retained);
+
+    let mut data = PackData::default();
+    for source_number in 0..25 {
+        let repo = format!("batch{source_number}");
+        let source_id = format!("env:repo:{repo}");
+        let proof_id = format!("prov:{repo}");
+        data.sources
+            .push(source(&source_id, json!({"repo":repo}), &proof_id));
+        data.provenance.push(proof(&proof_id, 23));
+        for field_number in 0..4_000 {
+            let path = format!("column{field_number}");
+            let mut item = field(
+                &format!("env:field:{repo}:{path}"),
+                &path,
+                &source_id,
+                &proof_id,
+            );
+            item["coverage"]["observed"] = json!(false);
+            data.fields.push(item);
+        }
+    }
+    let incoming = pack(24, data);
+    let imported = environment::import_history(&retained, &incoming).unwrap();
+    assert_eq!(imported.data.fields.len(), 100_000);
+    assert_eq!(imported.data.provenance.len(), 27);
+}
+
+#[test]
+fn exported_tag_dates_survive_append_and_update_without_moving_other_sources() {
+    let mut existing = measured(26, 25, Some(true), Some(false), "prov:tag-original");
+    existing.data.fields[0]["is_tag"] = json!(true);
+    existing.data.fields[0]["refresh_status"] = json!("not-reobserved");
+    reseal(&mut existing);
+    let mut overlap = measured(27, 27, Some(true), Some(true), "prov:tag-overlap");
+    overlap.data.fields[0]["is_tag"] = json!(true);
+    reseal(&mut overlap);
+    let held = update(&existing, &overlap).pack;
+    let exported: Pack = serde_json::from_slice(&serde_json::to_vec(&held).unwrap()).unwrap();
+    exported.validate().unwrap();
+
+    let mut other = measured(29, 28, Some(true), Some(false), "prov:other");
+    other.data.sources[0] = source("env:repo:other", json!({"repo":"other"}), "prov:other");
+    other.data.fields[0]["id"] = json!("env:field:other");
+    other.data.fields[0]["source_id"] = json!("env:repo:other");
+    other.data.fields[0]["observation_window"] = Value::Null;
+    reseal(&mut other);
+
+    let mut later = measured(28, 28, Some(true), Some(true), "prov:tag-later");
+    later.data.fields[0]["is_tag"] = json!(true);
+    reseal(&mut later);
+    for map in [
+        environment::import_history(&other, &exported).unwrap(),
+        update(&other, &exported).pack,
+    ] {
+        let refreshed = update(&map, &later).pack;
+        assert_eq!(refreshed.data.fields[0], other.data.fields[0]);
+        assert_eq!(refreshed.data.fields[1], later.data.fields[0]);
+        let dates = refreshed
+            .data
+            .provenance
+            .iter()
+            .filter(|proof| {
+                proof["id"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("prov:field-boundary:")
+            })
+            .map(|proof| proof["retrieved_at"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(dates, [other.created_at.as_str()]);
+    }
+}
+
+#[test]
 fn observation_order_table_covers_sources_and_fields() {
     for (row, old_end, old_observed, new_end, new_observed, expected) in [
         (
@@ -1436,14 +1695,14 @@ fn applied_value_observations_advance_cumulative_clock_without_display_only_bump
     let r = wf.import(&inc, Some("update"));
     assert_eq!(Workflow::active(&r).created_at, day(10));
 
-    // A day 6-7 positive observation cannot clear the undated negative once the clock is day 10.
+    // The value's newer date must leave the field's original day-5 boundary intact.
     let mut earlier = measured(8, 7, Some(true), Some(true), "prov:day7");
     earlier.data.fields[0]["path"] = json!("absent");
     earlier.data.fields[0]["id"] = json!("env:field:absent");
     reseal(&mut earlier);
     let second = wf.import(&earlier, Some("update"));
     let q = "#repo=example_repo #type=example_type | absent=* | count()";
-    strict(&wf, &Workflow::active(&second), q, 1, "needs-context");
+    strict(&wf, &Workflow::active(&second), q, 0, "ready");
 }
 
 #[test]

@@ -1356,14 +1356,33 @@ pub(crate) struct PackIndex<'a> {
     pack: &'a Pack,
     sources: BTreeMap<&'a str, usize>,
     proofs: BTreeMap<&'a str, usize>,
+    field_dates: BTreeMap<&'a str, (time::OffsetDateTime, &'a str)>,
 }
 
 impl<'a> PackIndex<'a> {
     pub(crate) fn new(pack: &'a Pack) -> Self {
+        let mut field_dates = BTreeMap::new();
+        for proof in pack
+            .data
+            .provenance
+            .iter()
+            .filter(|p| is_field_boundary_record(p))
+        {
+            if let (Some(date), Some(members)) =
+                (proof["retrieved_at"].as_str(), proof["notes"].as_str())
+                && let Ok(at) = parse_time(date)
+            {
+                for member in members.split(',') {
+                    let retained = field_dates.entry(member).or_insert((at, date));
+                    *retained = (*retained).max((at, date));
+                }
+            }
+        }
         Self {
             pack,
             sources: record_indices(&pack.data.sources),
             proofs: record_indices(&pack.data.provenance),
+            field_dates,
         }
     }
 
@@ -1377,11 +1396,11 @@ impl<'a> PackIndex<'a> {
         ids.iter().filter_map(|id| self.proof(id))
     }
 
-    fn linked_stale(&self, ids: &[String]) -> bool {
+    pub(crate) fn linked_stale(&self, ids: &[String]) -> bool {
         linked_stale_in(self.linked(ids), ids)
     }
 
-    fn field_measurement(
+    pub(crate) fn field_measurement(
         &self,
         field: &LegacyField,
         created: time::OffsetDateTime,
@@ -1390,6 +1409,150 @@ impl<'a> PackIndex<'a> {
         let source = source.map(|&index| &self.pack.data.sources[index]);
         field_measurement_in(source, self.linked(&field.provenance_ids), field, created)
     }
+
+    pub(crate) fn field_statement_date(
+        &self,
+        field: &LegacyField,
+        clock: time::OffsetDateTime,
+        measured: bool,
+    ) -> Option<(time::OffsetDateTime, &'a str)> {
+        (!measured && field_negative(field, self.linked_stale(&field.provenance_ids))).then(|| {
+            self.field_dates
+                .get(field_boundary_member(&field.id).as_str())
+                .copied()
+                .unwrap_or((clock, &self.pack.created_at))
+        })
+    }
+}
+
+const FIELD_BOUNDARY_PREFIX: &str = "prov:field-boundary:";
+const FIELD_BOUNDARY_PROVENANCE: &str =
+    "CQLmatic retained field evidence boundary; not a deployment observation";
+
+fn field_boundary_member(field_id: &str) -> String {
+    sha256_hex(field_id.as_bytes())[..20].to_owned()
+}
+
+fn is_field_boundary_record(proof: &Value) -> bool {
+    id(proof).starts_with(FIELD_BOUNDARY_PREFIX)
+        && proof["source_type"] == "manual-curation"
+        && proof["canonical_source"] == FIELD_BOUNDARY_PROVENANCE
+        && proof["coverage_status"] == "declared-only"
+}
+
+fn field_negative(field: &LegacyField, stale_proof: bool) -> bool {
+    field.refresh_status.is_some()
+        || stale_proof
+        || field.coverage.as_ref().and_then(|c| c.observed) == Some(false)
+}
+
+fn sync_field_boundaries<'a>(
+    data: &mut PackData,
+    old: &PackIndex<'_>,
+    incoming: &PackIndex<'_>,
+    added: impl IntoIterator<Item = (&'a str, &'a Value)>,
+    created_at: &str,
+) -> Result<(), Diagnostic> {
+    let clock = parse_time(created_at)?;
+    let old_clock = parse_time(&old.pack.created_at)?;
+    let incoming_clock = parse_time(&incoming.pack.created_at)?;
+    let old_fields = record_indices(&old.pack.data.fields);
+    let added: BTreeMap<_, _> = added.into_iter().collect();
+    let proofs = record_indices(&data.provenance);
+    let sources = record_indices(&data.sources);
+    let mut members_by_date = BTreeMap::<_, (_, Vec<_>)>::new();
+    for record in &data.fields {
+        let current = field(record)?;
+        let linked = || {
+            current.provenance_ids.iter().filter_map(|id| {
+                proofs
+                    .get(id.as_str())
+                    .map(|&index| &data.provenance[index])
+            })
+        };
+        let stale = linked_stale_in(linked(), &current.provenance_ids);
+        if !field_negative(&current, stale)
+            || field_measurement_in(
+                sources
+                    .get(current.source_id.as_str())
+                    .map(|&index| &data.sources[index]),
+                linked(),
+                &current,
+                clock,
+            )
+            .is_some()
+        {
+            continue;
+        }
+        let prior = old_fields
+            .get(id(record))
+            .map(|&index| &old.pack.data.fields[index]);
+        let statement = if let Some(prior) = prior
+            && record["observation_window"] == prior["observation_window"]
+            && record["provenance_ids"]
+                .as_array()
+                .unwrap()
+                .starts_with(prior["provenance_ids"].as_array().unwrap())
+            && record["coverage"]["observed"] == prior["coverage"]["observed"]
+        {
+            let previous = field(prior)?;
+            old.field_statement_date(
+                &previous,
+                old_clock,
+                old.field_measurement(&previous, old_clock).is_some(),
+            )
+        } else if let Some(original) = added.get(id(record)) {
+            let original = field(original)?;
+            incoming
+                .field_statement_date(
+                    &original,
+                    incoming_clock,
+                    incoming
+                        .field_measurement(&original, incoming_clock)
+                        .is_some(),
+                )
+                .or(Some((incoming_clock, &incoming.pack.created_at)))
+        } else {
+            None
+        };
+        let (at, date) = statement.unwrap_or((clock, created_at));
+        members_by_date
+            .entry(at)
+            .or_insert_with(|| (date, Vec::new()))
+            .1
+            .push(field_boundary_member(&current.id));
+    }
+    let mut boundaries = Vec::with_capacity(members_by_date.len());
+    for (at, (date, mut members)) in members_by_date {
+        let proof_id = format!("{FIELD_BOUNDARY_PREFIX}{}", at.unix_timestamp_nanos());
+        if let Some(&index) = proofs.get(proof_id.as_str())
+            && !is_field_boundary_record(&data.provenance[index])
+        {
+            return Err(invalid("Conflicting field evidence boundary metadata."));
+        }
+        members.sort_unstable();
+        boundaries.push(serde_json::json!({
+            "id": proof_id,
+            "source_type": "manual-curation",
+            "canonical_source": FIELD_BOUNDARY_PROVENANCE,
+            "retrieved_at": date,
+            "redaction_status": "none",
+            "coverage_status": "declared-only",
+            "notes": members.join(","),
+        }));
+    }
+    let named: BTreeSet<_> = [&data.sources, &data.fields, &data.values]
+        .into_iter()
+        .flatten()
+        .flat_map(|record| record["provenance_ids"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    // These are pack metadata. A caller's explicit proof links still have to resolve.
+    boundaries.retain(|proof| !named.contains(id(proof)));
+    data.provenance
+        .retain(|proof| !is_field_boundary_record(proof) || named.contains(id(proof)));
+    data.provenance.extend(boundaries);
+    Ok(())
 }
 
 fn compatible_field_decisions(left: &LegacyField, right: &LegacyField) -> bool {
@@ -1795,7 +1958,11 @@ pub fn import_history(old: &Pack, candidate: &Pack) -> Result<Pack, Diagnostic> 
         let mut added = Vec::new();
         for record in imported {
             if let Some(&previous) = by_key.get(&record[key].as_str()) {
-                if previous != record {
+                if previous != record
+                    && !(collection == "provenance"
+                        && is_field_boundary_record(previous)
+                        && is_field_boundary_record(record))
+                {
                     return Err(invalid(&format!(
                         "Imported {collection} {key} {} conflicts with retained evidence. Submit import-pack with mode: \"update\" to update matching records.",
                         record[key],
@@ -1865,6 +2032,17 @@ pub fn import_history(old: &Pack, candidate: &Pack) -> Result<Pack, Diagnostic> 
         }
     }
     sync_source_boundaries(&mut data, new_clock, &preserved_boundaries)?;
+    sync_field_boundaries(
+        &mut data,
+        &PackIndex::new(old),
+        &PackIndex::new(candidate),
+        candidate
+            .data
+            .fields
+            .iter()
+            .map(|record| (id(record), record)),
+        &created_at,
+    )?;
     Pack::new(old.environment.clone(), created_at, data)
 }
 
@@ -3035,9 +3213,12 @@ pub fn import_update(
         let measurement = update_observation(&new_index, kind, record, input_clock)?;
         let mut reason = None;
         for &index in matches {
-            let previous =
-                update_observation(&old_index, kind, &retained.fields[index], old_clock)?;
-            reason = keep_observation(kind, &measurement, &previous, old_clock);
+            let prior = &retained.fields[index];
+            let previous = update_observation(&old_index, kind, prior, old_clock)?;
+            let boundary = old_index
+                .field_statement_date(&field(prior)?, old_clock, previous.key.is_some())
+                .map_or(old_clock, |(at, _)| at);
+            reason = keep_observation(kind, &measurement, &previous, boundary);
             if reason.is_some() {
                 break;
             }
@@ -3335,6 +3516,15 @@ pub fn import_update(
                 .format(&time::format_description::well_known::Rfc3339)
                 .map_err(|_| invalid("Cannot represent the cumulative pack creation time."))?
         };
+        sync_field_boundaries(
+            &mut data,
+            &old_index,
+            &new_index,
+            additions.iter().filter_map(|(kind, record, target, ..)| {
+                matches!(kind, UpdatedRecord::Field).then_some((*target, *record))
+            }),
+            &created_at,
+        )?;
         Pack::new(old.environment.clone(), created_at, data)?
     };
     Ok(ImportUpdateResult {
@@ -3426,10 +3616,10 @@ fn record_field_parts(record: &Value) -> (&str, &str, bool) {
     )
 }
 
-enum FieldUpdate {
+enum FieldUpdate<'a> {
     Keep,
     Replace,
-    Unapplied,
+    Unapplied(&'a str),
     Held(&'static str),
 }
 
@@ -3480,15 +3670,15 @@ impl HeldFields<'_> {
     }
 }
 
-fn field_update(
-    old: &PackIndex<'_>,
+fn field_update<'a>(
+    old: &PackIndex<'a>,
     retained: &LegacyField,
     fresh: &LegacyField,
     retained_measurement: Option<FieldMeasurement>,
     incoming_measurement: Option<FieldMeasurement>,
     in_batch: Option<bool>,
     field_merge: FieldMerge,
-) -> Result<FieldUpdate, Diagnostic> {
+) -> Result<FieldUpdate<'a>, Diagnostic> {
     let incoming_observed = fresh
         .coverage
         .as_ref()
@@ -3499,18 +3689,25 @@ fn field_update(
     let stale = retained.refresh_status.is_some() || old.linked_stale(&retained.provenance_ids);
     let retained_observed = retained.coverage.as_ref().and_then(|c| c.observed);
     let retained_negative = stale || retained_observed == Some(false);
-    let after_undated_negative = retained_measurement.is_none()
-        && retained_negative
-        && incoming_measurement.is_some_and(|measurement| {
-            parse_time(&old.pack.created_at).is_ok_and(|created| measurement.start > created)
+    let clock = parse_time(&old.pack.created_at)?;
+    let boundary = old
+        .field_statement_date(retained, clock, retained_measurement.is_some())
+        .map(|date| match field_merge {
+            FieldMerge::Canonical => date,
+            FieldMerge::Historical => (clock, old.pack.created_at.as_str()),
         });
+    let after_undated_negative = boundary
+        .zip(incoming_measurement)
+        .is_some_and(|((at, _), measurement)| measurement.start > at);
     let conflict = |reason| {
         invalid(&format!(
             "Field measurement ordering conflict for source {} field {}: {reason}",
             retained.source_id, fresh.path
         ))
     };
-    if retained_measurement.is_none() && retained_negative && !after_undated_negative {
+    if let Some((_, date)) = boundary
+        && !after_undated_negative
+    {
         let compatible_rate = retained
             .coverage
             .as_ref()
@@ -3522,7 +3719,7 @@ fn field_update(
         }
         // Preserve undated negative evidence when the new window cannot clear its boundary.
         if field_merge == FieldMerge::Canonical && incoming_measurement.is_some() {
-            return Ok(FieldUpdate::Unapplied);
+            return Ok(FieldUpdate::Unapplied(date));
         }
         return Err(conflict(
             "contradictory evidence has no orderable measurement after the retained negative snapshot boundary.",
@@ -3551,7 +3748,7 @@ fn field_update(
                 observed: retained_observed,
                 stale,
             },
-            parse_time(&old.pack.created_at)?,
+            boundary.map_or(clock, |(at, _)| at),
         );
         return Ok(match reason {
             Some(reason) if !compatible => FieldUpdate::Held(reason),
@@ -4448,6 +4645,7 @@ fn merge_fields(
     let mut folded_fields = BTreeMap::new();
     let mut held_fields = BTreeMap::<_, HeldFields<'_>>::new();
     let mut undated_negatives = BTreeMap::<_, BTreeSet<_>>::new();
+    let mut added_field_origins = BTreeMap::new();
     let declaration_proofs: BTreeSet<_> = candidate
         .data
         .provenance
@@ -4511,7 +4709,6 @@ fn merge_fields(
                 .get(source_id)
                 .map(|batch| field_merge.batch_contains(batch, path, is_tag));
             let mut replace = matches.len() == 1 || incoming_measurement.is_some();
-            let mut unapplied = false;
             let mut newest = first;
             let mut newest_measurement = None;
             for &prior in matches {
@@ -4532,9 +4729,12 @@ fn merge_fields(
                     field_merge,
                 )? {
                     FieldUpdate::Keep => replace = false,
-                    FieldUpdate::Unapplied => {
+                    FieldUpdate::Unapplied(date) => {
                         replace = false;
-                        unapplied = true;
+                        undated_negatives
+                            .entry((source_id, date))
+                            .or_default()
+                            .insert(name());
                     }
                     FieldUpdate::Held(reason) => {
                         replace = false;
@@ -4560,12 +4760,6 @@ fn merge_fields(
                     FieldUpdate::Replace => {}
                 }
                 matched_fields.insert(id(prior));
-            }
-            if unapplied {
-                undated_negatives
-                    .entry(source_id)
-                    .or_default()
-                    .insert(name());
             }
             if !replace {
                 if field_merge == FieldMerge::Canonical && record["coverage"]["declared"] == true {
@@ -4648,13 +4842,14 @@ fn merge_fields(
                     true,
                 ));
             }
+            added_field_origins.insert(id(&f).to_owned(), record);
         }
         fresh_fields.push(f);
     }
     for ((source_id, reason), held) in held_fields {
         notices.push(held.notice(source_id, reason));
     }
-    for (source_id, names) in undated_negatives {
+    for ((source_id, date), names) in undated_negatives {
         let (measurement, field) = if names.len() == 1 {
             ("Measurement", "field")
         } else {
@@ -4662,8 +4857,7 @@ fn merge_fields(
         };
         let names = names.into_iter().collect::<Vec<_>>().join(", ");
         notices.push(Diagnostic::warning("FIELD_MEASUREMENT_NOT_APPLIED", format!(
-            "{measurement} for source {source_id} {field} {names} did not start after the retained negative snapshot boundary {}.",
-            old.created_at
+            "{measurement} for source {source_id} {field} {names} did not start after the retained field evidence date {date}. Choose a refresh window that starts after {date}."
         )));
     }
     data.fields
@@ -4709,7 +4903,11 @@ fn merge_fields(
             continue;
         }
         if let Some(prior) = old_index.proof(id(p)) {
-            if prior != p {
+            if prior != p
+                && !(field_merge == FieldMerge::Canonical
+                    && is_field_boundary_record(prior)
+                    && is_field_boundary_record(p))
+            {
                 return Err(invalid(
                     "Conflicting provenance IDs; use a new dated run identity.",
                 ));
@@ -4862,6 +5060,15 @@ fn merge_fields(
             }
         }
         sync_source_boundaries(&mut data, cand_clock, &preserved_boundaries)?;
+        sync_field_boundaries(
+            &mut data,
+            &old_index,
+            &new_index,
+            added_field_origins
+                .iter()
+                .map(|(target, &record)| (target.as_str(), record)),
+            &candidate.created_at,
+        )?;
         drop_unused_discovery_proofs(&mut data);
     }
     let pack = Pack::with_writer(

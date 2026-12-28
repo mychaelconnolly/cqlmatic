@@ -1,0 +1,1 @@
+- Daily discovery can now replace undated negative or `not-reobserved` field evidence once the refresh window starts after the retained evidence date.
