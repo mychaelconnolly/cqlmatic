@@ -220,6 +220,26 @@ fn a_field_compared_many_times_is_looked_up_once() {
     );
 }
 
+#[test]
+fn many_field_reads_do_not_compare_every_pair_of_sources() {
+    let pack = pack(500, 2, true, "complete");
+    let query = |leading: &str, operator: &str| {
+        let filters = (0..250).map(|i| format!("field_{i}{operator}{i}"));
+        std::iter::once(leading.to_owned())
+            .chain(filters)
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+    let reference = query("*", "!=");
+    let scoped = query("#repo=synthetic_repo", "=");
+    let reference = time(|| drop(check(&reference, &pack, false)));
+    let scoped = time(|| drop(check(&scoped, &pack, false)));
+    assert!(
+        scoped < reference * 3 + Duration::from_millis(500),
+        "unscoped {reference:?}, scoped {scoped:?}"
+    );
+}
+
 struct Temp(PathBuf);
 
 impl Temp {
