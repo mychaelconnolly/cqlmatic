@@ -7355,7 +7355,7 @@ fn valid_duration_literal(duration: &str) -> bool {
         .is_ok_and(|value| value.checked_mul(multiplier).is_some())
 }
 
-fn valid_cidr_subnet(subnet: &str) -> bool {
+pub(super) fn valid_cidr_subnet(subnet: &str) -> bool {
     let subnet = subnet.trim();
     let (address, prefix) = subnet
         .split_once('/')

@@ -957,10 +957,10 @@ fn local_diagnostics_point_to_their_stage_or_token() {
             "host=web01",
         ),
         (
-            "one=1\n| session opened for root",
+            "one=1\n| sort opened for root",
             "CQL_BARE_FUNCTION_NAME",
             2,
-            "session",
+            "sort",
         ),
         ("one=1\n| limit 10", "CQL_BARE_COMMAND_WORD", 2, "limit"),
         (

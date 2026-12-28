@@ -4,6 +4,8 @@ use crate::catalog::ArgumentRole;
 use crate::contracts::{Diagnostic, MAX_DEPTH, MAX_NODES, MAX_QUERY_UTF16};
 use std::ops::Range;
 
+mod borrowed_filters;
+
 #[derive(Debug)]
 pub struct Failure {
     pub diagnostic: Diagnostic,
@@ -39,6 +41,17 @@ fn bare_command_word_hint(word: &str) -> Option<&'static str> {
         "spath" => Some(" Use parseJson(), or quote it to search for the text."),
         "lookup" => Some(" Use match(), or quote it to search for the text."),
         "tstats" => Some(" Quote it if you meant to search for the text."),
+        "eventstats" => {
+            Some(" Use groupBy() to calculate per-group statistics and join them back with join().")
+        }
+        "streamstats" => Some(" Use accumulate() for a running aggregate."),
+        "mvexpand" | "mv-expand" => {
+            Some(" Use split() on the array to emit one event per element.")
+        }
+        "makeresults" => Some(" Use createEvents() to create temporary events."),
+        "inputlookup" => Some(" Use readFile() to read a lookup as events."),
+        "appendcols" => Some(" Use join() on a shared field to combine columns."),
+        "group_by" => Some(" Use groupBy() to aggregate by field."),
         _ => None,
     }
 }
@@ -67,17 +80,26 @@ fn field_like_identifier(text: &str) -> bool {
 
 const PARAMETER_DEFAULT: &str = "A parameter default is one word, number or quoted text. For a list, put the brackets around the parameter, as in values=[?{name=\"a\"}].";
 
+/// `value IS NULL` is SQL, while `VALUE IS NULL` can be a line of a log.
+fn all_capitals(text: &str) -> bool {
+    !text.contains(|c: char| c.is_ascii_lowercase())
+}
+
 fn only_whitespace(text: &str) -> bool {
     !text.is_empty() && text.chars().all(char::is_whitespace)
 }
 
-/// What follows `target` in `source`, which starts with it, or with `not` and it when `negated`.
+/// What follows `target` in `source`, after any leading negation.
 fn after_bare_text<'a>(source: &'a str, target: &str, negated: bool) -> Option<&'a str> {
     let source = if negated {
-        let (_, tail) = source.split_at_checked(3).filter(|(head, tail)| {
-            head.eq_ignore_ascii_case("not") && tail.starts_with(char::is_whitespace)
-        })?;
-        tail.trim_start()
+        if let Some(tail) = source.strip_prefix('!') {
+            tail.trim_start()
+        } else {
+            let (_, tail) = source.split_at_checked(3).filter(|(head, tail)| {
+                head.eq_ignore_ascii_case("not") && tail.starts_with(char::is_whitespace)
+            })?;
+            tail.trim_start()
+        }
     } else {
         source
     };
@@ -373,6 +395,7 @@ fn parse_pipeline(input: &str, function_composition: bool) -> Result<Parsed> {
     let mut p = Parser {
         input,
         pos: 0,
+        stage_start: 0,
         depth: 0,
         nodes: 0,
         function_composition,
@@ -403,6 +426,7 @@ fn parse_pipeline(input: &str, function_composition: bool) -> Result<Parsed> {
 struct Parser<'a> {
     input: &'a str,
     pos: usize,
+    stage_start: usize,
     depth: usize,
     nodes: usize,
     function_composition: bool,
@@ -863,6 +887,7 @@ impl Parser<'_> {
     }
     fn pipeline(&mut self, kind: PipelineKind) -> Result<Pipeline> {
         self.nested(|p| {
+            let pipeline_start = p.pos;
             let mut steps = Vec::new();
             let mut advisories = Vec::new();
             let mut step_ranges = Vec::new();
@@ -874,7 +899,8 @@ impl Parser<'_> {
                     p.fail("Write a stage in this pipeline, such as '*'.", false)
                 };
             }
-            if p.eat("|") {
+            let has_leading_pipe = p.eat("|");
+            if has_leading_pipe {
                 let pipe = p.pos - 1;
                 if kind == PipelineKind::Arm {
                     p.rewind(pipe);
@@ -899,13 +925,21 @@ impl Parser<'_> {
                 let enclosing_text = std::mem::take(&mut p.bare_text_terms);
                 let earlier_strings = p.strings.len();
                 let start = p.pos;
-                let step = p.step().map_err(|mut failure| {
-                    if failure.diagnostic.span.is_none() && start < p.pos {
-                        failure.diagnostic.span = Some(Box::new(span(p.input, start, p.pos)));
-                    }
-                    failure
-                })?;
+                let enclosing_stage_start = std::mem::replace(&mut p.stage_start, start);
+                let step =
+                    p.step(has_leading_pipe || !steps.is_empty())
+                        .map_err(|mut failure| {
+                            if failure.diagnostic.span.is_none() && start < p.pos {
+                                failure.diagnostic.span =
+                                    Some(Box::new(span(p.input, start, p.pos)));
+                            }
+                            failure
+                        })?;
+                p.stage_start = enclosing_stage_start;
                 let end = start + p.input[start..p.pos].trim_end().len();
+                if let (Some(previous), Some(previous_range)) = (steps.last(), step_ranges.last()) {
+                    p.advise_pipe_alternative(previous, previous_range, &step, start..end);
+                }
                 step_ranges.push(start..end);
                 for string in p.strings.split_off(earlier_strings) {
                     let raw = &p.input[string.range.start + 1..string.range.end - 1];
@@ -942,6 +976,11 @@ impl Parser<'_> {
                     break;
                 }
             }
+            borrowed_filters::suppress_time_filters(
+                &p.input[pipeline_start..p.pos],
+                &mut steps,
+                &mut advisories,
+            );
             Ok(Pipeline {
                 steps,
                 advisories,
@@ -949,7 +988,7 @@ impl Parser<'_> {
             })
         })
     }
-    fn step(&mut self) -> Result<Step> {
+    fn step(&mut self, after_pipe: bool) -> Result<Step> {
         self.space();
         let start = self.pos;
         if self.keyword("case") && self.eat("{") {
@@ -994,7 +1033,10 @@ impl Parser<'_> {
                     }
                     let value = self.comparison_pattern(&name, "=")?;
                     if !self.ending() {
-                        return self.fail("Use a pipe after a bound regex literal.", false);
+                        return self.fail(&format!(
+                            "Use a pipe after a bound regex literal, or write {}={} to combine it with another filter.",
+                            field(&name), value.render()
+                        ), false);
                     }
                     return Ok(Step::Filter(Filter::Compare {
                         field: name,
@@ -1003,6 +1045,12 @@ impl Parser<'_> {
                     }));
                 }
                 let call_start = self.pos;
+                if self.rest().starts_with('"') {
+                    let value = self.probe(call_start, |p| p.string());
+                    if let Ok(value) = value {
+                        return self.fail(&borrowed_filters::bound_regex_hint(&name, &value), true);
+                    }
+                }
                 let n = self.unquoted_identifier()?;
                 let mut c = self.call(n, call_start)?;
                 if c.name.eq_ignore_ascii_case("regex") {
@@ -1133,15 +1181,27 @@ impl Parser<'_> {
                     .iter()
                     .find(|f| f.name.eq_ignore_ascii_case(word))
                 {
-                    self.advise("CQL_BARE_FUNCTION_NAME", format!("{word} is searched as text; write {}() to call the function, or quote it to search for the text.", function.name), false, Some(first..first + word.len()));
-                } else if let Some(hint) = bare_command_word_hint(word) {
+                    if !borrowed_filters::ordinary_phrase(
+                        word,
+                        &filter,
+                        &self.input[first..self.pos],
+                    ) {
+                        self.advise("CQL_BARE_FUNCTION_NAME", format!("{word} is searched as text; write {}() to call the function, or quote it to search for the text.", function.name), false, Some(first..first + word.len()));
+                    }
+                } else if !(after_pipe && self.advise_borrowed_command(first, word, &filter))
+                    && let Some(hint) = bare_command_word_hint(word)
+                {
                     self.advise(
                         "CQL_BARE_COMMAND_WORD",
                         format!(
                             "{word} is not a query-language command here and is searched as text.{hint}"
                         ),
                         false,
-                        Some(first..first + word.len()),
+                        Some(first..if borrowed_filters::extended_command(word) {
+                            first + self.input[first..self.pos].trim_end().len()
+                        } else {
+                            first + word.len()
+                        }),
                     );
                 }
             }
@@ -1321,7 +1381,9 @@ impl Parser<'_> {
             starts.push((start, std::mem::take(&mut self.or_starts)));
         }
         let direct_or = starts.iter().any(|(_, others)| !others.is_empty());
-        if xs.len() > 1 {
+        if xs.len() == 1 && !direct_or {
+            self.advise_borrowed_terms(&[&xs[0]], &[start]);
+        } else {
             // `or` binds tighter, so it takes the first or last word of a phrase beside it.
             let mut words = Vec::with_capacity(xs.len());
             let mut word_starts = Vec::with_capacity(xs.len());
@@ -1334,7 +1396,8 @@ impl Parser<'_> {
                 word_starts.extend(others);
             }
             self.advise_foreign_filters(&words, &word_starts);
-            self.advise_filter_arithmetic(&words, &word_starts);
+            self.advise_borrowed_terms(&words, &word_starts);
+            self.advise_single_ampersand(&words, &word_starts);
         }
         let filter = if xs.len() == 1 {
             xs.remove(0)
@@ -1345,47 +1408,6 @@ impl Parser<'_> {
             self.advise("CQL_OR_PRECEDENCE", format!("or binds tighter than and: this is read as {}. Add parentheses to make the intent explicit.", filter.render()), true, None);
         }
         Ok(filter)
-    }
-    fn advise_filter_arithmetic(&mut self, terms: &[&Filter], starts: &[usize]) {
-        for (index, triple) in terms.windows(3).enumerate() {
-            let [
-                Filter::Compare {
-                    field: name,
-                    op,
-                    value: Pattern::Text(left),
-                },
-                Filter::Text(Pattern::Text(arithmetic)),
-                Filter::Text(Pattern::Text(right)),
-            ] = triple
-            else {
-                continue;
-            };
-            let (start, sign, rhs) = (starts[index], starts[index + 1], starts[index + 2]);
-            if op == "="
-                && matches!(arithmetic.as_str(), "+" | "-")
-                && simple_identifier(name)
-                && [left, right].into_iter().all(|value| {
-                    simple_identifier(value.strip_prefix('@').unwrap_or(value))
-                        || value.parse::<serde_json::Number>().is_ok()
-                })
-                && self.input[start..sign]
-                    .strip_prefix(name)
-                    .and_then(|raw| raw.trim_start().strip_prefix('='))
-                    .and_then(|raw| raw.trim_start().strip_prefix(left))
-                    .is_some_and(only_whitespace)
-                && self.input[sign..rhs]
-                    .strip_prefix(arithmetic)
-                    .is_some_and(only_whitespace)
-                && self.input[rhs..].starts_with(right.as_str())
-            {
-                self.advisories.push(Advisory {
-                    code: "CQL_FILTER_GLUED_TEXT",
-                    message: format!("This compares {name} and searches the arithmetic as text. To calculate a field, write {name} := {left} {arithmetic} {right}."),
-                    informational: false,
-                    range: Some(start..rhs + right.len()),
-                });
-            }
-        }
     }
     fn advise_foreign_filters(&mut self, terms: &[&Filter], starts: &[usize]) {
         for (index, pair) in terms.windows(2).enumerate() {
@@ -1399,7 +1421,7 @@ impl Parser<'_> {
             };
             let start = starts[index];
             let op_start = starts[index + 1];
-            if !simple_identifier(name.strip_prefix('#').unwrap_or(name))
+            if !simple_identifier(name.strip_prefix(['#', '@']).unwrap_or(name))
                 || !after_bare_text(&self.input[start..op_start], name, negated_name)
                     .is_some_and(only_whitespace)
             {
@@ -1410,6 +1432,9 @@ impl Parser<'_> {
             let spelling = &self.input[op_start..op_end];
             let tested = name.as_str();
             let field_name = field_like_identifier(tested);
+            if self.advise_borrowed_words(start, tested, op_start, negated_name) {
+                continue;
+            }
             let (code, reason, hint) = match pair[1] {
                 Filter::Not(inner)
                     if field_name
@@ -1423,7 +1448,8 @@ impl Parser<'_> {
                     )
                 }
                 Filter::Text(Pattern::Text(word))
-                    if field_name && word.eq_ignore_ascii_case("is") =>
+                    if word.eq_ignore_ascii_case("is")
+                        && (field_name || word == "IS" && !all_capitals(tested)) =>
                 {
                     let (target, negated) = match next {
                         Some(Filter::Text(Pattern::Text(target))) => (target, false),
@@ -1544,28 +1570,6 @@ impl Parser<'_> {
             {
                 Some(format!("{tested}!=/{}/i", super::plan::regex_literal(text)))
             }
-            "between" => {
-                let Pattern::Text(low) = value else {
-                    return None;
-                };
-                let Filter::Text(Pattern::Text(high)) = terms.get(2)? else {
-                    return None;
-                };
-                let high_start = starts[2];
-                let gap = self.input[value_start..high_start]
-                    .strip_prefix(low)?
-                    .trim();
-                if gap.eq_ignore_ascii_case("and")
-                    && self.input[high_start..].starts_with(high.as_str())
-                    && [low, high]
-                        .into_iter()
-                        .all(|n| n.parse::<serde_json::Number>().is_ok())
-                {
-                    Some(format!("({tested}>={low} {tested}<={high})"))
-                } else {
-                    None
-                }
-            }
             op @ ("contains" | "startswith" | "endswith" | "equals") => {
                 let Pattern::Text(text) = value else {
                     return None;
@@ -1654,6 +1658,10 @@ impl Parser<'_> {
                         p.space();
                         let value_start = p.pos;
                         let value = p.comparison_pattern(&name, op)?;
+                        let borrowed = p.advise_borrowed_comparison(start, &name, op, value_start, &value)?;
+                        if !borrowed {
+                            p.advise_split_comparison(&name, &value, value_start);
+                        }
                         let bare = match &value {
                             Pattern::Text(word)
                                 if matches!(op, "=" | "!=")
@@ -1683,7 +1691,10 @@ impl Parser<'_> {
                 }
                 if p.keyword("like") {
                     p.check_field_name(start, &name)?;
+                    p.space();
+                    let value_start = p.pos;
                     let value = p.comparison_pattern(&name, "like")?;
+                    p.advise_split_comparison(&name, &value, value_start);
                     if let Pattern::Text(text) = &value
                         && (text.starts_with('%')
                             || text.strip_suffix('%').is_some_and(|prefix| {
@@ -1762,7 +1773,20 @@ impl Parser<'_> {
         {
             self.advise_literal_tail(regex)?;
         }
-        if !quoted && !regex && matches!(&pattern, Pattern::Text(_)) && self.rest().starts_with('(')
+        if bare_start
+            && matches!(op, "=" | "!=")
+            && matches!(&pattern, Pattern::Text(word) if word.eq_ignore_ascii_case("null"))
+        {
+            let tested = super::ast::field(field);
+            let literal = pattern.render();
+            self.advise("CQL_NULL_TEXT", format!("This compares the text {literal}. For a literal comparison, write {tested}{op}{literal}. For presence, write {tested}=*. For absence, write not {tested}=*."), false, Some(start..self.pos));
+        }
+        Ok(pattern)
+    }
+    fn advise_split_comparison(&mut self, field: &str, pattern: &Pattern, start: usize) {
+        if matches!(pattern, Pattern::Text(_))
+            && !self.input[start..].starts_with(['"', '/'])
+            && self.rest().starts_with('(')
         {
             self.advise(
                 "CQL_FILTER_PAREN_SPLIT",
@@ -1773,15 +1797,6 @@ impl Parser<'_> {
                 Some(self.pos..self.pos + 1),
             );
         }
-        if bare_start
-            && matches!(op, "=" | "!=")
-            && matches!(&pattern, Pattern::Text(word) if word.eq_ignore_ascii_case("null"))
-        {
-            let tested = super::ast::field(field);
-            let literal = pattern.render();
-            self.advise("CQL_NULL_TEXT", format!("This compares the text {literal}. For a literal comparison, write {tested}{op}{literal}. For presence, write {tested}=*. For absence, write not {tested}=*."), false, Some(start..self.pos));
-        }
-        Ok(pattern)
     }
     fn advise_literal_tail(&mut self, regex: bool) -> Result<()> {
         if regex && self.rest().starts_with('[') {
