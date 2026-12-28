@@ -1515,12 +1515,14 @@ impl Checker<'_> {
                     continue;
                 }
                 // A name that an earlier step wrote is one field for certain.
-                if advice.code == "CQL_MODULO_SPACING"
+                if matches!(advice.code, "CQL_MODULO_SPACING" | "CQL_OPERATOR_TEXT")
                     && let Some(range) = advice.range.clone()
-                    && self
-                        .query
-                        .get(range)
-                        .is_some_and(|name| self.written.contains(name))
+                    && self.query.get(range).is_some_and(|name| {
+                        (advice.code == "CQL_MODULO_SPACING"
+                            || name.contains('^')
+                            || name.contains("**"))
+                            && self.written.contains(name)
+                    })
                 {
                     continue;
                 }
@@ -4477,11 +4479,30 @@ impl Checker<'_> {
             .map(|(name, value)| (name.clone(), *value))
             .collect();
         self.array_name_values(c, spec.name, &known_args);
-        self.format_and_time_values(c, spec.name, &known_args);
+        self.format_and_time_values(c, spec, &known_args);
         self.substring_positions(c, spec.name, &known_args);
-        self.conversion_units(c, spec.name, &known_args);
+        self.conversion_units(c, spec.name, &args);
         self.prefix_dot(c, spec.name, &known_args);
         self.other_literal_values(c, spec.name, &known_args);
+        if spec.name == "writeJson"
+            && let Some(output) = known_args.get("as").and_then(|value| value.text())
+            && args.get("field").is_some_and(|value| {
+                value
+                    .items()
+                    .iter()
+                    .any(|item| catalog::static_field_name(item) == Some(output))
+            })
+        {
+            self.emit(
+                "CQL_ARGUMENT_VALUE",
+                format!(
+                    "writeJson() reads {} as an input. Give as a different output field name.",
+                    quote(output)
+                ),
+                Some(c),
+                false,
+            );
+        }
         if spec.name == "cidr" {
             self.cidr_values(c, &args);
         }
@@ -4672,11 +4693,11 @@ impl Checker<'_> {
         if spec.name == "slidingTimeWindow"
             && let Some(value) = known_args.get("span")
             && !value.text().is_some_and(super::plan::duration)
-            && !long_literal(value).is_some_and(|n| n > 0)
         {
+            let example = value.unsigned_integer().filter(|&n| n > 0).unwrap_or(60);
             self.unsupported(
                 "CQL_UNSUPPORTED_DURATION",
-                "The sliding time span is outside the supported positive fixed-duration or millisecond-integer forms.",
+                format!("slidingTimeWindow() needs a positive fixed duration with a unit. For {example} seconds, write span={example}s."),
                 Some(c),
                 false,
             );
@@ -5204,14 +5225,7 @@ impl Checker<'_> {
                     }
                 }
             }
-            if let Some(advice) = known_args
-                .get("unit")
-                .into_iter()
-                .flat_map(|units| units.items())
-                .find_map(|unit| chart_unit_advice(spec.name, unit.text()?))
-            {
-                self.emit("CQL_CHART_UNIT", advice, Some(c), true);
-            }
+            self.chart_units(c, spec.name, &args);
             if let Some(Value::Array(units)) = args.get("unit")
                 && !units.iter().any(has_parameter)
                 && args
@@ -5245,23 +5259,7 @@ impl Checker<'_> {
             self.emit("CQL_ARGUMENT_RANGE", "series memlimit must be from 1 byte through 1KiB: a decimal number of bytes, optionally followed by a B, KB or KiB unit in any letter case.", Some(c), false);
         }
         if matches!(spec.name, "math:mod" | "math:pow") {
-            let name = if spec.name == "math:mod" {
-                "divisor"
-            } else {
-                "exponent"
-            };
-            if let Some(value) = known_args.get(name) {
-                if !numeric_expression(value) {
-                    self.emit(
-                        "CQL_ARGUMENT_TYPE",
-                        format!("Argument '{name}' requires a numeric expression."),
-                        Some(c),
-                        false,
-                    );
-                } else if long_literal(value).is_none() {
-                    self.emit("CQL_MATH_PARAMETER_CONTRACT", "The parameter table specifies integer, while examples describe decimal or field values; verify numeric conversion on the target.", Some(c), true);
-                }
-            }
+            self.math_operand(c, spec.name, &args);
         }
         if matches!(spec.name, "text:editDistance" | "text:editDistanceAsArray") {
             if known_args
@@ -5551,8 +5549,10 @@ impl Checker<'_> {
                 self.emit("CQL_ARGUMENT_TYPE", message, Some(c), false);
                 continue;
             }
-            let boolean_string =
-                spec.name == "top" && name == "rest" && matches!(value, Value::Bool(_));
+            let boolean_string = matches!(
+                (spec.name, name.as_str()),
+                ("top", "rest") | ("in", "values")
+            ) && matches!(value, Value::Bool(_));
             // A lookup needs a name for a single key.
             let unnamed_key = matches!(spec.name, "match" | "matchAsArray")
                 && matches!(value.items(), [key] if key.text() == Some(""));
@@ -5754,13 +5754,15 @@ impl Checker<'_> {
             if spec.name == "splitString"
                 && name == "as"
                 && !args.contains_key("index")
-                && value.text().is_some_and(|base| base.contains("[]"))
+                && let Some(prefix) = value.text().filter(|prefix| prefix.contains("[]"))
             {
-                self.unsupported(
-                    "CQL_UNSUPPORTED_ARRAY_NAME",
-                    "A split-string output prefix containing empty-index patterns is unsupported.",
+                let plain = prefix.replace("[]", "");
+                let plain = if plain.is_empty() { "parts" } else { &plain };
+                self.emit(
+                    "CQL_ARRAY_OUTPUT",
+                    format!("splitString() adds an index to the output name, starting with {}. Write as={} to omit the empty brackets.", quote(&format!("{prefix}[0]")), field(plain)),
                     Some(c),
-                    false,
+                    true,
                 );
             }
             if kind == "r"
@@ -5923,9 +5925,13 @@ impl Checker<'_> {
         }
         if matches!(
             spec.name,
-            "array:eval" | "array:filter" | "objectArray:eval" | "objectArray:exists"
+            "array:eval"
+                | "array:filter"
+                | "array:exists"
+                | "objectArray:eval"
+                | "objectArray:exists"
         ) {
-            if spec.name != "objectArray:exists"
+            if !matches!(spec.name, "array:exists" | "objectArray:exists")
                 && !args.contains_key("asArray")
                 && let Some(output) = args
                     .get("array")
@@ -6486,12 +6492,89 @@ impl Checker<'_> {
         }
     }
 
-    /// Units that unit:convert() accepts but reads as something else than their names say.
-    fn conversion_units(&mut self, call: &Call, function: &str, args: &BTreeMap<String, &Value>) {
-        if function != "unit:convert" || args.contains_key("unit") {
+    fn chart_units(&mut self, call: &Call, function: &str, args: &BTreeMap<String, &Value>) {
+        let units = args
+            .get("unit")
+            .into_iter()
+            .flat_map(|units| units.items())
+            .filter(|unit| !has_parameter(unit))
+            .filter_map(Value::text);
+        if let Some(unit) = units.clone().find(|unit| !valid_chart_unit(unit)) {
+            self.emit(
+                "CQL_ARGUMENT_VALUE",
+                format!("Chart unit {} needs a time unit, span or bucket after each slash. Use lowercase with no spaces around the slash, as in unit=\"bytes/hour\".", quote(unit)),
+                Some(call),
+                false,
+            );
+        } else if let Some(advice) = units
+            .into_iter()
+            .find_map(|unit| chart_unit_advice(function, unit))
+        {
+            self.emit("CQL_CHART_UNIT", advice, Some(call), true);
+        }
+    }
+
+    fn math_operand(&mut self, call: &Call, function: &str, args: &BTreeMap<String, &Value>) {
+        let modulo = function == "math:mod";
+        let name = if modulo { "divisor" } else { "exponent" };
+        let Some(value) = args.get(name).copied() else {
+            return;
+        };
+        if matches!(value, Value::Parameter(_)) || advice::literal_number(value) {
             return;
         }
-        let [from, to] = ["from", "to"].map(|name| args.get(name).and_then(|value| value.text()));
+        let mut message = format!("Argument '{name}' requires a literal number.");
+        if let Some(input) = args
+            .get("field")
+            .and_then(|value| catalog::static_field_name(value))
+        {
+            let output = args
+                .get("as")
+                .and_then(|value| value.text())
+                .unwrap_or(if modulo { "_mod" } else { "_pow" });
+            let repair = if modulo {
+                advice::remainder_steps(self.query, input, value, output)
+            } else {
+                advice::power_steps(self.query, input, value, output)
+            };
+            message.push_str(&format!(" {repair}"));
+        }
+        self.emit("CQL_ARGUMENT_TYPE", message, Some(call), false);
+    }
+
+    /// Units that unit:convert() accepts but reads as something else than their names say.
+    fn conversion_units(&mut self, call: &Call, function: &str, args: &BTreeMap<String, &Value>) {
+        if function != "unit:convert" {
+            return;
+        }
+        let text = |name| {
+            args.get(name)
+                .filter(|value| !has_parameter(value))
+                .and_then(|value| value.text())
+        };
+        let [from, to] = ["from", "to"].map(text);
+        if args.contains_key("unit") {
+            if let Some(unit) = text("unit")
+                && let Some(target) = to
+                && !matches_conversion_unit(unit, target)
+            {
+                self.emit(
+                    "CQL_ARGUMENT_VALUE",
+                    format!("With unit={}, to needs that unit with an optional prefix and rate. For example, write to={}.", quote(unit), quote(&format!("k{unit}"))),
+                    Some(call),
+                    false,
+                );
+            }
+            return;
+        }
+        if to.is_some_and(|unit| !valid_conversion_target(unit)) {
+            self.emit(
+                "CQL_ARGUMENT_VALUE",
+                "Use a unit such as MB or a rate such as MB/s.",
+                Some(call),
+                false,
+            );
+        }
         let input = args.get("field").and_then(|value| value.text());
         let corrected = [("from", from), ("to", to)]
             .into_iter()
@@ -6505,9 +6588,35 @@ impl Checker<'_> {
                 corrected.join(" and ")
             )
         } else if let Some(unit) = from.filter(|unit| misread_word(unit)) {
-            format!(
-                "unit:convert() reads the first letter of from={unit} as a prefix. Add unit=\"{unit}\"."
-            )
+            let remedy =
+                if let Some(target) = to.filter(|target| !matches_conversion_unit(unit, target)) {
+                    let (prefix, rate) =
+                        target
+                            .split_once('/')
+                            .map_or((target, ""), |(prefix, rate)| {
+                                (
+                                    prefix,
+                                    if valid_conversion_rate(rate) {
+                                        &target[prefix.len()..]
+                                    } else {
+                                        ""
+                                    },
+                                )
+                            });
+                    let prefix = if CONVERSION_PREFIXES.contains(&prefix) {
+                        prefix
+                    } else {
+                        "k"
+                    };
+                    format!(
+                        "Add unit={} and write to={}.",
+                        quote(unit),
+                        quote(&format!("{prefix}{unit}{rate}"))
+                    )
+                } else {
+                    format!("Add unit={}.", quote(unit))
+                };
+            format!("unit:convert() reads the first letter of from={unit} as a prefix. {remedy}")
         } else {
             if args.get("binary").and_then(|value| value.boolean()) == Some(true)
                 && let Some(unit) = to.filter(|unit| {
@@ -6569,13 +6678,16 @@ impl Checker<'_> {
     fn format_and_time_values(
         &mut self,
         call: &Call,
-        function: &str,
+        spec: &catalog::Function,
         args: &BTreeMap<String, &Value>,
     ) {
-        if !matches!(
-            function,
-            "persistedAggregationTable" | "readPersistedAggregation"
-        ) && let Some(zone) = args.get("timezone").and_then(|value| value.text())
+        let function = spec.name;
+        if spec.argument_kind("timezone").is_some()
+            && !matches!(
+                function,
+                "persistedAggregationTable" | "readPersistedAggregation"
+            )
+            && let Some(zone) = args.get("timezone").and_then(|value| value.text())
         {
             if !timezone_name(zone) {
                 self.emit(
@@ -6756,9 +6868,6 @@ impl Checker<'_> {
             {
                 "Use an IP address for the DNS server."
             }
-            "unit:convert" if text("to").is_some_and(|unit| !valid_conversion_target(unit)) => {
-                "Use a unit such as MB or a rate such as MB/s."
-            }
             "hashRewrite"
                 if text("salt").is_some_and(|salt| {
                     salt.is_empty()
@@ -6886,7 +6995,7 @@ impl Checker<'_> {
         };
         for &(name, low, high) in print_bounds {
             if let Some(value) = args.get(name)
-                && (signed_integer(value).is_some_and(|number| number < 0)
+                && (value.signed_integer().is_some_and(|number| number < 0)
                     || value
                         .unsigned_integer()
                         .is_some_and(|number| !(low..=high).contains(&number)))
@@ -9075,71 +9184,9 @@ fn kv_token(text: &str) -> (&str, &str) {
     }
 }
 
-// Check spelling before conversion: floating point can hide fractions or cross long bounds.
 fn long_literal(value: &Value) -> Option<i64> {
-    let (number, negative) = match value {
-        Value::Number(number) => (number.strip_prefix('+').unwrap_or(number), false),
-        Value::Unary { op, value } if matches!(op.as_str(), "-" | "+") => {
-            let Value::Number(number) = value.as_ref() else {
-                return None;
-            };
-            (number.as_str(), op == "-")
-        }
-        _ => return None,
-    };
-    let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, "0"));
-    let exponent: i64 = exponent.parse().ok()?;
-    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let digits = format!("{whole}{fraction}");
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let digits = digits.trim_start_matches('0');
-    if digits.is_empty() {
-        return Some(0);
-    }
-    let scale = exponent.checked_sub(fraction.len().try_into().ok()?)?;
-    let integer = if scale >= 0 {
-        let zeros: usize = scale.try_into().ok()?;
-        if digits.len().checked_add(zeros)? > 19 {
-            return None;
-        }
-        format!("{digits}{}", "0".repeat(zeros))
-    } else {
-        let count: usize = scale.checked_neg()?.try_into().ok()?;
-        let boundary = digits.len().checked_sub(count)?;
-        if !digits[boundary..].bytes().all(|b| b == b'0') {
-            return None;
-        }
-        digits[..boundary].to_string()
-    };
-    if negative {
-        format!("-{integer}").parse().ok()
-    } else {
-        integer.parse().ok()
-    }
-}
-
-fn signed_integer(value: &Value) -> Option<i64> {
     match value {
-        Value::Number(number) | Value::String(number) => {
-            let whole = if let Some((whole, fraction)) = number.split_once('.') {
-                if fraction.is_empty() || !fraction.chars().all(|c| c == '0') {
-                    return None;
-                }
-                whole
-            } else {
-                number
-            };
-            whole.parse().ok()
-        }
-        Value::Unary { op, value } if op == "-" => {
-            if let Value::Number(number) = value.as_ref() {
-                signed_integer(&Value::String(format!("-{number}")))
-            } else {
-                None
-            }
-        }
+        Value::Number(_) | Value::Unary { .. } => value.signed_integer(),
         _ => None,
     }
 }
@@ -10731,6 +10778,43 @@ fn chart_factor(unit: &str) -> (f64, bool) {
     .unwrap_or((number, true))
 }
 
+fn valid_chart_unit(unit: &str) -> bool {
+    unit.split(" to ").all(|side| {
+        let Some((size, rate)) = side.trim().split_once('/') else {
+            return true;
+        };
+        let suffix = rate.trim_start_matches(|c: char| c.is_ascii_digit());
+        !size.ends_with(char::is_whitespace)
+            && (matches!(
+                suffix,
+                "ms" | "milli"
+                    | "millis"
+                    | "millisecond"
+                    | "milliseconds"
+                    | "s"
+                    | "sec"
+                    | "second"
+                    | "seconds"
+                    | "m"
+                    | "min"
+                    | "minute"
+                    | "minutes"
+                    | "h"
+                    | "hour"
+                    | "hours"
+                    | "d"
+                    | "day"
+                    | "days"
+                    | "w"
+                    | "week"
+                    | "weeks"
+                    | "y"
+                    | "year"
+                    | "years"
+            ) || matches!(rate, "span" | "bucket"))
+    })
+}
+
 /// What a chart does with a unit whose text says something else.
 fn chart_unit_advice(function: &str, unit: &str) -> Option<String> {
     let (from, to) = unit.split_once(" to ").unwrap_or(("", unit));
@@ -10833,23 +10917,30 @@ fn valid_conversion_target(unit: &str) -> bool {
         .split_once('/')
         .map_or((unit, None), |(unit, rate)| (unit, Some(rate)));
     unit.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && rate.is_none_or(|rate| {
-            matches!(
-                rate,
-                "ns" | "us"
-                    | "ms"
-                    | "s"
-                    | "sec"
-                    | "m"
-                    | "min"
-                    | "h"
-                    | "hour"
-                    | "d"
-                    | "day"
-                    | "w"
-                    | "week"
-            )
-        })
+        && rate.is_none_or(valid_conversion_rate)
+}
+
+fn valid_conversion_rate(rate: &str) -> bool {
+    matches!(
+        rate,
+        "ns" | "us" | "ms" | "s" | "sec" | "m" | "min" | "h" | "hour" | "d" | "day" | "w" | "week"
+    )
+}
+
+const CONVERSION_PREFIXES: &[&str] = &[
+    "", "k", "M", "G", "T", "P", "E", "Z", "Y", "m", "u", "n", "p", "c", "d", "h", "da", "Ki",
+    "Mi", "Gi", "Ti", "Pi", "Ei", "Zi",
+];
+
+fn matches_conversion_unit(unit: &str, target: &str) -> bool {
+    CONVERSION_PREFIXES.iter().copied().any(|prefix| {
+        target
+            .strip_prefix(prefix)
+            .and_then(|tail| tail.strip_prefix(unit))
+            .is_some_and(|tail| {
+                tail.is_empty() || tail.strip_prefix('/').is_some_and(valid_conversion_rate)
+            })
+    })
 }
 
 fn missing_replacement_group(replacement: &str, capture_count: usize) -> Option<&str> {
@@ -11594,7 +11685,7 @@ pub(super) fn argument_type(v: &Value, kind: &str) -> bool {
             argument_type(v, "f")
                 || matches!(v,Value::Array(xs) if xs.iter().all(|x| matches!(x, Value::Parameter(_)) || matches!(x,Value::Array(pair) if pair.len()==2 && pair.iter().all(|x| argument_type(x,"f")))))
         }
-        "j" => signed_integer(v).is_some(),
+        "j" => v.signed_integer().is_some(),
         "r" => argument_type(v, "s"),
         "b" => v.boolean().is_some(),
         "n" => {
@@ -11612,7 +11703,7 @@ pub(super) fn argument_type(v: &Value, kind: &str) -> bool {
         }
         "N" => v.items().iter().all(|x| argument_type(x, "n")),
         "B" => {
-            matches!(v, Value::Array(xs) if xs.iter().all(|x| matches!(x, Value::Parameter(_)) || matches!(x, Value::Array(pair) if pair.len() == 2 && (matches!(pair[0], Value::Parameter(_)) || long_literal(&pair[0]).is_some_and(|n| (0..64).contains(&n))) && argument_type(&pair[1], "s"))))
+            matches!(v, Value::Array(xs) if xs.iter().all(|x| matches!(x, Value::Parameter(_)) || matches!(x, Value::Array(pair) if pair.len() == 2 && (matches!(pair[0], Value::Parameter(_)) || pair[0].signed_integer().is_some_and(|n| (0..64).contains(&n))) && argument_type(&pair[1], "s"))))
         }
         "t" => {
             matches!(v, Value::String(_) | Value::Word(_) | Value::Number(_))

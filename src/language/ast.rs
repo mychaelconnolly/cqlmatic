@@ -260,6 +260,44 @@ pub fn escape_regex_delimiter(pattern: &str) -> String {
     }
     out
 }
+// Read the decimal spelling exactly, since floating point can round away a fraction.
+fn parse_integer<T: std::str::FromStr>(text: &str) -> Option<T> {
+    if !text.contains(['.', 'e', 'E']) {
+        return text.parse().ok();
+    }
+    let (sign, text) = if text.starts_with(['-', '+']) {
+        text.split_at(1)
+    } else {
+        ("", text)
+    };
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let exponent: i64 = exponent.parse().ok()?;
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    if digits.is_empty() || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+        return None;
+    }
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return format!("{sign}0").parse().ok();
+    }
+    let scale = exponent.checked_sub(fraction.len().try_into().ok()?)?;
+    if scale >= 0 {
+        let zeros: usize = scale.try_into().ok()?;
+        if digits.len().checked_add(zeros)? > 20 {
+            return None;
+        }
+        format!("{sign}{digits}{}", "0".repeat(zeros)).parse().ok()
+    } else {
+        let zeros: usize = scale.checked_neg()?.try_into().ok()?;
+        let boundary = digits.len().checked_sub(zeros)?;
+        if !digits[boundary..].bytes().all(|digit| digit == b'0') {
+            return None;
+        }
+        format!("{sign}{}", &digits[..boundary]).parse().ok()
+    }
+}
+
 pub fn bare_field(s: &str) -> bool {
     if matches!(s, "true" | "false") {
         return false;
@@ -439,16 +477,22 @@ impl Value {
         }
     }
     pub fn unsigned_integer(&self) -> Option<u64> {
-        let text = self.text()?;
-        let whole = if let Some((whole, fraction)) = text.split_once('.') {
-            if fraction.is_empty() || !fraction.chars().all(|c| c == '0') {
-                return None;
+        parse_integer(self.text()?)
+    }
+    pub(super) fn signed_integer(&self) -> Option<i64> {
+        match self {
+            Self::Number(number) | Self::String(number) => parse_integer(number),
+            Self::Unary { op, value } if op == "-" || op == "+" => {
+                let Self::Number(number) = value.as_ref() else {
+                    return None;
+                };
+                parse_integer(&format!(
+                    "{op}{}",
+                    number.strip_prefix('+').unwrap_or(number)
+                ))
             }
-            whole
-        } else {
-            text
-        };
-        whole.parse().ok()
+            _ => None,
+        }
     }
     pub fn text(&self) -> Option<&str> {
         match self {

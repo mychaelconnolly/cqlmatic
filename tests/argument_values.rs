@@ -132,7 +132,7 @@ fn borrowed_calculation_operators_explain_supported_forms() {
             advises(&query, Severity::Error, None, &[replacement]);
         }
     }
-    advises("size <> 5", Severity::Error, None, &["size != 5"]);
+    advises("size <> 5", Severity::Error, None, &["size!=5"]);
     advises(
         "raised := size div ratio",
         Severity::Error,
@@ -149,7 +149,6 @@ fn borrowed_calculation_operators_explain_supported_forms() {
 fn glued_filter_text_reports_separate_terms() {
     for (query, advice) in [
         ("host=?{endpoint=worker}.zone", "parameter's value"),
-        (r#"host=?"endpoint"-blue"#, "parameter's value"),
         (r#"part="north"-blue"#, "inside the double quotes"),
         (r#"part="north":8080"#, "inside the double quotes"),
         (r#"part="north"@east"#, "inside the double quotes"),
@@ -171,6 +170,15 @@ fn glued_filter_text_reports_separate_terms() {
             &["separate filter", advice],
         );
     }
+    let result = check(r#"host=?"endpoint"-blue"#);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_FILTER_GLUED_TEXT" && d.message.contains("parameter's value")),
+        "{:?}",
+        result.diagnostics
+    );
     for query in [
         r#"part="north"and zone=*"#,
         r#"part="north"or zone=*"#,

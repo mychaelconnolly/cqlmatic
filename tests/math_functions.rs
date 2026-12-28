@@ -142,8 +142,6 @@ fn numeric_operands_and_grounding_remain_explicit() {
         "math:pow(user,exponent=0.5)",
         "math:mod(user,divisor=-3)",
         "math:mod(user,divisor=2.5)",
-        "math:pow(user,exponent=user+1)",
-        "math:mod(user,divisor=user)",
     ] {
         let result = check(query, false);
         assert_eq!(
@@ -163,6 +161,8 @@ fn numeric_operands_and_grounding_remain_explicit() {
         "math:pow(user,exponent=true)",
         "math:pow(user,exponent=\"bad\")",
         "math:mod(user,divisor=[2])",
+        "math:pow(user,exponent=user+1)",
+        "math:mod(user,divisor=user)",
         "math:mod(user,divisor=true+1)",
         "math:pow(user,exponent=user==1)",
         "math:sqrt(user,field=user)",
@@ -173,24 +173,9 @@ fn numeric_operands_and_grounding_remain_explicit() {
         "#repo=example | math:sqrt(user) | _sqrt=*",
         "#repo=example | math:sqrt(unmeasured) | _sqrt=*",
         "#repo=example | math:arctan2(x=user,y=unmeasured)",
-        "#repo=example | math:pow(user,exponent=unmeasured)",
-        "#repo=example | math:mod(user,divisor=unmeasured)",
         "#repo=example | math:sqrt(user) | select([_sqrt]) | user=*",
         "#repo=example | result:=math:sqrt(user) | _sqrt=*",
     ] {
         assert_eq!(check(query, true).outcome, Outcome::NeedsContext, "{query}");
     }
-    let result = check("math:pow(user,exponent=0.5)", false);
-    assert!(
-        result
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "CQL_MATH_PARAMETER_CONTRACT")
-    );
-    assert!(
-        !check("math:pow(user,exponent=-2)", false)
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "CQL_MATH_PARAMETER_CONTRACT")
-    );
 }

@@ -627,6 +627,7 @@ enum StringUse {
 
 #[derive(Clone, Copy)]
 enum LiteralTail {
+    Bare,
     Quoted,
     Regex,
     Parameter,
@@ -2495,6 +2496,12 @@ impl<'a> Parser<'a> {
             self.advise_literal_tail(LiteralTail::Regex)?;
         }
         if bare_start
+            && self.rest().starts_with('"')
+            && matches!(&pattern, Pattern::Text(text) if text != "*")
+        {
+            self.advise_literal_tail(LiteralTail::Bare)?;
+        }
+        if bare_start
             && matches!(op, "=" | "!=")
             && matches!(&pattern, Pattern::Text(word) if word.eq_ignore_ascii_case("null"))
         {
@@ -2536,29 +2543,31 @@ impl<'a> Parser<'a> {
             }
             return Ok(());
         }
-        let token = {
+        let start = self.pos;
+        if self.rest().starts_with("//") || self.rest().starts_with("/*") {
+            return Ok(());
+        }
+        let (end, lone_star) = if self.rest().starts_with('"') {
+            let Some(end) = self.probe(start, |p| p.string().ok().map(|_| p.pos)) else {
+                return Ok(());
+            };
+            (end, false)
+        } else {
             let token = self
                 .rest()
-                .split(|c: char| !c.is_alphanumeric() && !"_.-*".contains(c))
+                .split(bare_pattern_delimiter)
                 .next()
                 .unwrap_or_default();
-            let after = &self.rest()[token.len()..];
             let head = token.split('-').next().unwrap_or_default();
-            if !token.starts_with(|c: char| c.is_alphanumeric() || "_*".contains(c))
-                || !(after.is_empty()
-                    || after.starts_with(char::is_whitespace)
-                    || after.starts_with(FILTER_END))
+            if token.is_empty()
                 || ["and", "or", "not", "true", "false"]
                     .iter()
-                    .any(|keyword| head.eq_ignore_ascii_case(keyword))
+                    .any(|word| head.eq_ignore_ascii_case(word))
             {
                 return Ok(());
             }
-            token
+            (start + token.len(), token == "*")
         };
-        let start = self.pos;
-        let end = start + token.len();
-        let lone_star = token == "*";
         let operator_or_call = self.probe(end, |p| {
             p.space();
             p.rest().starts_with(['=', '<', '>', '('])
@@ -2572,6 +2581,7 @@ impl<'a> Parser<'a> {
                 "The attached text is searched as a separate filter."
             };
             let fix = match kind {
+                LiteralTail::Bare => "To match one value, put the whole value in double quotes.",
                 LiteralTail::Parameter => {
                     "Include it in the parameter's value or default to match it there."
                 }
@@ -2936,6 +2946,7 @@ impl<'a> Parser<'a> {
                         return p.fail(&message, false);
                     }
                     let mut value = if parameter == Some("format")
+                        && spec.is_some_and(|spec| spec.argument_kind("format").is_some())
                         && let Some(format) = p.bare_format()
                     {
                         Value::Word(format)
@@ -3315,6 +3326,102 @@ impl<'a> Parser<'a> {
             }
         }
     }
+    fn glued_power_field(&mut self, start: usize, word: String) -> String {
+        let sign = if self.rest().starts_with('^') {
+            "^"
+        } else if self.rest().starts_with("**") {
+            "**"
+        } else {
+            return word;
+        };
+        let exponent = self.pos + sign.len();
+        let Some(end) = self.probe(exponent, |p| {
+            p.name_letters(exponent);
+            (p.pos > exponent && !p.rest().starts_with('(')).then_some(p.pos)
+        }) else {
+            return word;
+        };
+        let number = &self.input[exponent..end];
+        let rhs = if number.parse::<f64>().is_ok_and(f64::is_finite) {
+            Value::Number(number.into())
+        } else {
+            Value::Word(number.into())
+        };
+        let name = self.input[start..end].to_owned();
+        let repair = super::advice::power_operator(&name, &Value::Word(word), &rhs);
+        self.pos = end;
+        self.advise(
+            "CQL_OPERATOR_TEXT",
+            format!("{name} is one field name here. {repair} To read that field explicitly, use getField({}).", quote(&name)),
+            false,
+            Some(start..end),
+        );
+        name
+    }
+
+    fn reject_borrowed_operator(&mut self, min: u8, start: usize, left: &Value) -> Result<()> {
+        let rest = self.rest();
+        let (operator, replacement) = if min <= 8 && rest.starts_with('^') {
+            ("^", "")
+        } else if min <= 8 && rest.starts_with("**") {
+            ("**", "")
+        } else if min <= 2 && rest.starts_with("<>") {
+            ("<>", "!=")
+        } else if min <= 2 && rest.starts_with("===") {
+            ("===", "==")
+        } else if min <= 6 && rest.starts_with(['m', 'M', 'd', 'D']) {
+            let Some(operator) = self.probe(self.pos, |p| {
+                ["mod", "div"].into_iter().find(|word| p.keyword(word))
+            }) else {
+                return Ok(());
+            };
+            (operator, if operator == "mod" { "%" } else { "/" })
+        } else {
+            return Ok(());
+        };
+        let lhs = &self.input[start..self.end()];
+        let right_start = self.pos + operator.len();
+        let right = self.probe(right_start, |p| {
+            let value = p.expression(9).ok()?;
+            Some((value, p.end()))
+        });
+        let end = right.as_ref().map_or(right_start, |(_, end)| *end);
+        let message = if replacement.is_empty() {
+            right.map_or_else(
+                || {
+                    format!(
+                        "CQL has no {operator} operator. Use math:pow() with a literal exponent."
+                    )
+                },
+                |(right, _)| {
+                    format!(
+                        "CQL has no {operator} operator. {}",
+                        super::advice::power_operator(&self.input[start..end], left, &right)
+                    )
+                },
+            )
+        } else {
+            let extra = if operator == "div" {
+                " Apply math:floor() to the result to round down."
+            } else {
+                ""
+            };
+            right.map_or_else(
+                || format!("Use {replacement} in place of {operator}.{extra}"),
+                |(_, end)| {
+                    let rhs = self.input[right_start..end].trim();
+                    format!("Write {lhs} {replacement} {rhs}.{extra}")
+                },
+            )
+        };
+        let mut diagnostic = Diagnostic::error("CQL_SYNTAX", message);
+        diagnostic.span = Some(Box::new(span(self.input, start, end)));
+        Err(Failure {
+            diagnostic,
+            unsupported: false,
+        })
+    }
+
     fn expression_not(&mut self) -> bool {
         let start = self.pos;
         if !self.keyword("NOT") {
@@ -3537,6 +3644,14 @@ impl<'a> Parser<'a> {
                     }
                     result => result?,
                 };
+                let word = if matches!(
+                    context,
+                    ExpressionContext::Field | ExpressionContext::Value | ExpressionContext::InlineCondition
+                ) {
+                    p.glued_power_field(before, word)
+                } else {
+                    word
+                };
                 let adjacent_call = p.rest().starts_with('(');
                 if matches!(
                     context,
@@ -3612,6 +3727,7 @@ impl<'a> Parser<'a> {
                         false,
                     );
                 }
+                p.reject_borrowed_operator(min, start, &left)?;
                 let mut found = None;
                 for (op, prec) in [
                     ("==", 2),

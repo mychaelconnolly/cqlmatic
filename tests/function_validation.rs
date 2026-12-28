@@ -862,20 +862,16 @@ fn numeric_siblings_reject_nonfinite_literals() {
         "math:mod(value,divisor=1e400)",
         "math:pow(value,exponent=1e400)",
         "math:pow(value,exponent=1e400+1)",
-    ] {
-        invalid(query, "CQL_ARGUMENT_TYPE");
-    }
-    for query in [
-        "math:mod(value,divisor=2.5)",
         "math:pow(value,exponent=2+1)",
         "math:pow(value,exponent=power)",
     ] {
-        ready(query);
+        invalid(query, "CQL_ARGUMENT_TYPE");
     }
+    ready("math:mod(value,divisor=2.5)");
 }
 
 #[test]
-fn numeric_operands_reject_nonfinite_literals_inside_scalar_calls() {
+fn math_operands_reject_scalar_calls() {
     let queries = [
         "math:pow(value,exponent=if(condition=true,then=1e400,else=1))",
         "math:mod(value,divisor=if(condition=true,then=1e400,else=1))",
@@ -892,7 +888,7 @@ fn numeric_operands_reject_nonfinite_literals_inside_scalar_calls() {
     );
     for query in queries {
         invalid(query, "CQL_ARGUMENT_TYPE");
-        ready(&query.replace("1e400", "2"));
+        invalid(&query.replace("1e400", "2"), "CQL_ARGUMENT_TYPE");
     }
 }
 
@@ -1035,13 +1031,13 @@ fn sliding_time_spans_reject_malformed_and_negative_values() {
             ("slidingTimeWindow", "span"),
         ])
     );
-    for span in ["garbage", "-5m", "now", "0", "0s"] {
+    for span in ["garbage", "-5m", "now", "0", "0s", "5000"] {
         unsupported(
             &format!("sort(@timestamp) | slidingTimeWindow(function=count(), span={span})"),
             "CQL_UNSUPPORTED_DURATION",
         );
     }
-    for span in ["5m", "5000"] {
+    for span in ["5m", "5000ms"] {
         ready(&format!(
             "sort(@timestamp, limit=max) | slidingTimeWindow(function=count(), span={span})"
         ));
@@ -1135,14 +1131,7 @@ fn signed_numbers_are_read_like_unsigned_numbers() {
     }
     let result = check("x := +5 | groupBy(x)");
     assert_eq!(result.grounding.basis["*:*:x"], "query-produced");
-    let result = check("x := math:mod(a, divisor=+2)");
-    assert!(
-        !result
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "CQL_MATH_PARAMETER_CONTRACT"),
-        "{result:?}"
-    );
+    ready("x := math:mod(a, divisor=+2)");
 }
 
 #[test]
