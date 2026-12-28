@@ -1,6 +1,6 @@
 use cqlmatic::{
     app,
-    contracts::{Analysis, CheckRequest, Context, Outcome, Severity},
+    contracts::{Acceptance, Analysis, CheckRequest, Context, Outcome, Severity},
 };
 
 fn check(query: &str) -> Analysis {
@@ -1125,7 +1125,7 @@ fn not_before_a_call_is_supported_in_expression_arguments() {
         "coalesce([not in(a,values=[1]), false])",
         "if(true,then=not in(a,values=[1]),else=false)",
         "if(false,then=true,else=not in(a,values=[1]))",
-        "x := 1 + not in(a,values=[1])",
+        "x := 1 + if(not in(a,values=[1]),then=1,else=0)",
         "x := (not in(a,values=[1])) == true",
         "x := not in(a,values=[1]) == true",
         "x := !in(a,values=[1])",
@@ -1135,6 +1135,16 @@ fn not_before_a_call_is_supported_in_expression_arguments() {
     ] {
         ready(query);
     }
+    let result = check("x := 1 + not in(a,values=[1])");
+    assert_eq!(result.validation.status, Acceptance::Accepted, "{result:?}");
+    assert_eq!(result.outcome, Outcome::NeedsFix, "{result:?}");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_TRUTH_OPERAND"),
+        "{result:?}"
+    );
 }
 
 #[test]

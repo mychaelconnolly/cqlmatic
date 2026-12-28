@@ -37,6 +37,56 @@ enum Output {
     Hex,
     EpochSeconds,
     GroupedNumber { single_conversion: bool },
+    Truth(Truth),
+    Number { epoch_seconds: bool },
+    FixedText(FixedText),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FixedText {
+    example: Option<String>,
+    hex: bool,
+    epoch_seconds: bool,
+}
+
+impl FixedText {
+    fn merge(&mut self, other: &Self) {
+        self.hex &= other.hex;
+        self.epoch_seconds &= other.epoch_seconds;
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Truth {
+    present: bool,
+    only_true: bool,
+    comparison: Option<String>,
+}
+
+impl Truth {
+    fn present() -> Self {
+        Self {
+            present: true,
+            only_true: false,
+            comparison: None,
+        }
+    }
+
+    fn copied(&self) -> Self {
+        Self {
+            present: self.present,
+            only_true: self.only_true,
+            comparison: None,
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.present &= other.present;
+        self.only_true &= other.only_true;
+        if self.comparison != other.comparison {
+            self.comparison = None;
+        }
+    }
 }
 
 /// Facts about the values last written in this pipeline, before the current step runs.
@@ -46,21 +96,86 @@ pub(super) struct Outputs {
     written: BTreeSet<String>,
     read_inputs: BTreeSet<String>,
     unknown: bool,
+    unknown_writes: usize,
     default: Option<(&'static str, String)>,
     raw_json: Option<Vec<serde_json::Map<String, serde_json::Value>>>,
+    literal_kv_keys: Option<BTreeSet<String>>,
 }
 
 impl Outputs {
     pub(super) fn merge(&mut self, other: &Self) {
-        self.facts
-            .retain(|field, fact| other.facts.get(field) == Some(fact));
+        self.facts.retain(|field, fact| {
+            let other = other.facts.get(field);
+            match (fact, other) {
+                (Output::Truth(truth), Some(Output::Truth(next))) => {
+                    truth.merge(next);
+                    true
+                }
+                (
+                    Output::Number { epoch_seconds },
+                    Some(Output::Number {
+                        epoch_seconds: next,
+                    }),
+                ) => {
+                    *epoch_seconds &= next;
+                    true
+                }
+                (Output::FixedText(text), Some(Output::FixedText(next))) => {
+                    text.merge(next);
+                    true
+                }
+                (fact, other) => other == Some(fact),
+            }
+        });
         self.written.extend(other.written.iter().cloned());
         self.read_inputs.extend(other.read_inputs.iter().cloned());
         self.unknown |= other.unknown;
+        self.unknown_writes = self.unknown_writes.max(other.unknown_writes);
         if self.default != other.default {
             self.default = None;
         }
         self.raw_json = None;
+        self.literal_kv_keys = None;
+    }
+
+    pub(super) fn merge_branch_truths<'a>(
+        &mut self,
+        branches: impl Iterator<Item = &'a Self> + Clone,
+        incoming: &Self,
+        known_input: impl Fn(&str) -> bool,
+    ) {
+        for branch in branches.clone() {
+            for (name, fact) in &branch.facts {
+                let Output::Truth(truth) = fact else { continue };
+                if self.facts.contains_key(name) {
+                    continue;
+                }
+                let mut truth = truth.clone();
+                let safe = branches.clone().all(|branch| match branch.facts.get(name) {
+                    Some(Output::Truth(other)) => {
+                        truth.merge(other);
+                        true
+                    }
+                    Some(_) => false,
+                    None => {
+                        truth.present = false;
+                        truth.comparison = None;
+                        branch.unknown_writes == incoming.unknown_writes
+                            && !branch.wrote(name)
+                            && !known_input(name)
+                            && (!incoming.unknown
+                                || incoming.literal_kv_keys.as_ref().is_some_and(|keys| {
+                                    !keys
+                                        .iter()
+                                        .any(|key| crate::app::field_change_covers(key, name))
+                                }))
+                    }
+                });
+                if safe {
+                    self.facts.insert(name.clone(), Output::Truth(truth));
+                }
+            }
+        }
     }
 
     fn write(&mut self, field: String, fact: Option<Output>) {
@@ -81,13 +196,16 @@ impl Outputs {
         });
         if written == "@rawstring" {
             self.raw_json = None;
+            self.literal_kv_keys = None;
         }
     }
 
     pub(super) fn opaque(&mut self, prefix: &str) {
         self.facts.retain(|field, _| !field.starts_with(prefix));
         self.unknown = true;
+        self.unknown_writes += 1;
         self.raw_json = None;
+        self.literal_kv_keys = None;
     }
 
     pub(super) fn remember_inputs(&mut self, fields: &BTreeSet<String>) {
@@ -113,22 +231,25 @@ impl Outputs {
         }
         match step {
             Step::Assign { field, value } => {
-                self.assign(field, value);
                 if let Some(call) = catalog::aliased_call(field, value)
                     && call.name.eq_ignore_ascii_case("rename")
                     && let Some(resolved) = catalog::resolve(&call)
                 {
-                    for (old, new) in catalog::rename_bindings(&resolved.arguments) {
-                        self.invalidate(old);
-                        self.write(new.into(), None);
-                    }
+                    self.rename(&resolved.arguments);
+                } else {
+                    self.assign(field, value);
                 }
                 if catalog::assigned_aggregate(value).is_some() {
                     self.default = None;
                 }
             }
             Step::Call(call) => self.call(call),
-            Step::Filter(filter) => self.filter(filter),
+            Step::Filter(filter) => {
+                self.filter(filter);
+                if !filter_sets_fields(filter) {
+                    self.confirm_presence(&fields_proven_present(filter));
+                }
+            }
             // Branches are recorded in their own pipeline and merged by the checker.
             Step::Case(_) | Step::Match { .. } | Step::Link { .. } => {}
         }
@@ -137,13 +258,118 @@ impl Outputs {
     }
 
     pub(super) fn assign(&mut self, name: &str, value: &Value) {
-        let fact = match value {
-            Value::Call(call) => catalog::resolve(call).and_then(|r| call_fact(&r)),
-            Value::Word(input) => self.facts.get(input).cloned(),
-            Value::Number(text) | Value::String(text) => literal_fact(text),
-            _ => None,
-        };
+        let mut fact = self.value_fact(value);
+        if let Some(Output::Truth(truth)) = &mut fact
+            && matches!(value, Value::Binary { op, .. } if advice::comparison_operator(op))
+        {
+            let text = value.render();
+            truth.comparison = (text.len() <= 80).then(|| text[1..text.len() - 1].to_owned());
+        }
         self.write(name.into(), fact);
+    }
+
+    fn value_fact(&self, value: &Value) -> Option<Output> {
+        match value {
+            Value::Bool(value) => Some(Output::Truth(Truth {
+                only_true: *value,
+                ..Truth::present()
+            })),
+            Value::Unary { op, .. } if op == "!" => Some(Output::Truth(Truth::present())),
+            Value::Binary { op, .. } if advice::comparison_operator(op) => {
+                Some(Output::Truth(Truth::present()))
+            }
+            Value::Word(input) => match self.at(input)? {
+                Output::Truth(truth) => Some(Output::Truth(truth.copied())),
+                fact => Some(fact.clone()),
+            },
+            Value::Number(number) => Some(Output::Number {
+                epoch_seconds: epoch_seconds(number).is_some(),
+            }),
+            Value::Binary {
+                op, left, right, ..
+            } if matches!(op.as_str(), "+" | "-" | "*" | "/" | "%")
+                && ![left, right]
+                    .iter()
+                    .any(|value| matches!(self.value_fact(value), Some(Output::Truth(_)))) =>
+            {
+                Some(Output::Number {
+                    epoch_seconds: false,
+                })
+            }
+            Value::Unary { op, value }
+                if matches!(op.as_str(), "+" | "-")
+                    && !matches!(self.value_fact(value), Some(Output::Truth(_))) =>
+            {
+                Some(Output::Number {
+                    epoch_seconds: false,
+                })
+            }
+            Value::String(text) if !matches!(text.as_str(), "true" | "false") => {
+                let shape = literal_fact(text);
+                Some(Output::FixedText(FixedText {
+                    example: (text.len() <= 80).then(|| text.clone()),
+                    hex: shape == Some(Output::Hex),
+                    epoch_seconds: shape == Some(Output::EpochSeconds),
+                }))
+            }
+            Value::Call(call) => self.call_fact(&catalog::resolve(call)?),
+            _ => None,
+        }
+    }
+
+    fn call_fact(&self, resolved: &catalog::ResolvedCall<'_>) -> Option<Output> {
+        let args = &resolved.arguments;
+        match resolved.function.name {
+            "if" if resolved.diagnostics.is_empty() => {
+                let yes = self.value_fact(args.get("then")?)?;
+                let no = self.value_fact(args.get("else")?)?;
+                match (yes, no) {
+                    (Output::Truth(mut yes), Output::Truth(no)) => {
+                        yes.merge(&no);
+                        Some(Output::Truth(yes))
+                    }
+                    (
+                        Output::Number { epoch_seconds: yes },
+                        Output::Number { epoch_seconds: no },
+                    ) => Some(Output::Number {
+                        epoch_seconds: yes && no,
+                    }),
+                    (Output::FixedText(mut yes), Output::FixedText(no)) => {
+                        yes.merge(&no);
+                        Some(Output::FixedText(yes))
+                    }
+                    _ => None,
+                }
+            }
+            "text:contains" | "text:startsWith" | "text:endsWith" | "in" | "test" | "wildcard"
+            | "cidr" | "array:contains" | "objectArray:exists"
+                if resolved.diagnostics.is_empty()
+                    && resolved.function.resolved_effect(args) == Effect::Filter =>
+            {
+                Some(Output::Truth(Truth::present()))
+            }
+            _ => call_fact(resolved),
+        }
+    }
+
+    fn rename(&mut self, args: &BTreeMap<String, &Value>) {
+        for (old, new) in catalog::rename_bindings(args) {
+            let fact = match self.at(old) {
+                Some(Output::Truth(truth)) => Some(Output::Truth(truth.copied())),
+                Some(fact @ (Output::Number { .. } | Output::FixedText(_))) => Some(fact.clone()),
+                _ => None,
+            };
+            self.invalidate(old);
+            self.write(new.into(), fact);
+        }
+    }
+
+    fn confirm_presence(&mut self, present: &BTreeSet<String>) {
+        for name in present {
+            if let Some(Output::Truth(truth)) = self.facts.get_mut(name) {
+                truth.present = true;
+            }
+        }
     }
 
     fn filter(&mut self, filter: &Filter) {
@@ -175,6 +401,17 @@ impl Outputs {
         {
             self.call(call);
         } else {
+            if let Filter::Compare {
+                field,
+                op,
+                value: Pattern::Text(text),
+                parameterized: false,
+            } = filter
+                && (op == "=" && text == "true" || op == "!=" && text == "false")
+                && let Some(Output::Truth(truth)) = self.facts.get_mut(field)
+            {
+                truth.only_true = true;
+            }
             for pattern in positive_regexes(filter) {
                 for name in regex_captures(pattern) {
                     self.write(name, None);
@@ -204,8 +441,18 @@ impl Outputs {
             // The checker records its assignments in argument order.
             return;
         }
+        if spec.name == "test"
+            && let Some(Value::Word(input)) = args.get("expression")
+            && let Some(Output::Truth(truth)) = self.facts.get_mut(input)
+        {
+            truth.present = true;
+            truth.only_true = true;
+        }
         if spec.name == "createEvents" {
-            *self = Self::default();
+            *self = Self {
+                unknown_writes: self.unknown_writes + 1,
+                ..Self::default()
+            };
             self.raw_json = args.get("rawstring").and_then(|value| {
                 value
                     .items()
@@ -216,6 +463,9 @@ impl Outputs {
                     })
                     .collect()
             });
+            self.literal_kv_keys = args
+                .get("rawstring")
+                .and_then(|value| literal_kv_keys(value));
             return;
         }
         if spec.name == "parseJson"
@@ -237,10 +487,15 @@ impl Outputs {
             }
             return;
         }
-        match spec.resolved_effect(args) {
+        let effect = spec.resolved_effect(args);
+        if effect == Effect::Aggregate {
+            self.literal_kv_keys = None;
+        }
+        match effect {
             Effect::Source | Effect::Correlation => {
                 *self = Self {
                     unknown: true,
+                    unknown_writes: self.unknown_writes + 1,
                     ..Self::default()
                 };
                 return;
@@ -267,6 +522,17 @@ impl Outputs {
         {
             self.opaque("");
         }
+        if matches!(spec.name, "match" | "join")
+            && let Some(columns) = args.get("include")
+        {
+            if catalog::all_columns(columns) || catalog::static_field_list(columns).is_none() {
+                self.opaque("");
+            } else {
+                for name in catalog::fields(columns) {
+                    self.write(name, None);
+                }
+            }
+        }
         if spec.name == "drop" {
             self.facts
                 .retain(|name, _| catalog::Drops::new(args).takes(name) == Some(false));
@@ -280,15 +546,13 @@ impl Outputs {
             }
         }
         if spec.name == "rename" {
-            for (old, new) in catalog::rename_bindings(args) {
-                self.invalidate(old);
-                self.write(new.to_owned(), None);
-            }
+            self.rename(args);
+            return;
         }
         let stripped_hex = spec.name == "replace"
             && text("with") == Some("")
             && matches!(text("regex"), Some("^0x" | "^0X" | "^0[xX]"))
-            && self.at(text("field").unwrap_or("@rawstring")) == Some(&Output::Hex);
+            && self.hex(text("field").unwrap_or("@rawstring"));
         let split_distance = (spec.name == "split")
             .then(|| {
                 let array = text("field").unwrap_or("_events");
@@ -305,8 +569,15 @@ impl Outputs {
             return;
         };
         if let Some(prefix) = writes.dynamic_prefix.as_deref() {
+            let literal_keys = if spec.name == "kvParse" && args.is_empty() && !self.unknown {
+                self.literal_kv_keys.take()
+            } else {
+                None
+            };
             self.opaque(prefix);
+            self.literal_kv_keys = literal_keys;
         }
+        let fact = self.call_fact(&resolved);
         for name in &writes.fields {
             self.write(name.clone(), None);
         }
@@ -317,9 +588,16 @@ impl Outputs {
         let fact = if stripped_hex {
             Some(Output::Hex)
         } else {
-            call_fact(&resolved)
+            fact
         };
-        if let (Some(name), Some(fact)) = (output.as_ref(), fact) {
+        if spec.effect == Effect::Aggregate
+            && matches!(fact, Some(Output::Number { .. }))
+            && let Some((names, _)) = catalog::aggregate_outputs(call)
+        {
+            for name in names {
+                self.write(name, fact.clone());
+            }
+        } else if let (Some(name), Some(fact)) = (output.as_ref(), fact) {
             self.write(name.clone(), Some(fact));
         }
         if spec.name == "regex"
@@ -425,14 +703,40 @@ impl Outputs {
     }
 
     fn may_write(&self, name: &str) -> bool {
-        self.unknown
-            || self.written.iter().any(|written| {
-                written == name
-                    || crate::app::array_covers(written, name)
-                    || name
-                        .strip_prefix(written)
-                        .is_some_and(|part| part.starts_with(['.', '[']))
-            })
+        self.unknown || self.wrote(name)
+    }
+
+    fn hex(&self, name: &str) -> bool {
+        matches!(
+            self.at(name),
+            Some(Output::Hex | Output::FixedText(FixedText { hex: true, .. }))
+        )
+    }
+
+    fn epoch_seconds(&self, name: &str) -> bool {
+        matches!(
+            self.at(name),
+            Some(
+                Output::EpochSeconds
+                    | Output::Number {
+                        epoch_seconds: true
+                    }
+                    | Output::FixedText(FixedText {
+                        epoch_seconds: true,
+                        ..
+                    })
+            )
+        )
+    }
+
+    fn wrote(&self, name: &str) -> bool {
+        self.written.iter().any(|written| {
+            written == name
+                || crate::app::array_covers(written, name)
+                || name
+                    .strip_prefix(written)
+                    .is_some_and(|part| part.starts_with(['.', '[']))
+        })
     }
 }
 
@@ -450,6 +754,46 @@ fn literal_fact(text: &str) -> Option<Output> {
     } else {
         None
     }
+}
+
+/// Plain literal key/value rows have no fields beyond the keys in the text.
+fn literal_kv_keys(value: &Value) -> Option<BTreeSet<String>> {
+    let mut keys = BTreeSet::new();
+    for row in value.items() {
+        let Value::String(row) = row else { return None };
+        for pair in row.split_ascii_whitespace() {
+            let (key, value) = pair.split_once('=')?;
+            if key.is_empty()
+                || !key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                || value.is_empty()
+                || !value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+            {
+                return None;
+            }
+            keys.insert(key.into());
+        }
+    }
+    Some(keys)
+}
+
+fn unpadded_decimal(text: &str) -> Option<String> {
+    let number = text
+        .parse::<f64>()
+        .ok()
+        .filter(|number| number.is_finite())?;
+    // At larger magnitudes or very small fractions the representation may use
+    // an exponent. Leave those and high-precision literals alone.
+    if text.bytes().filter(u8::is_ascii_digit).count() > 15
+        || number != 0.0 && !(0.001..1e15).contains(&number.abs())
+    {
+        return None;
+    }
+    let plain = number.to_string();
+    (plain != text && plain.bytes().filter(u8::is_ascii_digit).count() <= 15).then_some(plain)
 }
 
 fn json_fact(value: &serde_json::Value) -> Option<Output> {
@@ -497,6 +841,15 @@ fn call_fact(resolved: &catalog::ResolvedCall<'_>) -> Option<Output> {
         "subnet" => Output::Subnet,
         "text:positionOf" => Output::Position,
         "text:editDistance" => Output::Distance(long_literal(args.get("maxDistance")?)?),
+        "length" | "array:length" | "text:length" | "round" | "count" | "sum" | "avg" | "min"
+        | "max" | "percentile" | "stdDev" | "range" => Output::Number {
+            epoch_seconds: false,
+        },
+        name if name.starts_with("math:") && resolved.function.effect == Effect::Transform => {
+            Output::Number {
+                epoch_seconds: false,
+            }
+        }
         _ => return None,
     })
 }
@@ -581,14 +934,63 @@ impl Checker<'_> {
         spec: &catalog::Function,
         args: &BTreeMap<String, &Value>,
         scalar: bool,
+        negated: bool,
     ) {
         let value = |name| args.get(name).copied();
         let input = || value("field").and_then(catalog::static_field_name);
+        if let Some(condition) = match spec.name {
+            "test" => value("expression"),
+            "if" => value("condition"),
+            _ => None,
+        } {
+            self.silent_condition(call, spec.name, condition);
+        }
+        if spec.name == "in"
+            && let Some(name) = input()
+            && self.number_field(name)
+            && let Some(values) = value("values").filter(|value| !has_parameter(value))
+        {
+            let texts = values
+                .items()
+                .iter()
+                .filter_map(Value::string_value)
+                .collect::<Vec<_>>();
+            if let Some((text, plain)) = texts.iter().find_map(|text| {
+                let plain = unpadded_decimal(text)?;
+                (!texts.contains(&plain)).then_some((text, plain))
+            }) {
+                self.emit("CQL_TEXT_NEVER_WRITTEN", format!("Computed numbers are written without trailing zeros, so {} cannot match {text} in values=. Write {plain} in values=.", field(name)), Some(call), true);
+            }
+        }
+        if spec.name == "in"
+            && let Some(name) = input()
+            && self.truth_field(name).is_some()
+            && let Some(values) = value("values")
+            && !values.items().is_empty()
+            && values.items().iter().all(|value| {
+                numeric_literal(value).is_some()
+                    || matches!(value, Value::String(text) if quoted_number(text).is_some())
+            })
+        {
+            self.emit(
+                "CQL_TRUTH_OPERAND",
+                format!(
+                    "{} holds true or false. Use true and false values in in().",
+                    field(name)
+                ),
+                Some(call),
+                true,
+            );
+            return;
+        }
+        if negated {
+            return;
+        }
         match spec.name {
             "parseInt"
                 if !args.contains_key("radix")
                     && !input().is_some_and(|name| {
-                        self.silent.at(name) == Some(&Output::Hex)
+                        self.silent.hex(name)
                             || separated_field_words(name)
                                 .split_whitespace()
                                 .any(|word| matches!(word, "hex" | "hexadecimal"))
@@ -643,11 +1045,25 @@ impl Checker<'_> {
                 self.silent_texts(input, &texts);
             }
             "sum" | "avg" | "min" | "max" | "percentile" | "stdDev" | "range" => {
-                if let Some(name) = input()
-                    && let Some(writer) = self.formatted_field(name)
-                {
-                    self.numeric_read(writer, name, spec.name, Some(call));
+                if let Some(name) = input() {
+                    self.numeric_read(name, spec.name, Some(call));
                 }
+            }
+            "round"
+                if let Some(name) = input()
+                    && self.truth_field(name).is_some() =>
+            {
+                self.numeric_read(name, spec.name, Some(call));
+            }
+            "count"
+                if value("distinct")
+                    .is_none_or(|v| !has_parameter(v) && v.boolean() == Some(false))
+                    && let Some(name) = input()
+                    && self
+                        .truth_field(name)
+                        .is_some_and(|truth| truth.present && !truth.only_true) =>
+            {
+                self.numeric_read(name, spec.name, Some(call));
             }
             "sort" | "table" => {
                 let keys = if spec.name == "sort" {
@@ -702,16 +1118,14 @@ impl Checker<'_> {
                         .is_some_and(|(_, shape)| shape.seconds())
                     {
                         self.sensor_milliseconds(input, &format!("with {name}()"), Some(call));
-                    } else if self.silent.at(input) == Some(&Output::EpochSeconds) {
+                    } else if self.silent.epoch_seconds(input) {
                         self.emit("CQL_SENSOR_TIME_UNITS", format!("{} has the scale of epoch seconds. {name}() takes epoch milliseconds. If the value is in seconds, assign {} * 1000 to a field and use it here.", field(input), field(input)), Some(call), true);
                     }
                 }
             }
             "parseTimestamp"
                 if value("format").and_then(Value::text) == Some("millis")
-                    && input().is_some_and(|name| {
-                        self.silent.at(name) == Some(&Output::EpochSeconds)
-                    }) =>
+                    && input().is_some_and(|name| self.silent.epoch_seconds(name)) =>
             {
                 self.emit("CQL_TIMESTAMP_SECONDS", "This input has the scale of epoch seconds. To parse epoch seconds, write format=seconds.", Some(call), true);
             }
@@ -730,8 +1144,99 @@ impl Checker<'_> {
         }
     }
 
-    fn numeric_read(&mut self, writer: &str, input: &str, consumer: &str, call: Option<&Call>) {
+    fn truth_field(&self, name: &str) -> Option<&Truth> {
+        if self.local_binding(name).is_none()
+            && let Some(Output::Truth(truth)) = self.silent.at(name)
+        {
+            Some(truth)
+        } else {
+            None
+        }
+    }
+
+    fn number_field(&self, name: &str) -> bool {
+        self.local_binding(name).is_none()
+            && matches!(self.silent.at(name), Some(Output::Number { .. }))
+    }
+
+    fn silent_condition(&mut self, call: &Call, consumer: &str, value: &Value) {
+        if matches!(value, Value::Word(name) if self.local_binding(name).is_some()) {
+            return;
+        }
+        let shown = value.render();
+        let (subject, remedy) = match self.silent.value_fact(value) {
+            Some(Output::Number { .. }) => {
+                if let Some(number) = numeric_literal(value) {
+                    (
+                        "This condition uses a number".into(),
+                        (number != 0.0).to_string(),
+                    )
+                } else {
+                    (format!("{shown} holds a number"), format!("{shown} != 0"))
+                }
+            }
+            Some(Output::FixedText(text)) if matches!(value, Value::Word(_)) => (
+                format!("{shown} holds fixed text other than true"),
+                text.example.map_or_else(
+                    || format!("a comparison with the expected text in {shown}"),
+                    |example| format!("{shown} == {}", quote(&example)),
+                ),
+            ),
+            _ => return,
+        };
+        let effect = if consumer == "test" {
+            "this test never passes"
+        } else {
+            "if() always takes else"
+        };
+        self.emit(
+            "CQL_TRUTH_OPERAND",
+            format!("A condition is true only for the value true. {subject}, so {effect}. Write {remedy}."),
+            Some(call),
+            true,
+        );
+    }
+
+    fn numeric_read(&mut self, input: &str, consumer: &str, call: Option<&Call>) {
         let name = field(input);
+        if let Some(truth) = self.truth_field(input) {
+            let message = if consumer == "count" {
+                let count = call
+                    .and_then(catalog::resolve)
+                    .and_then(|resolved| resolved.arguments.get("as").map(|value| value.render()))
+                    .map_or_else(|| "count()".into(), |alias| format!("count(as={alias})"));
+                let filtered = if call.is_some_and(|call| self.direct_aggregate_argument(call)) {
+                    format!("{{ {name}=true | {count} }}")
+                } else {
+                    format!("{name}=true | {count}")
+                };
+                format!(
+                    "count({name}) counts false as well. To count true rows, write {filtered}, or use sum() on a field that holds 1 for true and 0 for false."
+                )
+            } else {
+                let effect = match consumer {
+                    "" => "Arithmetic takes numbers and writes no value for that operand.".into(),
+                    "sum" => "sum() finds no number and gives 0.".into(),
+                    _ => format!("{consumer}() finds no number."),
+                };
+                let form = self
+                    .advises
+                    .then_some(truth.comparison.as_deref())
+                    .flatten()
+                    .map(|comparison| format!("{name} := if({comparison}, then=1, else=0)"))
+                    .filter(|form| advice::ready(form));
+                let remedy = form.map_or_else(
+                    || "Use if() to write 1 or 0.".into(),
+                    |form| format!("Write {form}."),
+                );
+                format!("{name} holds true or false. {effect} {remedy}")
+            };
+            self.emit("CQL_TRUTH_OPERAND", message, call, true);
+            return;
+        }
+        let Some(writer) = self.formatted_field(input) else {
+            return;
+        };
         if matches!(self.silent.at(input), Some(Output::GroupedNumber { .. })) {
             let (code, remedy) = if consumer.is_empty() {
                 (
@@ -784,12 +1289,65 @@ impl Checker<'_> {
     }
 
     pub(super) fn silent_arithmetic(&mut self, operands: &[&Value]) {
-        if let Some((input, writer)) = operands.iter().find_map(|operand| match operand {
-            Value::Word(input) => Some((input, self.formatted_field(input)?)),
+        if let Some(input) = operands.iter().find_map(|operand| match operand {
+            Value::Word(input) if self.formatted_field(input).is_some() => Some(input),
             _ => None,
         }) {
-            self.numeric_read(writer, input, "", None);
+            self.numeric_read(input, "", None);
         }
+    }
+
+    pub(super) fn silent_truth_arithmetic(
+        &mut self,
+        op: &str,
+        operands: &[&Value],
+        range: Option<&std::ops::Range<usize>>,
+    ) -> bool {
+        let is_truth = |value: &Value| match value {
+            Value::Word(name) => self.truth_field(name).is_some(),
+            _ => matches!(self.silent.value_fact(value), Some(Output::Truth(_))),
+        };
+        let mut truths = operands.iter().copied().filter(|value| is_truth(value));
+        let Some(first) = truths.next() else {
+            return false;
+        };
+        if let Value::Word(name) = first
+            && truths.next().is_none()
+        {
+            self.numeric_read(name, "", None);
+        } else {
+            let mut message = "Arithmetic takes numbers. Use if() to choose a numeric value from the Boolean operand.".to_owned();
+            if self.advises {
+                let render = |value: &Value| {
+                    let text = value.render();
+                    if is_truth(value) {
+                        let condition = text
+                            .strip_prefix('(')
+                            .and_then(|text| text.strip_suffix(')'))
+                            .unwrap_or(&text);
+                        format!("if({condition}, then=1, else=0)")
+                    } else {
+                        text
+                    }
+                };
+                let form = match operands {
+                    [left, right] => format!("{} {op} {}", render(left), render(right)),
+                    [value] => format!("{op}{}", render(value)),
+                    _ => return false,
+                };
+                if advice::ready(&format!("numeric_result := {form}")) {
+                    message.push_str(&format!(" Write {form}."));
+                }
+            }
+            self.emit("CQL_TRUTH_OPERAND", message, None, true);
+        }
+        if let Some(range) = range {
+            self.diagnostics
+                .last_mut()
+                .expect("numeric operand diagnostic")
+                .span = Some(Box::new(span(self.query, range.start, range.end)));
+        }
+        true
     }
 
     pub(super) fn silent_test(&mut self, field: &str, op: &str, value: &Value) {
@@ -814,8 +1372,16 @@ impl Checker<'_> {
                 self.silent_texts(field, &[text]);
             }
         }
-        if let Some(number) = numeric_literal(value) {
-            self.silent_number(field, op, number);
+        if let Some(number) = numeric_literal(value).or_else(|| {
+            if let Value::String(text) = value
+                && self.truth_field(field).is_some()
+            {
+                quoted_number(text)?.parse().ok()
+            } else {
+                None
+            }
+        }) {
+            self.silent_number(field, op, number, true);
         }
     }
 
@@ -824,6 +1390,31 @@ impl Checker<'_> {
         filter: &Filter,
         present: &dyn Fn(&str) -> bool,
     ) {
+        if let Filter::Not(inner) = filter
+            && let Filter::Compare {
+                field,
+                op,
+                value: Pattern::Text(text),
+                parameterized: false,
+            } = inner.as_ref()
+            && (self.truth_field(field).is_some() || self.number_field(field))
+            && let Ok(number) = text.parse::<f64>()
+            && number.is_finite()
+        {
+            let reversed = match op.as_str() {
+                "=" => "!=",
+                "!=" => "=",
+                "<" => ">=",
+                ">" => "<=",
+                "<=" => ">",
+                ">=" => "<",
+                _ => return,
+            };
+            if !self.silent_decimal_filter(field, reversed, text) {
+                self.silent_number(field, reversed, number, false);
+            }
+            return;
+        }
         match filter {
             Filter::Compare {
                 field,
@@ -831,6 +1422,9 @@ impl Checker<'_> {
                 value: Pattern::Text(text),
                 parameterized: false,
             } => {
+                if self.silent_decimal_filter(field, op, text) {
+                    return;
+                }
                 if let Ok(number) = text.parse::<f64>()
                     && number.is_finite()
                 {
@@ -843,7 +1437,7 @@ impl Checker<'_> {
                         let shown = super::field(field);
                         self.emit("CQL_TEXT_NEVER_WRITTEN", format!("text:positionOf() leaves {shown} out when there is no match, and {shown}!=-1 keeps those events too. Write {shown}=*."), None, true);
                     } else {
-                        self.silent_number(field, op, number);
+                        self.silent_number(field, op, number, false);
                     }
                 }
             }
@@ -861,6 +1455,23 @@ impl Checker<'_> {
             }
             _ => {}
         }
+    }
+
+    fn silent_decimal_filter(&mut self, input: &str, op: &str, text: &str) -> bool {
+        if !matches!(op, "=" | "!=") || !self.number_field(input) {
+            return false;
+        }
+        let Some(plain) = unpadded_decimal(text) else {
+            return false;
+        };
+        let name = field(input);
+        let effect = if op == "=" {
+            "never matches"
+        } else {
+            "keeps every row"
+        };
+        self.emit("CQL_TEXT_NEVER_WRITTEN", format!("Computed numbers are written without trailing zeros, so {name}{op}{text} {effect}. Write {name}{op}{plain}."), None, true);
+        true
     }
 
     pub(super) fn silent_texts(&mut self, input: &str, texts: &[&str]) {
@@ -901,12 +1512,52 @@ impl Checker<'_> {
         }
     }
 
-    fn silent_number(&mut self, input: &str, op: &str, value: f64) {
+    fn silent_number(&mut self, input: &str, op: &str, value: f64, expression: bool) {
         if self.local_binding(input).is_some() {
             return;
         }
         let shown = field(input);
         match self.silent.at(input) {
+            Some(Output::Truth(_)) => {
+                let matches = |encoded| match op {
+                    "=" | "==" => encoded == value,
+                    "!=" => encoded != value,
+                    "<" => encoded < value,
+                    ">" => encoded > value,
+                    "<=" => encoded <= value,
+                    ">=" => encoded >= value,
+                    _ => false,
+                };
+                let boolean = match (matches(0.0), matches(1.0)) {
+                    (false, true) => true,
+                    (true, false) => false,
+                    _ => {
+                        self.emit(
+                            "CQL_TRUTH_OPERAND",
+                            format!("{shown} holds true or false. Compare it with true or false."),
+                            None,
+                            true,
+                        );
+                        return;
+                    }
+                };
+                let test = if expression {
+                    let operand = if shown == input {
+                        shown.clone()
+                    } else {
+                        format!("getField({})", quote(input))
+                    };
+                    format!("{operand} == {boolean}")
+                } else {
+                    format!("{shown}={boolean}")
+                };
+                self.emit(
+                    "CQL_TRUTH_OPERAND",
+                    format!("{shown} holds true or false. Write {test}."),
+                    None,
+                    true,
+                );
+            }
             Some(Output::Position)
                 if (matches!(op, "=" | "==" | "<=") && value < 0.0)
                     || op == "<" && value <= 0.0 =>
@@ -946,9 +1597,7 @@ impl Checker<'_> {
                 self.emit("CQL_DISTANCE_CAP", format!("Distances above maxDistance are returned as {cap}, so {shown}{op}{value} accepts every distance. {remedy}"), None, true);
             }
             _ if matches!(op, ">" | ">=" | "<" | "<=") => {
-                if let Some(writer) = self.formatted_field(input) {
-                    self.numeric_read(writer, input, "comparison", None);
-                }
+                self.numeric_read(input, "comparison", None);
             }
             _ => {}
         }
