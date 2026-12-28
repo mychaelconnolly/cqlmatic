@@ -1076,6 +1076,10 @@
         "reconciliation": {
           "$ref": "#/$defs/Progress"
         },
+        "reference_coverage": {
+          "description": "Platform version and reference review date reported by status.",
+          "type": "string"
+        },
         "refresh_attempts": {
           "type": "array",
           "items": {

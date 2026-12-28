@@ -140,8 +140,6 @@ fn correlation_contexts_and_temporal_references_are_checked() {
         "correlate(A:{true},root=Z)",
         "correlate(A:{true},sequenceBy=user)",
         "correlate(A:{true},sequence=true,jitterTolerance=2m,within=1m)",
-        "correlate(A:{true},iterationLimit=11)",
-        "correlate(A:{true},iterationLimit=0)",
         "correlate(A:{true},aggregation=[N:{count()} after:\"Z\"])",
         "correlate(A:{true},aggregation=[N:{count()} after:\"A +1m\"],within=1m)",
         "correlate(A:{true},aggregation=[N:{count()} after:\"A +1s\" before:\"A -1s\"])",
@@ -162,6 +160,108 @@ fn correlation_contexts_and_temporal_references_are_checked() {
     ] {
         let r = check(q, false);
         assert_eq!(r.outcome, Outcome::Unsupported, "{q}: {:?}", r.diagnostics);
+    }
+}
+
+#[test]
+fn correlation_accepts_iterations_through_twenty_and_checks_jitter_order() {
+    for limit in [1, 10, 11, 15, 20] {
+        let query = format!(
+            "correlate(Start:{{true}}, End:{{user <=> Start.user}}, iterationLimit={limit})"
+        );
+        let result = check(&query, false);
+        assert_eq!(
+            result.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    for limit in [0, 21] {
+        let query = format!(
+            "correlate(Start:{{true}}, End:{{user <=> Start.user}}, iterationLimit={limit})"
+        );
+        let result = check(&query, false);
+        assert_eq!(
+            result.outcome,
+            Outcome::Invalid,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_ARGUMENT_RANGE"),
+            "{:?}",
+            result.diagnostics
+        );
+    }
+    for order in [
+        "",
+        ", sequenceBy=[@timestamp]",
+        ", sequenceBy=[@ingesttimestamp, @timestamp]",
+    ] {
+        let query = format!(
+            "correlate(Start:{{true}}, End:{{user <=> Start.user}}, sequence=true, within=30s, jitterTolerance=2s{order})"
+        );
+        let result = check(&query, false);
+        assert_eq!(
+            result.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    for order in ["ordinal", "[ordinal, @timestamp]"] {
+        let query = format!(
+            "correlate(Start:{{true}}, End:{{user <=> Start.user}}, sequence=true, within=30s, jitterTolerance=2s, sequenceBy={order})"
+        );
+        let result = check(&query, false);
+        assert_eq!(
+            result.outcome,
+            Outcome::Invalid,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("@timestamp or @ingesttimestamp"))
+        );
+    }
+}
+
+#[test]
+fn series_collect_rejects_reserved_fields_at_each_call_site() {
+    for query in [
+        "series(@timestamp)",
+        "series(collect=@id)",
+        r#"series("_duration")"#,
+        "series([label, @timestamp])",
+        "groupBy(label, function=series(@timestamp))",
+    ] {
+        let result = check(query, false);
+        assert_eq!(
+            result.outcome,
+            Outcome::Invalid,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("use collect()"))
+        );
+    }
+    for query in [
+        "series(user)",
+        "series(@ingesttimestamp)",
+        "series(@rawstring)",
+    ] {
+        assert_eq!(check(query, false).outcome, Outcome::Ready, "{query}");
     }
 }
 

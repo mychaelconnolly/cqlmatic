@@ -3259,7 +3259,6 @@ fn guard_lets_rejected_queries_run_and_lists_errors_first() {
         ("CQL_ARGUMENT_RANGE", "#type=synthetic | head(limit=0)"),
         ("CQL_ARGUMENT_REQUIRED", INVALID),
         ("CQL_ARGUMENT_TYPE", "#type=synthetic | head(limit=abc)"),
-        ("CQL_ARGUMENT_UNKNOWN", "#type=synthetic | head(bogus=1)"),
         ("CQL_ASSIGN_ALIAS", "#type=synthetic | x := count(as=y)"),
         (
             "CQL_DUPLICATE_ARGUMENT",
@@ -3326,6 +3325,151 @@ fn guard_lets_rejected_queries_run_and_lists_errors_first() {
             }
         }
     }
+}
+
+#[test]
+fn guard_names_reference_gaps_without_predicting_rejection() {
+    let dir = Temp::new();
+    for client in ["claude-code", "codex"] {
+        for (query, advice) in [
+            ("head(limt=2)", "Did you mean 'limit'?"),
+            ("haed(2)", "Did you mean 'head()'?"),
+            ("md5(address)", "Use 'crypto:md5()'"),
+            ("lookup(file=\"sample.csv\")", "See match()"),
+        ] {
+            let context = note(dir.ask(client, true, "third-party", query));
+            assert!(context.starts_with(NOTE_HEADING), "{context}");
+            assert!(
+                context.contains("not in this release's reference"),
+                "{context}"
+            );
+            assert!(context.contains("version 1.271 on 2026-12-25"), "{context}");
+            assert!(context.contains(advice), "{context}");
+            if query.starts_with("head(") {
+                assert!(context.contains("Known arguments: limit."), "{context}");
+            }
+        }
+        let mixed = note(dir.ask(client, true, "third-party", "head(limt=2, limit=0)"));
+        assert!(mixed.starts_with(REJECT_HEADING), "{mixed}");
+        for (query, advice) in [
+            (
+                "math:rangeOutliers(metric, low=0, high=3)",
+                "needs version 1.268 or newer",
+            ),
+            ("top(label, error=101)", "version 1.269 and newer"),
+        ] {
+            let context = note(dir.ask(client, true, "third-party", query));
+            assert!(context.starts_with(NOTE_HEADING), "{context}");
+            assert!(context.contains(advice), "{context}");
+        }
+    }
+}
+
+#[test]
+fn guard_predicts_refusal_for_confirmed_platform_rules() {
+    let dir = Temp::new();
+    for query in [
+        "!count()",
+        "alpha > beta",
+        "count() | selfJoin(field=label, where=[{kind=start},{kind=end}])",
+        "series(@id)",
+        "correlate(Start:{true}, End:{label <=> Start.label}, sequence=true, sequenceBy=[ordinal,@timestamp], jitterTolerance=1s)",
+    ] {
+        let context = note(dir.ask("codex", true, "third-party", query));
+        assert!(context.starts_with(REJECT_HEADING), "{query}: {context}");
+    }
+    assert!(
+        dir.ask(
+            "codex",
+            true,
+            "third-party",
+            "value := pow(metric, exponent=2)"
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn capture_counts_static_refusals_once_per_search_with_rows() {
+    let dir = Temp::new();
+    dir.confirm();
+    let rows = || json!(body(json!([{"label":"synthetic-row"}])));
+    dir.capture(search("* | head(3)", rows()));
+    let old = dir.tally();
+    let query = "label=private_string | head(limt=2)";
+    dir.capture(search(query, rows()));
+    dir.capture(search(query, rows()));
+    dir.capture(search(
+        "label=private_string | rdns(address, invented=1)",
+        rows(),
+    ));
+    dir.capture(search("synthetic.privateName(label)", rows()));
+    dir.capture(search(query, json!(body(json!([])))));
+    dir.capture(search(query, json!({"error":"Search failed"})));
+    let mut other_view = search(query, rows());
+    other_view["tool_input"]["arguments"]["repository"] = json!("search-all");
+    dir.capture(other_view);
+    let tally = dir.tally();
+    for (key, value) in old.as_object().unwrap() {
+        assert_eq!(tally[key], *value, "{tally}");
+    }
+    assert_eq!(tally["query-not-read"], 4, "{tally}");
+    assert_eq!(
+        tally
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|v| v.as_u64().unwrap())
+            .sum::<u64>(),
+        8,
+        "{tally}"
+    );
+    assert!(!tally.to_string().contains("private_string"), "{tally}");
+    let status = cli_support::command_in(&dir.0)
+        .args(["status", "--state"])
+        .arg(dir.state())
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let text = String::from_utf8(status.stdout).unwrap();
+    assert!(text.contains("version 1.271 on 2026-12-25"), "{text}");
+    assert!(
+        text.contains("4 searches ran although check did not accept them"),
+        "{text}"
+    );
+    assert!(text.contains("CQL_ARGUMENT_UNKNOWN head (2)"), "{text}");
+    assert!(text.contains("CQL_ARGUMENT_UNKNOWN rdns (1)"), "{text}");
+    assert!(text.contains("CQL_UNSUPPORTED_FUNCTION (1)"), "{text}");
+    assert!(!text.contains("privateName"), "{text}");
+    assert!(!text.contains("private_string"), "{text}");
+    let status = cli_support::command_in(&dir.0)
+        .args(["status", "--json", "--summary", "--state"])
+        .arg(dir.state())
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let json: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(
+        json["capture"]["check_disagreements"]["searches"], 4,
+        "{json}"
+    );
+    assert_eq!(json["capture"]["counts"]["ineligible"], 7, "{json}");
+    let breakdown: Value = serde_json::from_slice(
+        &fs::read(
+            dir.0
+                .join("workflow/state.json.capture-feedback/check-disagreements.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        breakdown,
+        json!({
+            "CQL_ARGUMENT_UNKNOWN head": 2,
+            "CQL_ARGUMENT_UNKNOWN rdns": 1,
+            "CQL_UNSUPPORTED_FUNCTION": 1
+        })
+    );
 }
 
 #[test]

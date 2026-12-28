@@ -414,51 +414,99 @@ const CHECKED: &[Row] = &[
         "sort(_count, order=desc)",
     ),
     // Functions of other languages.
-    ("isnull(a)", "'isnull' is outside", "not a=*"),
-    ("isNotNull(a)", "'isNotNull' is outside", "a=*"),
-    ("isempty(a)", "'isempty' is outside", "(not a=* or a=\"\")"),
-    ("isnotempty(a)", "'isnotempty' is outside", "(a=* a!=\"\")"),
+    (
+        "isnull(a)",
+        "'isnull' is not in this release's reference",
+        "not a=*",
+    ),
+    (
+        "isNotNull(a)",
+        "'isNotNull' is not in this release's reference",
+        "a=*",
+    ),
+    (
+        "isempty(a)",
+        "'isempty' is not in this release's reference",
+        "(not a=* or a=\"\")",
+    ),
+    (
+        "isnotempty(a)",
+        "'isnotempty' is not in this release's reference",
+        "(a=* a!=\"\")",
+    ),
     (
         "cidrmatch(\"10.0.0.0/8\", ip)",
-        "'cidrmatch' is outside",
+        "'cidrmatch' is not in this release's reference",
         "cidr(ip, subnet=\"10.0.0.0/8\")",
     ),
     (
         "ipv4_is_private(ip)",
-        "'ipv4_is_private' is outside",
+        "'ipv4_is_private' is not in this release's reference",
         "cidr(ip, subnet=[\"10.0.0.0/8\", \"172.16.0.0/12\", \"192.168.0.0/16\"])",
     ),
-    ("limit(10)", "'limit' is outside", "head(10)"),
-    ("take(10)", "'take' is outside", "head(10)"),
+    (
+        "limit(10)",
+        "'limit' is not in this release's reference",
+        "head(10)",
+    ),
+    (
+        "take(10)",
+        "'take' is not in this release's reference",
+        "head(10)",
+    ),
     (
         "bin(1h)",
-        "'bin' is outside",
+        "'bin' is not in this release's reference",
         "bucket(span=1h, function=count())",
     ),
-    ("tolower(a)", "'tolower' is outside", "lower(a)"),
-    ("lcase(a)", "'lcase' is outside", "lower(a)"),
-    ("toupper(a)", "'toupper' is outside", "upper(a)"),
-    ("strlen(a)", "'strlen' is outside", "length(a)"),
-    ("len(a)", "'len' is outside", "length(a)"),
+    (
+        "tolower(a)",
+        "'tolower' is not in this release's reference",
+        "lower(a)",
+    ),
+    (
+        "lcase(a)",
+        "'lcase' is not in this release's reference",
+        "lower(a)",
+    ),
+    (
+        "toupper(a)",
+        "'toupper' is not in this release's reference",
+        "upper(a)",
+    ),
+    (
+        "strlen(a)",
+        "'strlen' is not in this release's reference",
+        "length(a)",
+    ),
+    (
+        "len(a)",
+        "'len' is not in this release's reference",
+        "length(a)",
+    ),
     (
         "dcount(user)",
-        "'dcount' is outside",
+        "'dcount' is not in this release's reference",
         "count(user, distinct=true)",
     ),
     (
         "iff(a > 5, 1, 2)",
-        "'iff' is outside",
+        "'iff' is not in this release's reference",
         "if(a > 5, then=1, else=2)",
     ),
-    ("where(a > 5)", "'where' is outside", "a > 5"),
+    (
+        "where(a > 5)",
+        "'where' is not in this release's reference",
+        "a > 5",
+    ),
     (
         "user.contains(\"x\")",
-        "'user.contains' is outside",
+        "'user.contains' is not in this release's reference",
         "user=\"*x*\"",
     ),
     (
         "user.startswith(\"x\")",
-        "'user.startswith' is outside",
+        "'user.startswith' is not in this release's reference",
         "user=\"x*\"",
     ),
 ];
@@ -467,47 +515,59 @@ const CHECKED: &[Row] = &[
 const EXAMPLES: &[Row] = &[
     (
         "ago(1h)",
-        "'ago' is outside",
+        "'ago' is not in this release's reference",
         "test(@timestamp > now() - 3600000)",
     ),
     (
         "substr(a, 0, 5)",
-        "'substr' is outside",
+        "'substr' is not in this release's reference",
         "text:substring(a, begin=0, end=5)",
     ),
     (
         "strftime(a, \"x\")",
-        "'strftime' is outside",
+        "'strftime' is not in this release's reference",
         "formatTime(\"%H:%M\", field=@timestamp, as=time)",
     ),
     (
         "strptime(a, \"x\")",
-        "'strptime' is outside",
+        "'strptime' is not in this release's reference",
         "parseTimestamp(\"yyyy-MM-dd\", field=a)",
     ),
     (
         "strcat(a, b)",
-        "'strcat' is outside",
+        "'strcat' is not in this release's reference",
         "format(\"%s%s\", field=[a, b])",
     ),
     (
         "case(a > 5, 1, 2)",
-        "'case' is outside",
+        "'case' is not in this release's reference",
         "case { a>5 | x := \"x\"; * | x := \"y\" }",
     ),
-    ("mvexpand(a)", "'mvexpand' is outside", "split(a)"),
+    (
+        "mvexpand(a)",
+        "'mvexpand' is not in this release's reference",
+        "split(a)",
+    ),
     (
         "rex(\"x\")",
-        "'rex' is outside",
+        "'rex' is not in this release's reference",
         "regex(\"id=(?<id>[0-9]+)\", field=a)",
     ),
     (
         "extract(\"x\", 1, a)",
-        "'extract' is outside",
+        "'extract' is not in this release's reference",
         "regex(\"id=(?<id>[0-9]+)\", field=a)",
     ),
-    ("countif(a > 5)", "'countif' is outside", "a>5 | count()"),
-    ("sumif(b, a > 5)", "'sumif' is outside", "a>5 | sum(b)"),
+    (
+        "countif(a > 5)",
+        "'countif' is not in this release's reference",
+        "a>5 | count()",
+    ),
+    (
+        "sumif(b, a > 5)",
+        "'sumif' is not in this release's reference",
+        "a>5 | sum(b)",
+    ),
     (
         "setTimeInterval(1d)",
         "needs its name",
@@ -716,10 +776,13 @@ fn one_message_covers_all_the_unnamed_arguments_of_a_call() {
 fn a_filter_is_no_advice_where_a_value_is_needed() {
     for name in ["isnull", "cidrmatch", "limit", "unheard_of"] {
         let message = first_error(&format!("x := {name}(a)")).message;
-        assert_eq!(
-            message,
-            format!("Function '{name}' is outside this profile.")
+        assert!(
+            message.starts_with(&format!(
+                "Function '{name}' is not in this release's reference"
+            )),
+            "{message}"
         );
+        assert!(!message.contains(" In CQL, write "), "{message}");
     }
     assert!(
         first_error("x := tolower(a)")

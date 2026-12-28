@@ -30,9 +30,10 @@ fn catalog_reports_timestamp_case_and_top_bounds() {
         .find(|rule| rule.name == "limit")
         .unwrap();
     assert_eq!(top.minimum, Some(1.0));
-    assert_eq!(top.maximum, Some(2_147_483_647.0));
+    assert_eq!(top.maximum, Some(24_576.0));
+    let scope = catalog::scope_entry("top").unwrap();
+    assert!(!scope.to_string().contains("2,147,483,647"), "{scope}");
     let body = &record("cql:function:top").body;
-    assert!(body.contains("1 through 2,147,483,647"));
     assert!(body.contains("24,576 distinct items"));
 }
 
@@ -40,9 +41,9 @@ fn catalog_reports_timestamp_case_and_top_bounds() {
 fn checker_uses_top_argument_bounds() {
     for (limit, expected) in [
         ("1", Outcome::Ready),
-        ("2147483647", Outcome::Ready),
+        ("24576", Outcome::Ready),
         ("0", Outcome::Invalid),
-        ("2147483648", Outcome::Invalid),
+        ("24577", Outcome::Invalid),
         ("max", Outcome::Invalid),
     ] {
         let query = format!("top(a, limit={limit})");
@@ -149,7 +150,12 @@ fn marked_catalog_examples_agree_with_check() {
                 }
             } else {
                 anti_patterns += 1;
-                analysis.outcome == Outcome::Ready && analysis.diagnostics.is_empty()
+                if record.id == "cql:function:array.contains" {
+                    // This example documents a runtime exact-match result.
+                    analysis.outcome != Outcome::Ready
+                } else {
+                    analysis.outcome == Outcome::Ready && analysis.diagnostics.is_empty()
+                }
             };
             if mismatch {
                 failures.push(format!(

@@ -1,4 +1,4 @@
-- Check accepts `top` limits up to 2,147,483,647 and explains the sketch's precision threshold. Use `timestampField` with that exact spelling in `slidingTimeWindow`.
+- Use `timestampField` with that exact spelling in `slidingTimeWindow`.
 - Check allows `collect` and nested `groupBy` to carry through a grouping key. Rewriting the key still triggers a collision warning.
 - Check follows the output of `sankey`, `fieldstats`, `transpose` and `worldMap` after an earlier projection or aggregate.
 - Check accepts output names beginning with `#`, including quoted column headings such as `"# of Queries"`. Later filters on rewritten source tags do not change the selected source.

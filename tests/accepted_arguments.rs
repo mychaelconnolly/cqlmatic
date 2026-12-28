@@ -27,23 +27,139 @@ fn ready(query: &str) -> Analysis {
 }
 
 #[test]
-fn top_limit_is_independent_of_sketch_precision() {
+fn reference_advice_keeps_close_misspellings_and_known_replacements() {
+    for name in ["lead", "map", "sorte", "isnull"] {
+        let result = check(&format!("value := {name}(metric)"));
+        assert_eq!(result.outcome, Outcome::Unsupported, "{result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .all(|d| !d.message.contains("Did you mean")),
+            "{result:?}"
+        );
+    }
+    for (old, current) in [
+        ("sqrt", "math:sqrt"),
+        ("sin", "math:sin"),
+        ("md5", "crypto:md5"),
+        ("trim", "text:trim"),
+        ("reversDns", "reverseDns"),
+    ] {
+        let result = check(&format!("{old}(metric)"));
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains(&format!("'{current}()'"))),
+            "{result:?}"
+        );
+    }
+    let result = check("rename(filed=source, as=dest)");
+    let errors: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].message.ends_with("Did you mean 'field'?"),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn legacy_function_names_keep_their_semantics_and_offer_current_spellings() {
+    for (query, replacement) in [
+        ("result := pow(metric, exponent=2)", "math:pow"),
+        ("result := mod(metric, divisor=2)", "math:mod"),
+        ("rdns(address)", "reverseDns"),
+        ("result := shannon_entropy(label)", "shannonEntropy"),
+        ("result := to_radix_10(metric, radix=16)", "parseInt"),
+    ] {
+        let result = ready(query);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Info
+                    && d.message.contains("older name")
+                    && d.message.contains(replacement)),
+            "{result:?}"
+        );
+    }
+    assert_eq!(check("result := pow(metric)").outcome, Outcome::Invalid);
+    assert_eq!(check("reverseDns(address)").outcome, Outcome::Invalid);
+    let request = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "input": {
+            "mode": "plan",
+            "plan": {
+                "source": {},
+                "steps": [{
+                    "op": "call",
+                    "function": "pow",
+                    "args": [
+                        {"name": "field", "value": {"kind": "field", "name": "metric"}},
+                        {"name": "exponent", "value": {"kind": "literal", "value": 2}}
+                    ]
+                }]
+            }
+        }
+    }))
+    .unwrap();
+    let generated = app::generate(request, None);
+    assert_eq!(generated.outcome, Outcome::Ready, "{generated:?}");
+    assert!(generated.query.unwrap().contains("math:pow("));
+}
+
+#[test]
+fn top_checks_the_limit_boundary_and_explains_sketch_precision() {
     ready("top(value, limit=1)");
-    for limit in [24576, 24577, 30000, 2147483647] {
+    for limit in [10, 24576] {
         let result = ready(&format!("top(value, limit={limit})"));
         assert!(
             result
                 .diagnostics
                 .iter()
-                .any(|d| d.code == "CQL_APPROXIMATE_TOP" && d.message.contains("24,576"))
+                .any(|d| d.code == "CQL_APPROXIMATE_TOP"
+                    && d.message.contains("24,576")
+                    && d.message.contains("6,144 in live searches")
+                    && d.message.contains("can miss rows and overestimate counts"))
         );
     }
-    for limit in ["0", "max", "1.5", "2147483648", "9999999999999999"] {
+    for limit in [
+        "0",
+        "max",
+        "1.5",
+        "24577",
+        "30000",
+        "2147483647",
+        "2147483648",
+    ] {
         assert_eq!(
             check(&format!("top(value, limit={limit})")).outcome,
             Outcome::Invalid
         );
     }
+}
+
+#[test]
+fn reverse_dns_checks_the_explicit_limit_after_aggregation() {
+    ready("groupBy(address) | reverseDns(address, limit=20000)");
+    let refused = check("groupBy(address) | reverseDns(address, limit=20001)");
+    assert_eq!(
+        refused.outcome,
+        Outcome::Invalid,
+        "{:?}",
+        refused.diagnostics
+    );
+    assert!(
+        refused
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_ARGUMENT_RANGE")
+    );
 }
 
 #[test]

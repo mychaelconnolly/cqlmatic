@@ -9,6 +9,87 @@ use std::{
     sync::OnceLock,
 };
 
+pub const REFERENCE_COVERAGE: &str = "version 1.271 on 2026-12-25";
+const REFERENCE_GAP: &str = "is not in this release's reference";
+
+pub(crate) enum VersionChange {
+    Introduced,
+    ArgumentIntroduced(&'static str),
+    EnforcedRange { argument: &'static str },
+}
+
+pub(crate) const VERSIONED_FORMS: &[(&str, &str, VersionChange)] = &[
+    ("math:rangeOutliers", "1.268", VersionChange::Introduced),
+    ("math:iqrOutliers", "1.268", VersionChange::Introduced),
+    ("math:stdDevOutliers", "1.268", VersionChange::Introduced),
+    ("statistics:holtWinters", "1.269", VersionChange::Introduced),
+    (
+        "persistedAggregationTable",
+        "1.270",
+        VersionChange::Introduced,
+    ),
+    (
+        "persistedAggregationTable",
+        "1.271",
+        VersionChange::ArgumentIntroduced("include"),
+    ),
+    (
+        "readPersistedAggregation",
+        "1.271",
+        VersionChange::ArgumentIntroduced("include"),
+    ),
+    (
+        "top",
+        "1.269",
+        VersionChange::EnforcedRange { argument: "error" },
+    ),
+];
+
+pub(crate) fn unknown_function(name: &str, advice: &str, allow_spelling_guess: bool) -> String {
+    let mut message = format!(
+        "Function '{name}' {REFERENCE_GAP} (read through {REFERENCE_COVERAGE}). Check the spelling, or your platform may be newer. List known names with cqlmatic catalog --functions --limit 250."
+    );
+    match name.to_ascii_lowercase().as_str() {
+        "lookup" => message.push_str(" See match() for a supported lookup form."),
+        _ if !advice.is_empty() => message.push_str(advice),
+        _ => {
+            let mut qualified = FUNCTIONS.iter().filter(|function| {
+                function
+                    .name
+                    .rsplit_once(':')
+                    .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(name))
+            });
+            if let Some(first) = qualified.next() {
+                if qualified.next().is_none() {
+                    message.push_str(&format!(" Use '{}()'.", first.name));
+                }
+            } else if allow_spelling_guess
+                && let Some(nearby) =
+                    crate::app::closest_reference_name(name, FUNCTIONS.iter().map(|f| f.name), 6)
+            {
+                message.push_str(&format!(" Did you mean '{nearby}()'?"));
+            }
+        }
+    }
+    message
+}
+
+pub fn legacy_function(name: &str) -> Option<(&'static str, &'static str)> {
+    [
+        ("rdns", "reverseDns"),
+        ("pow", "math:pow"),
+        ("mod", "math:mod"),
+        ("shannon_entropy", "shannonEntropy"),
+        ("to_radix_10", "parseInt"),
+    ]
+    .into_iter()
+    .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
+}
+
+pub(crate) fn argument_spelling(function: &Function, name: &str) -> Option<&'static str> {
+    crate::app::closest_reference_name(name, function.arguments.iter().map(|(key, _)| *key), 0)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgumentScope {
     Value,
@@ -66,6 +147,7 @@ pub fn resolve(call: &Call) -> Option<ResolvedCall<'_>> {
         Array,
     }
     let mut position = 0;
+    let mut corrections = BTreeSet::new();
     let mut query_form = QueryForm::None;
     for arg in &call.args {
         if function.name == "correlate" {
@@ -157,18 +239,28 @@ pub fn resolve(call: &Call) -> Option<ResolvedCall<'_>> {
         resolved.arguments.insert(name.into(), &arg.value);
         resolved.ordered.push((name.into(), &arg.value));
         if function.name != "eval" && !function.arguments.iter().any(|(key, _)| *key == name) {
-            let hint = match (function.name, name) {
-                ("slidingTimeWindow", "timestampfield") => " Use 'timestampField'.",
-                _ => "",
-            };
-            resolved.diagnostics.push(Diagnostic::error(
-                "CQL_ARGUMENT_UNKNOWN",
-                format!("Unknown '{}' argument '{name}'.{hint}", function.name),
-            ));
+            let names: Vec<_> = function.arguments.iter().map(|(key, _)| *key).collect();
+            let mut message = format!(
+                "Unknown '{}' argument '{name}'. This argument {REFERENCE_GAP} (read through {REFERENCE_COVERAGE}). Check the spelling, or your platform may be newer.",
+                function.name
+            );
+            if names.is_empty() {
+                message.push_str(" This function has no known named arguments.");
+            } else {
+                message.push_str(&format!(" Known arguments: {}.", names.join(", ")));
+            }
+            if let Some(nearby) = argument_spelling(function, name) {
+                message.push_str(&format!(" Did you mean '{nearby}'?"));
+                corrections.insert(nearby);
+            }
+            resolved
+                .diagnostics
+                .push(Diagnostic::error("CQL_ARGUMENT_UNKNOWN", message));
         }
     }
     for required in function.required {
         if !resolved.arguments.contains_key(*required)
+            && !corrections.contains(required)
             && !(function.name == "correlate"
                 && *required == "query"
                 && !resolved.queries.is_empty())
@@ -330,7 +422,8 @@ pub fn parameter_rules(name: &str) -> &'static [ParameterRule] {
             for function in &mut rules.functions {
                 for parameter in &mut function.parameters {
                     match (function.name.as_str(), parameter.name.as_str()) {
-                        ("top", "limit") => parameter.maximum = Some(f64::from(i32::MAX)),
+                        ("top", "limit") => parameter.maximum = Some(24_576.0),
+                        ("reverseDns", "limit") => parameter.maximum = Some(20_000.0),
                         ("slidingTimeWindow", "timestampfield") => {
                             parameter.name = "timestampField".into();
                         }
@@ -350,8 +443,26 @@ pub fn parameter_rules(name: &str) -> &'static [ParameterRule] {
 pub fn function_scope() -> &'static serde_json::Value {
     static SCOPE: OnceLock<serde_json::Value> = OnceLock::new();
     SCOPE.get_or_init(|| {
-        serde_json::from_str(include_str!("../data/function-scope.json"))
-            .expect("bundled function scope is verified")
+        let mut scope: serde_json::Value =
+            serde_json::from_str(include_str!("../data/function-scope.json"))
+                .expect("bundled function scope is verified");
+        if let Some(top) = scope["functions"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .find(|entry| entry["canonical_name"] == "top")
+        {
+            for form in top["forms"].as_array_mut().into_iter().flatten() {
+                if let Some(qualification) = form["qualification"].as_str()
+                    && let Some(rest) = qualification
+                        .strip_prefix("The limit is an integer from 1 through 2,147,483,647. ")
+                {
+                    form["qualification"] =
+                        format!("The limit is an integer from 1 through 24,576. {rest}").into();
+                }
+            }
+        }
+        scope
     })
 }
 
@@ -2471,6 +2582,7 @@ pub static FUNCTIONS: &[Function] = &[
 ];
 
 pub fn function(name: &str) -> Option<&'static Function> {
+    let name = legacy_function(name).map_or(name, |(_, canonical)| canonical);
     FUNCTIONS.iter().find(|f| f.name.eq_ignore_ascii_case(name))
 }
 

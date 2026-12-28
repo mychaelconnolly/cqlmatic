@@ -1778,6 +1778,8 @@ fn command_sections(schema: &mut schemars::Schema) {
             "description":"What the capture hook recorded for this inventory. Action replies leave it out."})),
         ("guard_health".into(), json!({"type":"object",
             "description":"Added by `status --guard-events FILE`."})),
+        ("reference_coverage".into(), json!({"type":"string",
+            "description":"Platform version and reference review date reported by status."})),
     ]);
 }
 

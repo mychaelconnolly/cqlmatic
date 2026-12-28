@@ -22,7 +22,7 @@ const NOTES: [(&str, &[&str]); 10] = [
     ),
     (
         "correlate(first: { kind=a } include: [user], second: { kind=b | user <=> first.user }, sequence=true, within=5m)",
-        &["CQL_CORRELATION_CAPABILITY", "CQL_TARGET_REQUIREMENT"],
+        &["CQL_CORRELATION_CAPABILITY"],
     ),
     ("* | regex(\"needle\")", &["CQL_RAW_SCAN_COST"]),
     (

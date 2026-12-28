@@ -223,6 +223,9 @@ fn target_requirements(
     evidence: Option<crate::capability::CapabilityEvidence<'_>>,
 ) -> Vec<Diagnostic> {
     use crate::capability::{self, CaseId, ResourceBindings};
+    use crate::catalog::{VERSIONED_FORMS, VersionChange};
+    const OLDEST_NOTED_VERSION: [u32; 3] = [1, 236, 0];
+    const OLDEST_RECENT_VERSION: [u32; 3] = [1, 267, 0];
     struct Notices<'a> {
         selected_view: Option<&'a str>,
         evidence: Option<capability::CapabilityEvidence<'a>>,
@@ -330,7 +333,20 @@ fn target_requirements(
                         },
                     )
                     .flat_map(|form| form["conditions"].as_array().into_iter().flatten());
-                let mut highest_version: Option<&str> = None;
+                let versioned_form = VERSIONED_FORMS
+                    .iter()
+                    .filter(|(name, _, _)| *name == spec.name)
+                    .filter_map(|(_, version, change)| match change {
+                        VersionChange::Introduced => Some((*version, None)),
+                        VersionChange::ArgumentIntroduced(argument)
+                            if resolved.arguments.contains_key(*argument) =>
+                        {
+                            Some((*version, Some(*argument)))
+                        }
+                        _ => None,
+                    })
+                    .max_by_key(|(version, _)| version_key(version));
+                let mut highest_version = versioned_form.map(|(version, _)| version);
                 for condition in entry["conditions"]
                     .as_array()
                     .into_iter()
@@ -375,7 +391,9 @@ fn target_requirements(
                     };
                     self.notice(key, diagnostic);
                 }
-                if let Some(value) = highest_version {
+                if let Some(value) = highest_version
+                    && version_key(value) > OLDEST_NOTED_VERSION
+                {
                     let key = if case.is_some() {
                         format!("{}:minimum_version:{target:?}", spec.name)
                     } else {
@@ -392,19 +410,45 @@ fn target_requirements(
                             );
                         }
                     } else {
-                        let diagnostic = note(
-                            "CQL_TARGET_REQUIREMENT",
-                            format!(
-                                "{}: target platform version is unverified (documented from version {value}); no mismatch is known.",
-                                spec.name
-                            ),
-                        );
+                        let diagnostic = if version_key(value) > OLDEST_RECENT_VERSION {
+                            let form = versioned_form
+                                .filter(|(version, _)| version_key(version) == version_key(value))
+                                .and_then(|(_, argument)| argument)
+                                .map_or_else(
+                                    || spec.name.to_owned(),
+                                    |argument| format!("{}({argument}=...)", spec.name),
+                                );
+                            Diagnostic::warning(
+                                "CQL_TARGET_REQUIREMENT",
+                                format!(
+                                    "{form} needs version {} or newer. Check the version of your search platform.",
+                                    value
+                                        .strip_suffix(".0")
+                                        .filter(|v| v.contains('.'))
+                                        .unwrap_or(value)
+                                ),
+                            )
+                        } else {
+                            note(
+                                "CQL_TARGET_REQUIREMENT",
+                                format!(
+                                    "{}: target platform version is unverified (documented from version {value}); no mismatch is known.",
+                                    spec.name
+                                ),
+                            )
+                        };
                         let replace = self.diagnostics.get(&key).is_none_or(|previous| {
                             previous.code == "CQL_TARGET_OBSERVED"
                                 || previous
                                     .message
                                     .split_once("(documented from version ")
                                     .and_then(|(_, rest)| rest.split_once(')'))
+                                    .or_else(|| {
+                                        previous
+                                            .message
+                                            .split_once(" needs version ")
+                                            .and_then(|(_, rest)| rest.split_once(" or newer"))
+                                    })
                                     .is_some_and(|(prev, _)| version_key(value) > version_key(prev))
                         });
                         if replace {
@@ -7820,11 +7864,77 @@ fn within_edits(mut a: std::str::Chars<'_>, mut b: std::str::Chars<'_>, edits: u
     }
 }
 
-fn version_key(version: &str) -> Vec<u32> {
-    version
-        .split('.')
-        .map(|part| part.parse::<u32>().unwrap_or(0))
-        .collect()
+fn version_key(version: &str) -> [u32; 3] {
+    let mut parts = version.split('.');
+    std::array::from_fn(|_| parts.next().and_then(|part| part.parse().ok()).unwrap_or(0))
+}
+
+pub(crate) fn closest_reference_name<'a>(
+    name: &str,
+    known: impl Iterator<Item = &'a str> + Clone,
+    min_letters: usize,
+) -> Option<&'a str> {
+    if let Some(exact) = known.clone().find(|known| name.eq_ignore_ascii_case(known)) {
+        return Some(exact);
+    }
+    let mut matches = known.filter(|known| {
+        let ordinary_edit = || {
+            name.len().min(known.len()) >= 3
+                && known.rsplit(':').next().is_some_and(|word| {
+                    word.bytes().filter(u8::is_ascii_alphabetic).count() >= min_letters
+                })
+        };
+        let (left, right) = (name.as_bytes(), known.as_bytes());
+        let prefix = left
+            .iter()
+            .zip(right)
+            .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+            .count();
+        let (left, right) = (&left[prefix..], &right[prefix..]);
+        let suffix = left
+            .iter()
+            .rev()
+            .zip(right.iter().rev())
+            .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+            .count();
+        match (&left[..left.len() - suffix], &right[..right.len() - suffix]) {
+            ([a, b], [c, d]) => {
+                a.is_ascii_alphabetic()
+                    && b.is_ascii_alphabetic()
+                    && a.eq_ignore_ascii_case(d)
+                    && b.eq_ignore_ascii_case(c)
+            }
+            ([a], []) | ([], [a]) => a.is_ascii_alphabetic() && ordinary_edit(),
+            ([a], [b]) => a.is_ascii_alphabetic() && b.is_ascii_alphabetic() && ordinary_edit(),
+            _ => false,
+        }
+    });
+    let closest = matches.next()?;
+    matches.next().is_none().then_some(closest)
+}
+
+/// These errors describe a platform rule. Other errors may only describe checker coverage.
+pub fn is_known_platform_rejection(diagnostic: &Diagnostic) -> bool {
+    diagnostic.severity == Severity::Error
+        && !diagnostic.is_unsupported()
+        && matches!(
+            diagnostic.code.as_str(),
+            "CQL_ARGUMENT_RANGE"
+                | "CQL_ARGUMENT_REQUIRED"
+                | "CQL_ARGUMENT_TYPE"
+                | "CQL_ASSIGN_ALIAS"
+                | "CQL_DUPLICATE_ARGUMENT"
+                | "CQL_FREE_TEXT_AFTER_AGGREGATE"
+                | "CQL_FUNCTION_FILTER_COMPOSITION"
+                | "CQL_FILTER_FUNCTION"
+                | "CQL_NUMERIC_FILTER"
+                | "CQL_JOIN_PLACEMENT"
+                | "CQL_SERIES_RESERVED_FIELD"
+                | "CQL_JITTER_SEQUENCE_FIELD"
+                | "CQL_QUOTE"
+                | "CQL_RESERVED_WORD"
+                | "CQL_SYNTAX"
+        )
 }
 
 fn bound_candidate_list(values: &BTreeSet<String>) -> (String, usize) {

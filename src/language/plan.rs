@@ -491,7 +491,7 @@ fn function_call(name: &str, args: &[Argument], depth: usize) -> Result<Call> {
     let Some(f) = crate::catalog::function(name) else {
         return Err(Diagnostic::unsupported(
             "CQL_UNSUPPORTED_FUNCTION",
-            format!("Function '{name}' is not in the bundled coverage profile."),
+            crate::catalog::unknown_function(name, "", !super::advice::is_foreign_function(name)),
         ));
     };
     let mut args: Vec<Arg> = args

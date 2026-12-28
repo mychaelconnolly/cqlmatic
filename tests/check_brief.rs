@@ -657,7 +657,7 @@ fn check_brief_handles_unverified_versions_confirmed_capabilities_and_mismatches
     let temp = Temp::new();
     let _ = setup_inventory(&temp, false, true);
 
-    // Compare normal vs compact for if(), coalesce(), defineTable(), and readFile().
+    // Both views omit historical version notes for ordinary functions.
     for (label, query) in [
         (
             "if",
@@ -686,10 +686,9 @@ fn check_brief_handles_unverified_versions_confirmed_capabilities_and_mismatches
             .filter(|d| d["code"] == "CQL_TARGET_REQUIREMENT")
             .filter_map(|d| d["message"].as_str())
             .collect();
-        assert!(!reqs.is_empty(), "{label}: {brief}");
         assert!(
-            reqs.iter().any(|m| m.contains("unverified")),
-            "{label}: expected unverified platform version wording in {reqs:?}"
+            reqs.iter().all(|m| !m.contains("documented from version")),
+            "{label}: redundant version in {reqs:?}"
         );
         for msg in &reqs {
             assert!(
@@ -699,7 +698,26 @@ fn check_brief_handles_unverified_versions_confirmed_capabilities_and_mismatches
         }
     }
 
-    // Confirmed capability evidence applies for matching execution context; does not prove platform version for if().
+    let recent = r#"#repo=wide_cloudtrail | math:rangeOutliers(2, low=0, high=3) | count()"#;
+    for args in [vec!["--json"], vec!["--json", "--brief"]] {
+        let (code, _, result) = temp.one(&[vec!["check", recent], args].concat());
+        assert_eq!(code, 0, "{result}");
+        assert!(
+            result["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "CQL_TARGET_REQUIREMENT"
+                    && d["severity"] == "warning"
+                    && d["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("needs version 1.268 or newer")),
+            "{result}"
+        );
+    }
+
+    // Confirmed capability evidence applies for the matching execution context.
     let cap_and_if = r#"#repo=wide_cloudtrail | array:union(array=arr, as=u) | label := if((user == "alice"), then="yes", else="no") | count()"#;
     let (nc_code, _, nc) = temp.one(&[
         "check",
@@ -730,9 +748,8 @@ fn check_brief_handles_unverified_versions_confirmed_capabilities_and_mismatches
             .as_array()
             .unwrap()
             .iter()
-            .any(|d| d["code"] == "CQL_TARGET_REQUIREMENT"
-                && d["message"].as_str().unwrap().contains("if:")
-                && d["message"].as_str().unwrap().contains("unverified"))
+            .all(|d| d["code"] != "CQL_TARGET_REQUIREMENT"
+                || !d["message"].as_str().unwrap().contains("if:"))
     );
 
     // Real capability mismatch: wrong execution context keeps array:union prerequisite requirement,

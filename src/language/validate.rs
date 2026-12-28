@@ -1486,9 +1486,10 @@ impl Checker<'_> {
                         let advice = self.foreign_function(c, false);
                         self.unsupported(
                             "CQL_UNSUPPORTED_FUNCTION",
-                            format!(
-                                "Function '{}' is outside profile {PROFILE}.{advice}",
-                                c.name
+                            catalog::unknown_function(
+                                &c.name,
+                                &advice,
+                                !advice::is_foreign_function(&c.name),
                             ),
                             Some(c),
                             false,
@@ -3223,13 +3224,21 @@ impl Checker<'_> {
             let advice = self.foreign_function(c, scalar);
             self.unsupported(
                 "CQL_UNSUPPORTED_FUNCTION",
-                format!("Function '{}' is outside this profile.{advice}", c.name),
+                catalog::unknown_function(&c.name, &advice, !advice::is_foreign_function(&c.name)),
                 Some(c),
                 false,
             );
             return BTreeMap::new();
         };
         let spec = resolved.function;
+        let legacy = catalog::legacy_function(&c.name);
+        if let Some((old, current)) = legacy {
+            self.info(
+                "CQL_LEGACY_FUNCTION",
+                format!("{old}() is an older name. Use {current}() in new queries."),
+                Some(c),
+            );
+        }
         let mut counted = false;
         for mut diagnostic in resolved.diagnostics {
             match diagnostic.code.as_str() {
@@ -3242,7 +3251,8 @@ impl Checker<'_> {
                 }
                 "CQL_ARGUMENT_UNKNOWN" if self.advises => {
                     diagnostic.message +=
-                        &advice::unknown_argument(spec, self.query, c).unwrap_or_default();
+                        &advice::unknown_argument(spec, self.query, c, &resolved.arguments)
+                            .unwrap_or_default();
                 }
                 _ => {}
             }
@@ -3412,7 +3422,7 @@ impl Checker<'_> {
         }
         if spec.name == "reverseDns"
             && (self.nesting != 1
-                || (!self.aggregate_input && !self.synthetic_input)
+                || (!self.aggregate_input && !self.synthetic_input && legacy.is_none())
                 || !self.aggregate_parents.is_empty())
         {
             self.emit(
@@ -4229,7 +4239,7 @@ impl Checker<'_> {
         match spec.name {
             "select" if args.get("fields").is_some_and(|v|catalog::fields(v).iter().any(|field|field.ends_with("[]"))) => self.emit("CQL_ARRAY_PROJECTION_LITERAL", "The profile requires explicit indexed projection fields; a trailing [] does not establish whole-array selection.", Some(c), true),
             "split" => self.info("CQL_SPLIT_SHAPE", "split defaults to _events, expands indexed fields, adds _index and can rewrite @id. Verify strip/prefix mappings and memory growth; unresolved member shapes are not deployment evidence.", Some(c)),
-            "top" => self.info("CQL_APPROXIMATE_TOP", "top uses a sketch. The default map size guarantees exact ranking up to 24,576 distinct items. Verify precision, caps and completeness for your result.", Some(c)),
+            "top" => self.info("CQL_APPROXIMATE_TOP", "top uses a sketch. With default settings, ranking is exact up to 24,576 distinct items in historical searches and 6,144 in live searches. Beyond those thresholds, top can miss rows and overestimate counts.", Some(c)),
             "collect" => self.info("CQL_COLLECT_LIMIT", "collect has distinct-value and memory caps, undefined value order, and can return partial results; inspect execution warnings.", Some(c)),
             "selectFromMax" | "selectFromMin" => self.info("CQL_SELECTOR_TIES", "Ties select an unspecified event; output contains only include fields.", Some(c)),
             "selectLast" => self.info("CQL_LAST_EVENT_ORDER", "Last-seen values depend on event time and ties; verify the required ordering on the selected target.", Some(c)),
@@ -4804,6 +4814,16 @@ impl Checker<'_> {
                         Some(100.0),
                         Some("Percentiles must be between 0 and 100 inclusive."),
                     ),
+                    ("top", "limit") => (
+                        rule.minimum,
+                        rule.maximum,
+                        Some("Set top(limit=...) between 1 and 24,576."),
+                    ),
+                    ("reverseDns", "limit") => (
+                        rule.minimum,
+                        rule.maximum,
+                        Some("Set reverseDns(limit=...) between 1 and 20,000."),
+                    ),
                     _ => (rule.minimum, rule.maximum, None),
                 };
                 for value in values {
@@ -4826,15 +4846,37 @@ impl Checker<'_> {
                                 || maximum.is_some_and(|maximum| number > maximum)
                         }))
                     {
-                        self.emit(
-                            "CQL_ARGUMENT_RANGE",
-                            range_message.map_or_else(
-                                || format!("'{}' is outside its documented bounds.", rule.name),
-                                str::to_owned,
-                            ),
-                            Some(c),
-                            false,
+                        let enforced_from = catalog::VERSIONED_FORMS.iter().find_map(
+                            |(function, version, change)| match change {
+                                catalog::VersionChange::EnforcedRange { argument }
+                                    if *function == spec.name && *argument == rule.name =>
+                                {
+                                    Some(*version)
+                                }
+                                _ => None,
+                            },
                         );
+                        if let Some(version) = enforced_from {
+                            self.emit(
+                                "CQL_TARGET_REQUIREMENT",
+                                format!(
+                                    "{}({}=...) must be between 0 and 100 on version {version} and newer. Check the version of your search platform.",
+                                    spec.name, rule.name
+                                ),
+                                Some(c),
+                                true,
+                            );
+                        } else {
+                            self.emit(
+                                "CQL_ARGUMENT_RANGE",
+                                range_message.map_or_else(
+                                    || format!("'{}' is outside its documented bounds.", rule.name),
+                                    str::to_owned,
+                                ),
+                                Some(c),
+                                false,
+                            );
+                        }
                     }
                 }
             }
@@ -5289,6 +5331,22 @@ impl Checker<'_> {
         if !message.is_empty() {
             self.emit("CQL_ARGUMENT_VALUE", message, Some(call), false);
         }
+        if function == "series"
+            && let Some(field) = args
+                .get("collect")
+                .into_iter()
+                .flat_map(|value| value.items())
+                .filter(|value| !has_parameter(value))
+                .filter_map(Value::text)
+                .find(|field| matches!(*field, "@timestamp" | "@id" | "_duration"))
+        {
+            self.emit(
+                "CQL_SERIES_RESERVED_FIELD",
+                format!("series cannot collect '{field}'. Leave it out of the collection fields or use collect()."),
+                Some(call),
+                false,
+            );
+        }
         let bounds = match function {
             "geohash" | "worldMap" => Some(("precision", 1, 12)),
             "regex" => Some(("limit", 0, 500)),
@@ -5451,6 +5509,21 @@ impl Checker<'_> {
                     false,
                 );
             }
+            if let Some(order) = args.get("sequenceBy")
+                && let Some(first) = order
+                    .items()
+                    .first()
+                    .filter(|value| !has_parameter(value))
+                    .and_then(Value::text)
+                && !matches!(first, "@timestamp" | "@ingesttimestamp")
+            {
+                self.emit(
+                    "CQL_JITTER_SEQUENCE_FIELD",
+                    "When using jitterTolerance, start sequenceBy with @timestamp or @ingesttimestamp, or omit sequenceBy.",
+                    Some(call),
+                    false,
+                );
+            }
         }
         if let Some(root) = args
             .get("root")
@@ -5469,11 +5542,11 @@ impl Checker<'_> {
             .get("iterationLimit")
             .filter(|value| !has_parameter(value))
             .and_then(|v| v.unsigned_integer())
-            .is_some_and(|n| n == 0 || n > 10)
+            .is_some_and(|n| n == 0 || n > 20)
         {
             self.emit(
                 "CQL_ARGUMENT_RANGE",
-                "iterationLimit must be in 1..=10.",
+                "iterationLimit must be in 1..=20.",
                 Some(call),
                 false,
             );

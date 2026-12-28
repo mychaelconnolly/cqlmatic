@@ -1892,6 +1892,8 @@ pub(crate) struct CaptureStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) outcomes: Option<BTreeMap<String, u64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    check_disagreements: Option<CheckDisagreements>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) last_outcome: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) last_category: Option<String>,
@@ -1899,6 +1901,50 @@ pub(crate) struct CaptureStatus {
     pub(crate) last_committed_snapshot: CommittedSnapshotView,
     pub(crate) accepted_field_outcomes: Vec<AcceptedFieldOutcome>,
     pub(crate) note: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct CheckDisagreements {
+    searches: u64,
+    diagnostics: BTreeMap<String, u64>,
+}
+
+const MAX_DISAGREEMENT_KEYS: usize = 128;
+
+fn disagreements_path(directory: &Path) -> PathBuf {
+    directory.join("check-disagreements.json")
+}
+
+fn read_disagreements(path: &Path) -> Result<BTreeMap<String, u64>, Diagnostic> {
+    if fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        return Ok(BTreeMap::new());
+    }
+    let bytes = storage::read_bytes(path, super::MAX_TALLY_BYTES)?;
+    serde_json::from_slice(&bytes).map_err(|_| {
+        Diagnostic::error("CAPTURE_TALLY", "Check disagreement tally is invalid JSON.")
+    })
+}
+
+pub(crate) fn store_check_disagreement(state: &Path, label: &str) -> Result<(), Diagnostic> {
+    let directory = feedback_directory(state).ok_or_else(|| {
+        Diagnostic::error(
+            "CAPTURE_TALLY",
+            "Check disagreement tally path cannot be resolved.",
+        )
+    })?;
+    setup_cli::protect_directory(&directory)?;
+    let path = disagreements_path(&directory);
+    let writer = super::patiently(|| storage::Writer::acquire(&path))?;
+    let mut counts = read_disagreements(&path)?;
+    let label = if counts.len() >= MAX_DISAGREEMENT_KEYS - 1 && !counts.contains_key(label) {
+        "other diagnostics"
+    } else {
+        label
+    };
+    let count = counts.entry(label.into()).or_default();
+    *count = count.saturating_add(1);
+    let bytes = serde_json::to_vec_pretty(&counts).expect("Check disagreement tally serializes");
+    writer.commit_bytes(&bytes, super::MAX_TALLY_BYTES)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2084,6 +2130,16 @@ pub(crate) fn read_status(selected: &Selected, state: &InventoryState) -> Captur
         )
     };
 
+    let check_disagreements = feedback_dir
+        .as_deref()
+        .and_then(|dir| read_disagreements(&disagreements_path(dir)).ok())
+        .and_then(|diagnostics| {
+            let searches = diagnostics.values().copied().fold(0, u64::saturating_add);
+            (searches > 0).then_some(CheckDisagreements {
+                searches,
+                diagnostics,
+            })
+        });
     CaptureStatus {
         telemetry_status,
         unavailable_reason,
@@ -2092,6 +2148,7 @@ pub(crate) fn read_status(selected: &Selected, state: &InventoryState) -> Captur
         counting_period,
         counts,
         outcomes,
+        check_disagreements,
         last_outcome: meta.as_ref().and_then(|m| m.last_outcome.clone()),
         last_category: meta.as_ref().and_then(|m| m.last_category.clone()),
         in_flight: InFlightStatus {
@@ -2140,6 +2197,9 @@ pub(crate) fn status_brief_json(status: &CaptureStatus) -> Option<Value> {
     } else if let Some(reason) = status.unavailable_reason {
         obj["reason"] = json!(reason);
     }
+    if let Some(disagreements) = &status.check_disagreements {
+        obj["check_disagreements"] = json!(disagreements.searches);
+    }
     Some(obj)
 }
 
@@ -2183,6 +2243,26 @@ pub(crate) fn render_text(out: &mut impl Write, status: &CaptureStatus) -> io::R
     }
     if status.hooks_configured || status.counts.is_some() || status.in_flight.active > 0 {
         writeln!(out, "Capture note: {}", status.note)?;
+    }
+    if let Some(disagreements) = &status.check_disagreements {
+        let labels: Vec<_> = disagreements
+            .diagnostics
+            .iter()
+            .take(5)
+            .map(|(diagnostic, count)| format!("{} ({count})", ast::visible(diagnostic)))
+            .collect();
+        let remaining = disagreements.diagnostics.len().saturating_sub(labels.len());
+        let suffix = if remaining == 0 {
+            String::new()
+        } else {
+            format!(", {remaining} more in status --json")
+        };
+        writeln!(
+            out,
+            "{} searches ran although check did not accept them: {}{suffix}",
+            disagreements.searches,
+            labels.join(", ")
+        )?;
     }
     for outcome in status.accepted_field_outcomes.iter().rev().take(5) {
         let origin = match outcome.field_source {

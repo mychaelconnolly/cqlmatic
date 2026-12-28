@@ -22,7 +22,7 @@ fn has(result: &Analysis, code: &str) -> bool {
     result.diagnostics.iter().any(|d| d.code == code)
 }
 
-fn ready(query: &str) {
+fn ready(query: &str) -> Analysis {
     let result = check(query);
     assert_eq!(
         result.outcome,
@@ -30,6 +30,7 @@ fn ready(query: &str) {
         "{query}: {:?}",
         result.diagnostics
     );
+    result
 }
 
 fn refused(query: &str, code: &str) {
@@ -64,25 +65,25 @@ fn missing_columns(query: &str, rows: Value) -> Vec<String> {
 #[test]
 fn functions_added_to_the_reference_are_known_with_their_version() {
     for (name, version, query) in [
-        ("math:iqrOutliers", "1.268.0", "math:iqrOutliers(latency)"),
+        ("math:iqrOutliers", "1.268", "math:iqrOutliers(latency)"),
         (
             "math:rangeOutliers",
-            "1.268.0",
+            "1.268",
             "math:rangeOutliers(latency, low=0, high=500)",
         ),
         (
             "math:stdDevOutliers",
-            "1.268.0",
+            "1.268",
             "math:stdDevOutliers(latency, factor=3)",
         ),
         (
             "statistics:holtWinters",
-            "1.269.0",
+            "1.269",
             "sort(@timestamp, order=asc, limit=max) | statistics:holtWinters(requests, cycleLength=24)",
         ),
         (
             "persistedAggregationTable",
-            "1.270.0",
+            "1.270",
             r#"persistedAggregationTable("hourly", view="synthetic_repo", name=t) | match(t, field=host)"#,
         ),
     ] {
@@ -98,7 +99,10 @@ fn functions_added_to_the_reference_are_known_with_their_version() {
             result
                 .diagnostics
                 .iter()
-                .any(|d| d.message.contains(name) && d.message.contains(version)),
+                .any(|d| d.severity == Severity::Warning
+                    && d.message.contains(name)
+                    && d.message
+                        .contains(&format!("needs version {version} or newer"))),
             "{query}: {:?}",
             result.diagnostics
         );
@@ -513,6 +517,60 @@ fn the_error_of_top_is_a_percentage() {
         "top(host, error=-1)",
         "top(host, error=-0.5)",
     ] {
-        refused(query, "CQL_ARGUMENT_RANGE");
+        let result = ready(query);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Warning
+                    && d.message.contains("top(error=...)")
+                    && d.message.contains("version 1.269 and newer")),
+            "{query}: {:?}",
+            result.diagnostics
+        );
     }
+}
+
+#[test]
+fn check_keeps_old_version_requirements_quiet() {
+    let result = ready(r#"label := coalesce([primary, "unknown"])"#);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.code != "CQL_TARGET_REQUIREMENT"),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn persisted_aggregation_include_requires_the_version_that_added_it() {
+    for query in [
+        r#"readPersistedAggregation("daily", view="sample", include=[label])"#,
+        r#"persistedAggregationTable("daily", view="sample", name=t, include=[label]) | readFile(t)"#,
+    ] {
+        let result = ready(query);
+        let versions: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Warning && d.code == "CQL_TARGET_REQUIREMENT")
+            .collect();
+        assert_eq!(versions.len(), 1, "{query}: {versions:?}");
+        assert!(
+            versions[0]
+                .message
+                .contains("(include=...) needs version 1.271 or newer"),
+            "{versions:?}"
+        );
+    }
+    let result = ready(r#"readPersistedAggregation("daily", view="sample")"#);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| !d.message.contains("1.271")),
+        "{:?}",
+        result.diagnostics
+    );
 }

@@ -188,7 +188,7 @@ fn count_failure(path: &Path, reason: &str) {
         && let Some(directory) = captures_directory(path)
         && setup_cli::protect_directory(&directory).is_ok()
     {
-        let _ = tally(path, &directory, reason);
+        let _ = tally(path, &directory, reason, None);
     }
 }
 
@@ -427,7 +427,12 @@ fn note(analysis: &Analysis, inspect: Option<&str>) -> Option<String> {
     if issues.is_empty() && accepted.is_empty() {
         return inspect.map(|inspect| format!("CQLmatic check could not load the configured inventory map, so only static checks ran and source/field grounding was skipped. The search was not blocked; do not treat this as a map-verified check. To see why, run {inspect}."));
     }
-    let heading = if analysis.outcome == Outcome::Invalid {
+    let heading = if analysis.outcome == Outcome::Invalid
+        && analysis
+            .diagnostics
+            .iter()
+            .any(app::is_known_platform_rejection)
+    {
         "CQLmatic check expects the search platform to reject this query, but did not block the search. Wait for the tool result. If the search failed, fix the errors below."
     } else if issues.is_empty() {
         "CQLmatic check allowed this search with accepted blocking warnings. Wait for the tool result."
@@ -754,15 +759,23 @@ pub(crate) fn record(path: &Path, call: Call) -> Result<(), Diagnostic> {
     setup_cli::protect_directory(&directory)?;
     let _in_flight = feedback::begin_capture(path, &state, &search);
     let accepted = feedback::evaluate_accepted_fields(path, &state, environment, &search);
+    let mut disagreement = None;
     let outcome = match answer_probe(path, &directory, &state, &search) {
         Some(outcome) => outcome,
-        None => observe(path, &directory, &state, environment, search),
+        None => observe(
+            path,
+            &directory,
+            &state,
+            environment,
+            search,
+            &mut disagreement,
+        ),
     };
     if let Some(mut accepted) = accepted {
         accepted.capture_outcome = outcome.to_owned();
         feedback::store_accepted_outcome(path, accepted);
     }
-    let counted = tally(path, &directory, outcome);
+    let counted = tally(path, &directory, outcome, disagreement.as_deref());
     if matches!(
         outcome,
         "recorded" | "not-recorded" | "probe-answered" | "probe-not-answered"
@@ -835,6 +848,7 @@ fn observe(
     state: &InventoryState,
     environment: &EnvironmentId,
     search: Search,
+    disagreement: &mut Option<String>,
 ) -> &'static str {
     if search.repository != environment.view {
         return "other-view";
@@ -849,8 +863,14 @@ fn observe(
     };
     // A count that found nothing is a row too, but it shows no event of a new source.
     let shows_events = rows.iter().flat_map(|row| row.values()).any(has_value);
-    let Ok(hints) = app::inventory_hints(&search.query) else {
-        return "query-not-read";
+    let hints = match app::inventory_hints(&search.query) {
+        Ok(hints) => hints,
+        Err(error) => {
+            if error.code != "CQL_LEAD_BUDGET" {
+                *disagreement = Some(disagreement_key(&search.query, &error));
+            }
+            return "query-not-read";
+        }
     };
     if state.sources.iter().any(|known| {
         known.expected
@@ -1215,7 +1235,32 @@ fn hook_note(selected: &Selected) -> Option<PathBuf> {
         .find(|note| note.is_file())
 }
 
-fn tally(state_path: &Path, directory: &Path, outcome: &str) -> Result<(), Diagnostic> {
+fn disagreement_key(query: &str, error: &Diagnostic) -> String {
+    let legacy = error
+        .span
+        .as_ref()
+        .and_then(|span| query.get(span.start..span.end))
+        .and_then(|call| call.split_once('('))
+        .and_then(|(name, _)| cqlmatic::catalog::legacy_function(name.trim()));
+    let function = legacy.map(|(name, _)| name).or_else(|| {
+        let reference = error.reference.as_deref()?;
+        cqlmatic::catalog::FUNCTIONS
+            .iter()
+            .find(|function| function.reference_id == reference)
+            .map(|function| function.name)
+    });
+    match function {
+        Some(name) => format!("{} {name}", error.code),
+        None => error.code.clone(),
+    }
+}
+
+fn tally(
+    state_path: &Path,
+    directory: &Path,
+    outcome: &str,
+    disagreement: Option<&str>,
+) -> Result<(), Diagnostic> {
     let path = directory.join("tally.json");
     let writer = patiently(|| storage::Writer::acquire(&path))?;
     let (existed, mut counts) = match fs::symlink_metadata(&path) {
@@ -1242,6 +1287,9 @@ fn tally(state_path: &Path, directory: &Path, outcome: &str) -> Result<(), Diagn
     *count = count.saturating_add(1);
     let bytes = serde_json::to_vec_pretty(&counts).expect("A string-keyed count map serializes");
     writer.commit_bytes(&bytes, MAX_TALLY_BYTES)?;
+    if let Some(label) = disagreement {
+        let _ = feedback::store_check_disagreement(state_path, label);
+    }
     feedback::record_tally_metadata(state_path, outcome, existed);
     Ok(())
 }
@@ -1590,7 +1638,7 @@ mod tests {
             answered_at: discovery::timestamp(),
         };
         assert_eq!(
-            observe(&path, &directory, &state, &environment, search),
+            observe(&path, &directory, &state, &environment, search, &mut None),
             "recorded"
         );
         // A capture is its own category: no imported observation, no change to the evidence
