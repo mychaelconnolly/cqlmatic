@@ -1,0 +1,1 @@
+- Explain the wait in seconds when a numeric `Retry-After` would exceed a read deadline, including the possible unit difference on older LogScale servers.

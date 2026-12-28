@@ -172,6 +172,93 @@ fn fractional_sensor_time_must_be_converted_before_formatting() {
 }
 
 #[test]
+fn converting_fractional_seconds_for_explicit_seconds_also_requires_removing_the_unit() {
+    warns(
+        r#"formatTime("%F", field=ProcessStartTime, unit=seconds, as=day)"#,
+        None,
+        SENSOR_TIME,
+        "Leave out unit=seconds",
+    );
+}
+
+#[test]
+fn scaled_sensor_times_cannot_be_formatted_as_seconds() {
+    for (assignment, output, description) in [
+        (
+            "t := ProcessStartTime * 1000",
+            "t",
+            "t holds ProcessStartTime in milliseconds",
+        ),
+        (
+            "t := 1000 * ProcessStartTime",
+            "t",
+            "t holds ProcessStartTime in milliseconds",
+        ),
+        (
+            "t := ProcessStartTime * 1000 | stamp := t",
+            "stamp",
+            "stamp holds ProcessStartTime in milliseconds",
+        ),
+        (
+            "t := ProcessStartTime * 1000 | rename(field=t, as=stamp)",
+            "stamp",
+            "stamp holds ProcessStartTime in milliseconds",
+        ),
+        (
+            "started := ProcessStartTime | t := started * 1000",
+            "t",
+            "t holds ProcessStartTime in milliseconds",
+        ),
+        (
+            "first := ProcessStartTime * 1000 | last := 1000 * ProcessEndTime | t := coalesce([first, last])",
+            "t",
+            "t uses milliseconds",
+        ),
+        (
+            "ProcessStartTime := ProcessStartTime * 1000",
+            "ProcessStartTime",
+            "ProcessStartTime uses milliseconds",
+        ),
+    ] {
+        warns(
+            &format!(r#"{assignment} | formatTime("%F", field={output}, unit=seconds, as=day)"#),
+            None,
+            SENSOR_TIME,
+            &format!("{description}. Leave out unit=seconds."),
+        );
+    }
+}
+
+#[test]
+fn scaled_sensor_times_use_milliseconds_in_arithmetic_and_formatting() {
+    let scaled = "t := ProcessStartTime * 1000 | u := 1000 * ProcessEndTime";
+    for expression in ["elapsed := ProcessEndTime - t", "test(ProcessEndTime > t)"] {
+        warns(
+            &format!("{scaled} | {expression}"),
+            None,
+            SENSOR_TIME,
+            "ProcessEndTime * 1000",
+        );
+    }
+    for expression in [
+        "elapsed := u - t",
+        "elapsed := now() - t",
+        "elapsed := t - @timestamp",
+        r#"formatTime("%F", field=t, as=day)"#,
+        r#"formatTime("%F", field=t, unit=milliseconds, as=day)"#,
+    ] {
+        ready(&format!("{scaled} | {expression}"), None);
+    }
+    for query in [
+        r#"t := ProcessStartTime * 10 | formatTime("%F", field=t, unit=seconds, as=day)"#,
+        r#"t := otherTime * 1000 | formatTime("%F", field=t, unit=seconds, as=day)"#,
+        r#"t := ProcessStartTime * 1000 | t := 1805000000 | formatTime("%F", field=t, unit=seconds, as=day)"#,
+    ] {
+        ready(query, None);
+    }
+}
+
+#[test]
 fn copying_a_sensor_value_keeps_its_time_unit() {
     for (query, output) in [
         (

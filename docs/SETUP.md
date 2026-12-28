@@ -166,7 +166,7 @@ A native `preview` that would add a server or that refuses a collision can recom
 
 For user sign-in, choose the CID you intend to map. In that CID, you need a role that allows access to CrowdStrike MCP (prefer read-only) and a Falcon role that allows you to search events. Consent, network policies and enabled tools also affect what you can search.
 
-A Falcon user sign-in is tied to one CID and lasts about 12 hours. When signing in again, select the same CID before resuming your map. If you choose a different CID, you can record another customer's search results in the original customer's map.
+A Falcon user sign-in is tied to one CID and lasts about 12 hours. When signing in again, select the same CID before resuming your map. If you choose a different CID, you can record another customer's search results in the original customer's map. A view of a parent account can include member accounts.
 
 Setup distinguishes:
 
@@ -507,6 +507,6 @@ For expired MCP authentication, including a 401 from the MCP host, check the clo
 
 For a 401 from the native Falcon API client that persists after its authentication retry, check the API credentials and Falcon cloud.
 
-For a 403, check roles, scopes, CID or member access, consent and the IP allowlist. Where Falcon uses IP groups, check UI access for the public IP used by MCP user sign-in and API access for the public IP used by the API key. Narrow an inconclusive search before retrying. See [troubleshooting](TROUBLESHOOTING.md) for recovery by diagnostic.
+For a 403, check roles, scopes, CID or member access, consent and the IP allowlist. Where Falcon uses IP groups, ask the administrator which of UI and API access applies to the public IP used by MCP user sign-in. The API key needs API access for its own public IP. Narrow an inconclusive search before retrying. See [troubleshooting](TROUBLESHOOTING.md) for recovery by diagnostic.
 
 References: [CrowdStrike NGSIEM API](https://developer.crowdstrike.com/api-reference/collections/ngsiem/), [Claude Code MCP](https://code.claude.com/docs/en/mcp), [GitHub Copilot CLI MCP](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference), [VS Code MCP configuration](https://code.visualstudio.com/docs/agent-customization/mcp-servers), and installed client `mcp --help`.

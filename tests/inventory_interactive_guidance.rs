@@ -323,6 +323,12 @@ fn numbers_back_and_retry_do_not_change_mode_until_a_choice_is_saved() {
     );
     assert!(!terminal.0.join("state.json").exists());
     assert!(text.contains("See which sources have data."), "{text}");
+    let full_choice = "  2  Full    All sources you can see. Needs search-all permission.";
+    assert!(
+        text.lines()
+            .any(|line| line == full_choice && line.len() <= 80),
+        "{text}"
+    );
     assert!(
         text.contains("Also see a sample of fields from each source."),
         "{text}"

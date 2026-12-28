@@ -11,7 +11,9 @@ use cqlmatic::{
     environment::{self, Pack},
     inventory::{self, *},
     language::ast::quote,
-    mcp, network, storage,
+    mcp, network,
+    setup::MCP_SIGN_IN_CID_GUIDANCE,
+    storage,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
@@ -6145,7 +6147,7 @@ impl DiscoveryStepAdvice {
                 cancellation_advice(index)
             ),
             Self::Recover => format!(
-                "Recover the complete or final response for the same search call. Submit it for the outstanding probe with discovery-step and run_index={index} before starting another search. If the response is an error that shows that the search never started, for example an expired sign-in, a rate limit or no connection, correct the cause. If you sign in again, choose the same Falcon CID to keep another customer's results out of this map. Then save next-probe's cancellation_report with outcome \"not-started\", recorded_at and evidence, and submit settle-cancelled-discovery with probe_id, evidence_file and run_index={index}. After resume-discovery the run hands the search out again and counts it. If the search may have started, the outcome is \"lifetime-expired\" with recorded_at, evidence, search_started_at and host_evidence, or \"cancelled\" with cleanup \"confirmed\" and caller_assertion \"exact-host-attempt-terminal-cleanup\"."
+                "Recover the complete or final response for the same search call. Submit it for the outstanding probe with discovery-step and run_index={index} before starting another search. If the response is an error that shows that the search never started, for example an expired sign-in, a rate limit or no connection, correct the cause. {MCP_SIGN_IN_CID_GUIDANCE} Then save next-probe's cancellation_report with outcome \"not-started\", recorded_at and evidence, and submit settle-cancelled-discovery with probe_id, evidence_file and run_index={index}. After resume-discovery the run hands the search out again and counts it. If the search may have started, the outcome is \"lifetime-expired\" with recorded_at, evidence, search_started_at and host_evidence, or \"cancelled\" with cleanup \"confirmed\" and caller_assertion \"exact-host-attempt-terminal-cleanup\"."
             ),
             Self::LegacyFrontier => format!(
                 "Read the full discovery-step output for run_index={index} for the exact arguments of the listed probes. Submit their saved results as discovery-step answers."
@@ -10346,7 +10348,7 @@ fn inventory_menu(
                         )
                     });
                     title.push_str(if report.full_map_complete {
-                        "\nFull map complete."
+                        "\nFull map complete for the data you can see."
                     } else if let Some(completion) = &known_quiet {
                         completion
                     } else if report.quick_scope_complete
@@ -10446,7 +10448,7 @@ fn inventory_menu(
                     ("quick", "Quick   Selected sources. No API key needed."),
                     (
                         "full",
-                        "Full    All sources. Needs search-all permission.\n             Use NGSIEM Parsers: READ or saved parser files.",
+                        "Full    All sources you can see. Needs search-all permission.\n             Use NGSIEM Parsers: READ or saved parser files.",
                     ),
                 ],
                 false,
