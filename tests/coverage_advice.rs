@@ -566,6 +566,35 @@ fn a_field_that_an_earlier_step_writes_under_another_name_is_named() {
 }
 
 #[test]
+fn written_name_advice_uses_only_fields_available_at_every_read() {
+    for partial in [false, true] {
+        let pack = tag_form_pack(partial, Vec::new());
+        let advice = |query: &str| {
+            let checked = check_query(&format!("{ALPHA_LABEL} {query}"), Some(&pack), None, false);
+            let code = ["CQL_UNMAPPED_FIELD", "CQL_INCOMPLETE_MAP"][usize::from(partial)];
+            warnings(&checked, code).concat()
+        };
+        for query in [
+            "url.host=* | parseUrl(field=user.name) | groupBy(url.host, limit=max)",
+            "| parseUrl(field=user.name) | drop([user.name.host]) | groupBy(url.host, limit=max)",
+            "| parseUrl(field=user.name) | rename(user.name.host, as=machine) | groupBy(url.host, limit=max)",
+            "| parseUrl(field=user.name) | select([user.name]) | url.host=*",
+            "| parseUrl(field=user.name) | join({#repo=alpha_repo #type=alpha-json | url.host=*}, field=user.name)",
+        ] {
+            let said = advice(query);
+            assert!(
+                said.contains("url.host") && !said.contains("read that name"),
+                "{query}: {said}"
+            );
+        }
+        let said = advice(
+            "| join({#repo=alpha_repo #type=alpha-json | parseUrl(field=user.name) | url.host=*}, field=user.name)",
+        );
+        assert!(said.contains("`user.name.host`: read that name"), "{said}");
+    }
+}
+
+#[test]
 fn tag_form_advice_applies_to_reads_and_preserves_strict_grounding() {
     let pack = tag_form_pack(true, Vec::new());
     for read in [
