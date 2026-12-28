@@ -166,7 +166,7 @@ A native `preview` that would add a server or that refuses a collision can recom
 
 For user sign-in, choose the CID you intend to map. In that CID, you need a role that allows access to CrowdStrike MCP (prefer read-only) and a Falcon role that allows you to search events. Consent, network policies and enabled tools also affect what you can search.
 
-A Falcon user sign-in is tied to one CID and lasts about 12 hours. When signing in again, select the same CID before resuming your map. A view of a parent account can include member accounts.
+A Falcon user sign-in is tied to one CID and lasts about 12 hours. When signing in again, select the same CID before resuming your map. If you choose a different CID, you can record another customer's search results in the original customer's map. A view of a parent account can include member accounts.
 
 Setup distinguishes:
 
