@@ -816,7 +816,7 @@
           "choices": [],
           "minimum": null,
           "maximum": null,
-          "default": "_function",
+          "default": "_sum for sum, _avg for avg and so on",
           "omittable_name": false
         },
         {
@@ -1176,7 +1176,7 @@
           "choices": [],
           "minimum": null,
           "maximum": null,
-          "default": "5",
+          "default": "10",
           "omittable_name": false
         },
         {
@@ -1601,6 +1601,14 @@
       "name": "fieldstats",
       "official_url": "https://library.humio.com/crowdstrike-query-language/functions-fieldstats.html",
       "parameters": [
+        {
+          "name": "groupBy",
+          "choices": [],
+          "minimum": null,
+          "maximum": null,
+          "default": "[#type]",
+          "omittable_name": false
+        },
         {
           "name": "limit",
           "choices": [],
@@ -2732,7 +2740,7 @@
           "choices": [],
           "minimum": null,
           "maximum": null,
-          "default": null,
+          "default": "_row[]",
           "omittable_name": false
         },
         {
@@ -5818,7 +5826,7 @@
           "choices": [],
           "minimum": null,
           "maximum": null,
-          "default": "_string",
+          "default": "_substring",
           "omittable_name": false
         },
         {
@@ -6461,7 +6469,7 @@
           "name": "limit",
           "choices": [],
           "minimum": 1,
-          "maximum": 2147483647,
+          "maximum": 24576,
           "default": "10",
           "omittable_name": false
         },

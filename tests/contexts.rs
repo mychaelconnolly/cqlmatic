@@ -91,6 +91,18 @@ fn bundled_reference_digest_and_legacy_pins_are_separate_identities() {
             "docs/ANALYST-WORKFLOW.md",
             include_bytes!("../docs/ANALYST-WORKFLOW.md"),
         ),
+        (
+            "data/corpus/standards/cps.jsonl",
+            include_bytes!("../data/corpus/standards/cps.jsonl"),
+        ),
+        (
+            "data/corpus/standards/ecs.jsonl",
+            include_bytes!("../data/corpus/standards/ecs.jsonl"),
+        ),
+        (
+            "data/corpus/provenance/standards.jsonl",
+            include_bytes!("../data/corpus/provenance/standards.jsonl"),
+        ),
     ];
     let manifest = inputs
         .iter()

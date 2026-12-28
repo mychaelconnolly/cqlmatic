@@ -6,6 +6,117 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 
 #[test]
+fn catalog_explains_outputs_time_bounds_and_expression_values() {
+    for (id, expected) in [
+        ("function:session", "`_duration`"),
+        ("function:series", "`_duration`"),
+        ("function:matchAsArray", "`_row[0].column`"),
+        ("function:ipLocation", "`.state`"),
+        ("function:join", "end of the main search"),
+        ("function:defineTable", "end of the main search"),
+        ("function:parseTimestamp", "deprecat"),
+        ("function:top", "`top(user, 10)`"),
+        ("function:head", "`top(x, limit=20) | head(5)`"),
+        ("function:tail", "tail(limit=10)"),
+        ("function:sort", "`sort([a, b])`"),
+        ("function:join", "Negated joins accept `include`"),
+        ("function:communityId", "is read as a field name"),
+        ("function:callFunction", "such as `_sum`"),
+        ("function:text:substring", "the result goes to _substring"),
+        ("function:stats", "every combination of the rows"),
+        ("function:groupBy", "writes a grouping key again"),
+        ("function:top", "`top(_count, as=total)`"),
+        ("function:unit:convert", "`KB` leaves the value unchanged"),
+        ("function:percentile", "95 for the 95th percentile"),
+        ("function:formatTime", "Write `hour = \"09\"`"),
+        ("function:timeChart", "is not a label"),
+        ("function:bucket", "is not a label"),
+        ("syntax:regex-literals", "engine V2"),
+        ("syntax:unnamed-lists", "`coalesce(a, b)`"),
+        ("syntax:expression-values", "`now() - duration(\"1h\")`"),
+        ("pattern:first-seen", "before the main search starts"),
+        ("pattern:event-to-process", "ParentProcessId"),
+        (
+            "pattern:field-presence-vs-total",
+            "`stats([count(as=events), min(@timestamp, as=oldest)])`",
+        ),
+        (
+            "workflow:analyst",
+            "`stats([count(as=events), min(@timestamp, as=oldest)])`",
+        ),
+    ] {
+        let id = format!("cql:{id}");
+        let records = catalog::search(&id, 1, true);
+        let record = records.first().unwrap_or_else(|| panic!("missing {id}"));
+        assert_eq!(record["id"], id);
+        assert!(record["body"].as_str().unwrap().contains(expected), "{id}");
+    }
+
+    let as_array = catalog::parameter_rules("matchAsArray")
+        .iter()
+        .find(|rule| rule.name == "asArray")
+        .unwrap();
+    assert_eq!(as_array.default.as_deref(), Some("_row[]"));
+}
+
+#[test]
+fn catalog_supplies_examples_for_common_pipeline_functions() {
+    for name in ["test", "drop", "split", "selfJoinFilter"] {
+        let records = catalog::search(&format!("cql:function:{name}"), 1, true);
+        assert!(
+            records[0]["body"]
+                .as_str()
+                .unwrap()
+                .contains("Example (valid):"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn catalog_finds_reference_records_by_analyst_phrases() {
+    for (term, id) in [
+        ("first seen", "cql:pattern:first-seen"),
+        ("never seen", "cql:pattern:first-seen"),
+        ("new process", "cql:pattern:event-to-process"),
+        ("parent process", "cql:pattern:event-to-process"),
+        ("sensor to process", "cql:pattern:event-to-process"),
+        ("percent of total", "cql:function:top"),
+        ("join limits", "cql:function:join"),
+        ("unique counts", "cql:function:count"),
+        ("baseline", "cql:function:bucket"),
+        ("average per hour", "cql:function:bucket"),
+        ("time zone", "cql:function:formatTime"),
+        ("time zone", "cql:function:parseTimestamp"),
+    ] {
+        assert!(
+            catalog::search(term, 50, false)
+                .iter()
+                .any(|record| record["id"] == id),
+            "{term}: missing {id}"
+        );
+    }
+    assert_eq!(
+        catalog::search("top 10", 1, false)[0]["id"],
+        "cql:function:top"
+    );
+}
+
+#[test]
+fn catalog_qualifies_row_limits_and_unnamed_lists() {
+    for (id, phrase) in [
+        ("cql:function:head", "`table(limit=N)` after `sort()`"),
+        ("cql:function:tail", "returns no rows"),
+        ("cql:pattern:event-to-process", "up to one hour"),
+        ("cql:syntax:unnamed-lists", "Many functions"),
+        ("cql:syntax:expression-values", "including `!=`"),
+    ] {
+        let record = catalog::search(id, 1, true);
+        assert!(record[0]["body"].as_str().unwrap().contains(phrase), "{id}");
+    }
+}
+
+#[test]
 fn catalog_reports_timestamp_case_and_top_bounds() {
     let window = "slidingTimeWindow";
     let signature = "slidingTimeWindow([current], function, span, [timestampField])";
@@ -34,6 +145,7 @@ fn catalog_reports_timestamp_case_and_top_bounds() {
     let scope = catalog::scope_entry("top").unwrap();
     assert!(!scope.to_string().contains("2,147,483,647"), "{scope}");
     let body = &record("cql:function:top").body;
+    assert!(body.contains("1 through 24,576"));
     assert!(body.contains("24,576 distinct items"));
 }
 
@@ -190,7 +302,7 @@ fn catalog_reference_points_to_its_first_public_source() {
     {
         assert_eq!(
             record.sources.first(),
-            Some(&record.reference),
+            (!record.reference.is_empty()).then_some(&record.reference),
             "{}",
             record.id
         );

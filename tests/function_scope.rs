@@ -433,7 +433,8 @@ fn parameter_facts_cover_candidates_without_promoting_open_choices_or_dynamic_li
                 .is_empty()
         );
     }
-    assert!(parameter("matchAsArray", "asArray")["default"].is_null());
+    assert_eq!(parameter("matchAsArray", "asArray")["default"], "_row[]");
+    assert_eq!(parameter("top", "limit")["maximum"], 24_576);
     assert!(parameter("text:editDistanceAsArray", "references")["maximum"].is_null());
     assert!(parameter("bucket", "buckets")["minimum"].is_null());
     assert_eq!(
@@ -633,8 +634,8 @@ fn form_dispositions_resolve_to_exact_evidence_and_preserve_runtime_limits() {
             }
         }
     }
-    assert_eq!(counts.values().sum::<usize>(), 537);
-    assert_eq!(scope["assessment_summary"]["forms"], 537);
+    assert_eq!(counts.values().sum::<usize>(), 538);
+    assert_eq!(scope["assessment_summary"]["forms"], 538);
     for (status, count) in counts {
         assert_eq!(scope["assessment_summary"][status], count, "{status}");
     }

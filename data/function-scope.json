@@ -2068,14 +2068,15 @@
         },
         {
           "id": "omitted_argument_name",
+          "signature": "coalesce(expression1, expression2, ..., [as], [ignoreEmpty])",
           "conditions": [],
           "constraints": [
             "The documented argument name may be omitted: expressions.",
-            "This is named-argument omission, not permission to omit a required value or add arbitrary positional values."
+            "Use a list or consecutive unnamed expressions first, then supply any named arguments."
           ],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
-          "qualification": "Only omission of the documented argument name in the linked shapes is checked; its value is retained, and arbitrary additional unnamed arguments are not inferred.",
+          "qualification": "The linked case checks name omission with a list. See cql:syntax:unnamed-lists for the consecutive-value form.",
           "assessment_evidence": [
             {
               "kind": "fixture",
@@ -2428,7 +2429,7 @@
       ],
       "catalog_id": "cql:function:correlate",
       "parameter_fact_limitations": [
-        "iterationLimit: The effective maximum is deployment controlled; a documented configuration default is not a universal hard limit."
+        "iterationLimit: LogScale 1.239 raised the default to 10 and the maximum to 20. Deployment configuration can set a lower effective limit."
       ]
     },
     {
@@ -3538,6 +3539,32 @@
               "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
             }
           ]
+        },
+        {
+          "id": "explicit_groups",
+          "signature": "fieldstats(groupBy, [limit])",
+          "conditions": [],
+          "constraints": [
+            "Pass one group field or a list of group fields. An empty list groups the whole input.",
+            "The row limit applies across all groups."
+          ],
+          "assessment_status": "offline_tested",
+          "reason": "The linked cases check and render grouped and ungrouped forms.",
+          "qualification": "The fixtures verify argument handling and output names. The target determines the field counts.",
+          "assessment_evidence": [
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "fieldstats-grouped",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            },
+            {
+              "kind": "fixture",
+              "file": "tests/fixtures/function-coverage.json",
+              "case_id": "fieldstats-ungrouped",
+              "test": "qualified_synthetic_forms_check_and_round_trip_through_public_typed_lowering"
+            }
+          ]
         }
       ],
       "catalog_id": "cql:function:fieldstats"
@@ -4634,7 +4661,7 @@
           "conditions": [],
           "constraints": [
             "The page documents !join(...) and not join(...); argument and context restrictions still apply.",
-            "include is not supported on a negated join."
+            "A negated join accepts include and adds no subquery columns."
           ],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
@@ -9220,7 +9247,7 @@
       "forms": [
         {
           "id": "documented_signature",
-          "signature": "remoteTable(connection, [end], include, name, [start])",
+          "signature": "remoteTable(connection, [end], include, name, query, [start])",
           "conditions": [],
           "assessment_status": "offline_tested",
           "reason": "The linked synthetic cases pass raw checking and public typed lowering with exact canonical rendering.",
@@ -9252,7 +9279,6 @@
           "constraints": [
             "connection, include, name, and query are required.",
             "query is a CQL subquery body; start and end delimit its time interval.",
-            "The page summary omits query; the explicit operation form and examples require it.",
             "Results are limited to 200 MB per table; compression overhead can consume the table limit."
           ],
           "assessment_status": "offline_tested",
@@ -9303,7 +9329,7 @@
       ],
       "catalog_id": "cql:function:remoteTable",
       "parameter_fact_limitations": [
-        "query: Required by both explicit connection-specific operation forms although absent from the summary parameter table; argument kind depends on connection type."
+        "query: Required by both operation forms. Its argument kind depends on the connection type."
       ]
     },
     {
@@ -13773,8 +13799,8 @@
     }
   ],
   "assessment_summary": {
-    "forms": 537,
-    "offline_tested": 512,
+    "forms": 538,
+    "offline_tested": 513,
     "runtime_pending": 7,
     "unqualified": 15,
     "unsupported": 3

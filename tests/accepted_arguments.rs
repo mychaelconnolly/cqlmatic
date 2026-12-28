@@ -264,6 +264,43 @@ fn field_statistics_can_copy_a_grouped_parser_name() {
 }
 
 #[test]
+fn field_statistics_outputs_follow_explicit_groups() {
+    for query in [
+        "select([station, shift, volume]) | fieldstats(groupBy=[station, shift]) | select([station, shift, field, _count, distinct])",
+        "select([station, volume]) | fieldstats(groupBy=\"station\", limit=5) | station=*",
+        "select([station, volume]) | fieldstats(groupBy=[]) | select([field, _count, distinct])",
+        "groupBy(station, function=fieldstats(groupBy=[station]), limit=max) | station=*",
+    ] {
+        ready(query);
+    }
+    for query in [
+        "select([station, volume]) | fieldstats(groupBy=[station]) | volume=*",
+        "select([station, volume]) | fieldstats(groupBy=[]) | #type=*",
+        "select([station, volume]) | fieldstats(groupBy=[]) | station=*",
+    ] {
+        assert!(
+            check(query)
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_DROPPED_FIELD"),
+            "{query}"
+        );
+    }
+    for (query, code) in [
+        ("fieldstats([station])", "CQL_ARGUMENT_COUNT"),
+        ("fieldstats(station)", "CQL_ARGUMENT_COUNT"),
+        (
+            "fieldstats(groupBy=[station], as=label)",
+            "CQL_ARGUMENT_UNKNOWN",
+        ),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Invalid, "{query}");
+        assert!(result.diagnostics.iter().any(|d| d.code == code), "{query}");
+    }
+}
+
+#[test]
 fn leading_hash_output_names_survive_projection_and_grounding() {
     let pack = serde_json::from_str(include_str!("fixtures/legacy-core-v1-pack.json")).unwrap();
     for query in [

@@ -1,0 +1,7 @@
+- Correct the CPS catalog's event tags, parser version, ingest time and alert severity guidance.
+- Explain actual function outputs, relative join windows, unnamed list arguments and literal values in expressions.
+- Add reference examples for first-seen searches, process attribution and common pipeline functions.
+- Accept `fieldstats(groupBy=...)` and track the group columns it returns.
+- Explain row ordering after aggregations and use the oldest visible event when assessing a zero-result search.
+- Explain in the function records which unit prefixes `unit:convert()` reads, that `unit` in `timeChart()` and `bucket()` converts values, that `percentile()` counts from 0 to 100, and that `formatTime("%H")` writes two digits. Correct the default output names of `callFunction()` and `text:substring()`.
+- Explain in the records of `stats()` and `groupBy()` what a list of functions returns, and why `[collect(user), tail(1)]` loses its row. Name the output of `top()` on a field called `_count`.
