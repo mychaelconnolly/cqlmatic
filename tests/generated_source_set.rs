@@ -1035,4 +1035,27 @@ fn source_alternatives_apply_the_strict_record_kind_policy() {
             }
         }
     }
+
+    let nested = app::check(
+        CheckRequest {
+            schema_version: 1,
+            id: None,
+            query: "* | join({(#repo=east or #repo=west) | shared=*}, field=shared)".into(),
+            context: Context {
+                require_observed: true,
+                ..Context::default()
+            },
+            parameters: Default::default(),
+        },
+        Some(&pack),
+    );
+    assert!(
+        nested.diagnostics.iter().any(|d| {
+            d.code == "CQL_RECORD_KIND_AMBIGUOUS"
+                && d.message.contains("nested query scope")
+                && d.message.contains("#repo=east")
+                && d.message.contains("#repo=west")
+        }),
+        "{nested:?}"
+    );
 }

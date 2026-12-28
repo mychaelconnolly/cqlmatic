@@ -5767,7 +5767,7 @@ fn record_kind_gaps(
             format!("multiple record kinds observed ({field}: {visible}); {guidance}")
         };
         if nested {
-            let scope = [
+            let mut scope = [
                 state
                     .scope
                     .repo
@@ -5788,6 +5788,11 @@ fn record_kind_gaps(
             .flatten()
             .collect::<Vec<_>>()
             .join(" ");
+            if scope.is_empty()
+                && let Some(selection) = &state.selection
+            {
+                scope = selection.describe();
+            }
             message.push_str(&format!("; nested query scope {scope}"));
         }
         // Many sources share one entry, so that the list of kinds is not repeated for each of them.
