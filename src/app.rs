@@ -480,6 +480,7 @@ fn inventory_requirements(query: &str) -> Result<Vec<Requirement>, Diagnostic> {
         query,
         None,
         &Context::default(),
+        false,
         &[],
         &mut Grounding::default(),
     )
@@ -510,6 +511,7 @@ pub fn query_input_fields(
         query,
         repository.map(str::to_owned),
         &Context::default(),
+        false,
         &[],
         &mut Grounding::default(),
     );
@@ -584,7 +586,7 @@ pub fn inventory_hints(query: &str) -> Result<Vec<InventoryHint>, Diagnostic> {
     let pipeline = language::parser::parse(query).map_err(|error| error.diagnostic)?;
     let mut hints: BTreeMap<_, BTreeSet<String>> = BTreeMap::new();
     let mut flow = Flow::default();
-    constrain(&mut flow, &pipeline.steps);
+    constrain(&mut flow, &pipeline.steps, false);
     if !flow.uncertain_source && (flow.scope.repo.is_some() || flow.scope.type_.is_some()) {
         hints.insert((flow.scope.repo, flow.scope.type_), BTreeSet::new());
     }
@@ -959,13 +961,40 @@ fn finish(
     result
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 enum FamilyConstraint {
     Literal {
         names: BTreeSet<String>,
         ignore_case: bool,
+        negated: bool,
     },
+    All(Vec<FamilyConstraint>),
+    Any(Vec<FamilyConstraint>),
     UnprovenMembership,
+}
+impl FamilyConstraint {
+    // Whether rows of this family can pass. A saved row needs proof. A pack's named
+    // scope can still be used under a negated or an inconclusive filter.
+    fn admits(&self, family: Option<&str>, require_proof: bool) -> bool {
+        match self {
+            Self::UnprovenMembership => !require_proof,
+            Self::Literal { negated: true, .. } if !require_proof => true,
+            Self::Literal {
+                names,
+                ignore_case,
+                negated,
+            } => family.is_some_and(|family| {
+                let listed = if *ignore_case {
+                    family.is_ascii() && names.iter().any(|name| name.eq_ignore_ascii_case(family))
+                } else {
+                    names.contains(family)
+                };
+                listed != *negated
+            }),
+            Self::All(parts) => parts.iter().all(|x| x.admits(family, require_proof)),
+            Self::Any(parts) => parts.iter().any(|x| x.admits(family, require_proof)),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -989,9 +1018,7 @@ struct Requirement {
     unexported_by: Option<Exporter>,
 }
 impl Requirement {
-    // A saved row needs a proven family under every membership filter. A pack's
-    // named scope can still be used where a membership filter is inconclusive.
-    fn event_family_allows(&self, family: Option<&str>, require_proven_membership: bool) -> bool {
+    fn event_family_allows(&self, family: Option<&str>, require_proof: bool) -> bool {
         self.scope
             .event
             .as_deref()
@@ -999,19 +1026,7 @@ impl Requirement {
             && self
                 .event_families
                 .iter()
-                .all(|constraint| match constraint {
-                    FamilyConstraint::UnprovenMembership => !require_proven_membership,
-                    FamilyConstraint::Literal { names, ignore_case } => {
-                        family.is_some_and(|family| {
-                            if *ignore_case {
-                                family.is_ascii()
-                                    && names.iter().any(|name| name.eq_ignore_ascii_case(family))
-                            } else {
-                                names.contains(family)
-                            }
-                        })
-                    }
-                })
+                .all(|constraint| constraint.admits(family, require_proof))
     }
 
     fn is_direct_deployment_input(&self) -> bool {
@@ -1026,6 +1041,7 @@ struct GroundingScan<'a> {
     projection_names: crate::catalog::ProjectionNames<'a>,
     strict_query: Option<&'a str>,
     literal_equalities: bool,
+    ignore_event: bool,
     requirements: Vec<Requirement>,
     comparisons: Vec<(*const Filter, usize)>,
     record_kind_context: Option<(&'a Context, Vec<&'a DecodedPack<'a>>, &'a mut Grounding)>,
@@ -1601,13 +1617,15 @@ fn requirements<'a>(
     query: &'a str,
     target: Option<String>,
     context: &'a Context,
+    ignore_event: bool,
     packs: &[&'a DecodedPack<'a>],
     grounding: &'a mut Grounding,
 ) -> (Vec<Requirement>, Vec<(*const Filter, usize)>) {
     let mut out = GroundingScan {
         projection_names: crate::catalog::ProjectionNames::new(p),
         strict_query: context.require_observed.then_some(query),
-        literal_equalities: context.require_observed && !query.contains('?'),
+        literal_equalities: context.require_observed && !takes_parameters(query),
+        ignore_event,
         requirements: Vec::new(),
         comparisons: Vec::new(),
         record_kind_context: (!packs.is_empty()).then(|| (context, packs.to_vec(), grounding)),
@@ -1854,6 +1872,7 @@ fn correlation_inputs(
         projection_names: crate::catalog::ProjectionNames::new(pipeline),
         strict_query: out.strict_query,
         literal_equalities: out.literal_equalities,
+        ignore_event: out.ignore_event,
         requirements: Vec::new(),
         comparisons: Vec::new(),
         record_kind_context: None,
@@ -1910,7 +1929,7 @@ fn correlation_inputs(
         if pending.is_empty() {
             return None;
         }
-        state = merge_branches(&state, pending);
+        state = merge_branches(&state, pending, out.ignore_event);
         start = index + 1;
     }
     Some(scan_pipeline(
@@ -2194,7 +2213,7 @@ fn scan_call(c: &Call, state: &Flow, out: &mut GroundingScan<'_>, negated: bool)
                 sources.push(source);
             }
         }
-        let mut source = merge_branches(&Flow::default(), sources);
+        let mut source = merge_branches(&Flow::default(), sources, out.ignore_event);
         source.target = state.target.clone();
         source.tables = state.tables.clone();
         for missing in requested.difference(&provided) {
@@ -2501,15 +2520,14 @@ fn scan_filter(filter: &Filter, state: &Flow, out: &mut GroundingScan<'_>, negat
         _ => {}
     }
 }
-fn merge_branches(incoming: &Flow, branches: Vec<Flow>) -> Flow {
+fn merge_branches(incoming: &Flow, branches: Vec<Flow>, ignore_event: bool) -> Flow {
     let mut merged = incoming.clone();
     if let Some(first) = branches.first() {
+        merged.event_families = first.event_families.clone();
         if branches
             .iter()
-            .all(|branch| branch.event_families == first.event_families)
+            .any(|branch| branch.event_families != first.event_families)
         {
-            merged.event_families = first.event_families.clone();
-        } else if !incoming.event_families.is_empty() {
             Rc::make_mut(&mut merged.event_families).retain(|constraint| {
                 branches
                     .iter()
@@ -2530,15 +2548,23 @@ fn merge_branches(incoming: &Flow, branches: Vec<Flow>) -> Flow {
         } else {
             None
         };
-        merged.scope = if branches.iter().all(|b| b.scope == first.scope) {
+        let same_event = branches.iter().all(|b| b.scope.event == first.scope.event);
+        let same_scope = (same_event || ignore_event)
+            && branches
+                .iter()
+                .all(|b| b.scope.repo == first.scope.repo && b.scope.type_ == first.scope.type_);
+        merged.scope = if same_scope {
             first.scope.clone()
         } else {
             Scope::default()
         };
-        merged.uncertain_source = branches.iter().any(|b| b.uncertain_source)
+        if !same_event {
+            merged.scope.event = None;
+        }
+        merged.uncertain_source = !same_scope
             || branches
                 .iter()
-                .any(|b| b.scope != first.scope || b.field_target != first.field_target);
+                .any(|b| b.uncertain_source || b.field_target != first.field_target);
         merged.relaxed_type = branches.iter().any(|b| b.relaxed_type);
         merged.relaxed_event = branches.iter().any(|b| b.relaxed_event);
         for branch in &branches {
@@ -2626,25 +2652,24 @@ fn branches_available(branches: &[Flow]) -> Option<BTreeSet<String>> {
     }
     Some(fields)
 }
-fn mentions_source(filter: &Filter) -> bool {
-    match filter {
-        Filter::Compare { field, .. } => {
-            matches!(field.as_str(), "#repo" | "#type" | "#event_simpleName")
-        }
-        Filter::And(xs) | Filter::Or(xs) => xs.iter().any(mentions_source),
-        Filter::Not(x) => mentions_source(x),
-        _ => false,
-    }
+// `ignore_event`: an ordinary map comparison. An event filter only narrows the
+// sources that #repo and #type name, so it cannot make them uncertain.
+fn mentions_source(filter: &Filter, ignore_event: bool) -> bool {
+    mentions_field(filter, "#repo")
+        || mentions_field(filter, "#type")
+        || !ignore_event && mentions_field(filter, "#event_simpleName")
 }
-fn positive_discriminators(filter: &Filter) -> bool {
+fn positive_discriminators(filter: &Filter, ignore_event: bool) -> bool {
     match filter {
-        Filter::Compare { field, op, value } if mentions_source(filter) => {
+        _ if !mentions_source(filter, ignore_event) => true,
+        Filter::Compare { field, op, value } => {
             field != "#repo"
                 && matches!(value, Pattern::Text(text) if op == "=" && (text == "*" || !text.contains('*')))
         }
-        Filter::And(xs) | Filter::Or(xs) => xs.iter().all(positive_discriminators),
-        Filter::Not(_) => !mentions_source(filter),
-        _ => true,
+        Filter::And(xs) | Filter::Or(xs) => {
+            xs.iter().all(|x| positive_discriminators(x, ignore_event))
+        }
+        _ => false,
     }
 }
 fn mentions_field(filter: &Filter, selected: &str) -> bool {
@@ -2670,24 +2695,22 @@ enum SourceAnchor {
     Unresolved,
     Repository,
 }
-fn unresolved_selector(filter: &Filter, anchor: SourceAnchor) -> bool {
+fn unresolved_selector(filter: &Filter, anchor: SourceAnchor, ignore_event: bool) -> bool {
+    let anchored =
+        || anchor == SourceAnchor::Repository && positive_discriminators(filter, ignore_event);
     match filter {
-        Filter::Compare { field, op, value }
-            if matches!(field.as_str(), "#repo" | "#type" | "#event_simpleName") =>
-        {
-            !matches!(value, Pattern::Text(text) if op == "=" && !text.contains('*'))
-                && !(anchor == SourceAnchor::Repository && positive_discriminators(filter))
+        _ if !mentions_source(filter, ignore_event) => false,
+        Filter::Compare { op, value, .. } => {
+            !matches!(value, Pattern::Text(text) if op == "=" && !text.contains('*')) && !anchored()
         }
-        Filter::And(xs) => xs.iter().any(|x| unresolved_selector(x, anchor)),
-        Filter::Or(_) => {
-            mentions_source(filter)
-                && !(anchor == SourceAnchor::Repository && positive_discriminators(filter))
-        }
-        Filter::Not(_) => mentions_source(filter),
-        _ => false,
+        Filter::And(xs) => xs
+            .iter()
+            .any(|x| unresolved_selector(x, anchor, ignore_event)),
+        Filter::Or(_) => !anchored(),
+        _ => true,
     }
 }
-fn constrain(state: &mut Flow, steps: &[Step]) {
+fn constrain(state: &mut Flow, steps: &[Step], ignore_event: bool) {
     let mut found: [BTreeSet<String>; 3] = Default::default();
     let mut filters = Vec::new();
     let semantic_steps: Vec<_> = steps.iter().map(Step::semantic).collect();
@@ -2704,10 +2727,10 @@ fn constrain(state: &mut Flow, steps: &[Step]) {
             _ => break,
         }
     }
-    for (slot, mut values) in [
-        &mut state.scope.repo,
-        &mut state.scope.type_,
-        &mut state.scope.event,
+    for ((slot, ignored), mut values) in [
+        (&mut state.scope.repo, false),
+        (&mut state.scope.type_, false),
+        (&mut state.scope.event, ignore_event),
     ]
     .into_iter()
     .zip(found)
@@ -2719,7 +2742,7 @@ fn constrain(state: &mut Flow, steps: &[Step]) {
             *slot = values.into_iter().next();
         } else if values.len() > 1 {
             *slot = None;
-            state.uncertain_source = true;
+            state.uncertain_source |= !ignored;
         }
     }
     let anchor = if state.origin == Origin::Deployment
@@ -2731,7 +2754,7 @@ fn constrain(state: &mut Flow, steps: &[Step]) {
         SourceAnchor::Unresolved
     };
     for filter in filters {
-        let unresolved = unresolved_selector(filter, anchor);
+        let unresolved = unresolved_selector(filter, anchor, ignore_event);
         // Relaxing an event family does not relax a source's type namespace.
         // Keep each restriction so one discriminator cannot broaden the other.
         state.relaxed_type |= !unresolved && relaxed_selector(filter, "#type");
@@ -2754,15 +2777,21 @@ fn check_record_kinds(p: &Pipeline, state: &Flow, out: &mut GroundingScan<'_>, n
 
 fn event_membership(call: &Call, query: &str) -> Option<FamilyConstraint> {
     let resolved = crate::catalog::resolve(call)?;
-    if resolved.function.name != "in"
-        || !resolved.diagnostics.is_empty()
-        || !matches!(resolved.arguments.get("field"), Some(Value::String(f) | Value::Word(f)) if f == "#event_simpleName")
+    let mut tested = BTreeSet::new();
+    crate::assess::call_filter_fields(call, &mut tested);
+    if !resolved.diagnostics.is_empty()
+        || resolved.function.resolved_effect(&resolved.arguments) != crate::catalog::Effect::Filter
+        || !tested.contains("#event_simpleName")
     {
         return None;
     }
+    if resolved.function.name != "in" {
+        // Patterns, lookups and tests on the event prove no name.
+        return Some(FamilyConstraint::UnprovenMembership);
+    }
     let literal = || {
         let text = query.get(call.start..call.end)?;
-        if text.is_empty() || text.contains('?') {
+        if text.is_empty() || takes_parameters(text) {
             return None;
         }
         let ignore_case = match resolved.arguments.get("ignoreCase") {
@@ -2784,7 +2813,11 @@ fn event_membership(call: &Call, query: &str) -> Option<FamilyConstraint> {
                 _ => None,
             })
             .collect::<Option<BTreeSet<_>>>()?;
-        (!names.is_empty()).then_some(FamilyConstraint::Literal { names, ignore_case })
+        (!names.is_empty()).then_some(FamilyConstraint::Literal {
+            names,
+            ignore_case,
+            negated: false,
+        })
     };
     Some(literal().unwrap_or(FamilyConstraint::UnprovenMembership))
 }
@@ -2796,27 +2829,57 @@ fn collect_event_filter(filter: &Filter, query: &str, literal_equalities: bool, 
                 collect_event_filter(filter, query, literal_equalities, state);
             }
         }
-        Filter::Call(call) => {
-            if let Some(constraint) = event_membership(call, query) {
+        // A parameter can name another event than its default.
+        Filter::Compare { .. } if !literal_equalities => {}
+        _ => {
+            if let Some(constraint) = event_constraint(filter, query, false) {
                 Rc::make_mut(&mut state.event_families).push(constraint);
             }
         }
-        Filter::Compare {
-            field,
-            op,
-            value: Pattern::Text(name),
-        } if literal_equalities
-            && field == "#event_simpleName"
-            && op == "="
-            && !name.contains('*') =>
-        {
-            Rc::make_mut(&mut state.event_families).push(FamilyConstraint::Literal {
-                names: BTreeSet::from([name.clone()]),
-                ignore_case: false,
-            });
-        }
-        _ => {}
     }
+}
+
+// What a filter says about the event, or nothing when rows of every event can pass it.
+fn event_constraint(filter: &Filter, query: &str, negated: bool) -> Option<FamilyConstraint> {
+    match filter {
+        Filter::Compare { field, op, value } if field == "#event_simpleName" => match value {
+            Pattern::Text(name) if name == "*" && op == "=" && !negated => None,
+            Pattern::Text(name) if matches!(op.as_str(), "=" | "!=") && !name.contains('*') => {
+                Some(FamilyConstraint::Literal {
+                    names: BTreeSet::from([name.clone()]),
+                    ignore_case: false,
+                    negated: negated != (op == "!="),
+                })
+            }
+            _ => Some(FamilyConstraint::UnprovenMembership),
+        },
+        Filter::Call(call) => {
+            let mut constraint = event_membership(call, query)?;
+            if let FamilyConstraint::Literal { negated: slot, .. } = &mut constraint {
+                *slot = negated;
+            }
+            Some(constraint)
+        }
+        Filter::Not(inner) => event_constraint(inner, query, !negated),
+        Filter::And(filters) | Filter::Or(filters) => {
+            let parts = filters.iter().map(|x| event_constraint(x, query, negated));
+            if matches!(filter, Filter::Or(_)) == negated {
+                let all: Vec<_> = parts.flatten().collect();
+                (!all.is_empty()).then_some(FamilyConstraint::All(all))
+            } else {
+                parts.collect::<Option<_>>().map(FamilyConstraint::Any)
+            }
+        }
+        _ => None,
+    }
+}
+
+// A parameter with a default, `?{name=default}`. The parser keeps only the default.
+fn takes_parameters(query: &str) -> bool {
+    query
+        .split('?')
+        .skip(1)
+        .any(|rest| rest.trim_start().starts_with('{'))
 }
 
 fn scan_subquery(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> Flow {
@@ -2861,15 +2924,18 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
             for next in &semantic_steps[index..] {
                 next_event_block += 1;
                 match next.as_ref() {
-                    Step::Filter(filter) if filter_adds_no_fields(filter) => {
+                    Step::Filter(filter) => {
                         collect_event_filter(filter, query, out.literal_equalities, &mut state);
                     }
-                    Step::Call(call) if call.name.eq_ignore_ascii_case("in") => {
+                    Step::Call(call) => {
                         if let Some(constraint) = event_membership(call, query) {
                             Rc::make_mut(&mut state.event_families).push(constraint);
                         }
                     }
-                    _ => break,
+                    _ => {}
+                }
+                if !adds_no_fields(next.as_ref()) {
+                    break;
                 }
             }
         }
@@ -2878,7 +2944,7 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                 || index == 0
                 || !matches!(&p.steps[index - 1], Step::Filter(filter) if pure_filter(filter)))
         {
-            constrain(&mut state, &p.steps[index..]);
+            constrain(&mut state, &p.steps[index..], out.ignore_event);
         }
         let removed = state.removed.clone();
         match step {
@@ -2925,7 +2991,7 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                     .iter()
                     .map(|p| scan_pipeline(p, state.clone(), out))
                     .collect();
-                state = merge_branches(&state, results);
+                state = merge_branches(&state, results, out.ignore_event);
             }
             Step::Match { field, arms } => {
                 add(&state, field, out);
@@ -2941,12 +3007,13 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                                     op: "=".into(),
                                     value: pattern.clone(),
                                 })],
+                                out.ignore_event,
                             );
                         }
                         scan_pipeline(p, branch, out)
                     })
                     .collect();
-                state = merge_branches(&state, results);
+                state = merge_branches(&state, results, out.ignore_event);
             }
             Step::Link { field, .. } => {
                 let mut linked = state.clone();
@@ -3238,7 +3305,11 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                                     summary.derived = outputs;
                                     summary.conditional.clear();
                                     summary.definite.clear();
-                                    state = merge_branches(&state, vec![state.clone(), summary]);
+                                    state = merge_branches(
+                                        &state,
+                                        vec![state.clone(), summary],
+                                        out.ignore_event,
+                                    );
                                 } else if retains {
                                     for field in outputs {
                                         write(&mut state, field, false);
@@ -3281,13 +3352,18 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
 fn adds_no_fields(step: &Step) -> bool {
     match step {
         Step::Filter(filter) => filter_adds_no_fields(filter),
-        Step::Call(call) => {
-            transparent_kind_call(call)
-                || crate::catalog::resolve(call)
-                    .is_some_and(|r| r.diagnostics.is_empty() && r.function.name == "drop")
-        }
+        Step::Call(call) => call_adds_no_fields(call) || calls_only(call, "drop"),
         _ => false,
     }
+}
+
+fn call_adds_no_fields(call: &Call) -> bool {
+    pure_filter_call(call) || calls_only(call, "test")
+}
+
+fn calls_only(call: &Call, name: &str) -> bool {
+    crate::catalog::resolve(call)
+        .is_some_and(|r| r.diagnostics.is_empty() && r.function.name == name)
 }
 
 fn filter_adds_no_fields(filter: &Filter) -> bool {
@@ -3300,7 +3376,7 @@ fn filter_adds_no_fields(filter: &Filter) -> bool {
             language::validate::regex_captures(pattern).is_empty()
         }
         Filter::Compare { .. } | Filter::Text(_) | Filter::Bool(_) => true,
-        Filter::Call(call) => transparent_kind_call(call),
+        Filter::Call(call) => call_adds_no_fields(call),
         Filter::And(filters) | Filter::Or(filters) => filters.iter().all(filter_adds_no_fields),
         Filter::Not(filter) => filter_adds_no_fields(filter),
     }
@@ -3408,21 +3484,15 @@ pub(crate) fn pure_filter_call(call: &Call) -> bool {
     }) && !call_assigns_fields(call)
 }
 
-fn transparent_kind_call(call: &Call) -> bool {
-    crate::catalog::resolve(call).is_some_and(|resolved| {
-        matches!(resolved.function.name, "in" | "regex" | "wildcard") && !call_assigns_fields(call)
-    })
-}
-
 fn transparent_kind_filter(filter: &Filter) -> bool {
     match filter {
         Filter::Compare { .. } => !language::validate::positive_regexes(filter)
             .iter()
             .any(|pattern| !language::validate::regex_captures(pattern).is_empty()),
-        Filter::Call(call) => transparent_kind_call(call),
+        Filter::Call(call) => call_adds_no_fields(call),
         Filter::And(filters) | Filter::Or(filters) => filters.iter().all(transparent_kind_filter),
         Filter::Not(filter) => transparent_kind_filter(filter),
-        _ => false,
+        Filter::Text(_) | Filter::Bool(_) => filter_adds_no_fields(filter),
     }
 }
 
@@ -3440,7 +3510,7 @@ fn leading_kind_filter(pipeline: &Pipeline, field: &str) -> bool {
                 }
             }
             Step::Call(call) => {
-                if !transparent_kind_call(call) {
+                if !call_adds_no_fields(call) {
                     return false;
                 }
                 if positive_kind_call(call, field).is_some() {
@@ -3479,7 +3549,7 @@ fn uses_record_kind(pipeline: &Pipeline, field: &str, scope: &Scope) -> bool {
                 {
                     return true;
                 }
-                if !transparent_kind_call(call) {
+                if !call_adds_no_fields(call) {
                     return false;
                 }
                 if positive_kind_call(call, field).is_some() {
@@ -3519,11 +3589,16 @@ fn record_kind_gaps(
     nested: bool,
 ) {
     let mut state = Flow::default();
+    let mut with_event = Flow::default();
     let semantic_steps: Vec<_> = pipeline.steps.iter().map(Step::semantic).collect();
     for (index, step) in semantic_steps.iter().enumerate() {
         let step = step.as_ref();
         match step {
-            Step::Filter(_) => constrain(&mut state, &pipeline.steps[index..]),
+            Step::Filter(_) => {
+                let steps = &pipeline.steps[index..];
+                constrain(&mut state, steps, !context.require_observed);
+                constrain(&mut with_event, steps, false);
+            }
             Step::Call(call)
                 if crate::catalog::resolve(call).is_some_and(|resolved| {
                     resolved.function.resolved_effect(&resolved.arguments)
@@ -3566,7 +3641,11 @@ fn record_kind_gaps(
         }
     }
     for (field, (values, ids, truncated)) in kinds {
-        if (!truncated && values.len() < 2) || uses_record_kind(pipeline, &field, &state.scope) {
+        if (!truncated && values.len() < 2)
+            || uses_record_kind(pipeline, &field, &state.scope)
+            // A negated or pattern filter already chooses among the events.
+            || field == "#event_simpleName" && with_event.uncertain_source
+        {
             continue;
         }
         let visible = values.into_iter().collect::<Vec<_>>().join(", ");
@@ -3750,6 +3829,7 @@ fn ground(
         })
         .collect();
     let mut query_observed = false;
+    let own_query = (!takes_parameters(query)).then(|| crate::sha256_hex(query.as_bytes()));
     let (reads, comparisons) = {
         let kind_decoded: Vec<&DecodedPack<'_>> =
             kind_indices.iter().map(|&idx| &decoded[idx]).collect();
@@ -3758,6 +3838,7 @@ fn ground(
             query,
             primary_target.clone(),
             context,
+            !context.require_observed && !decoded.is_empty(),
             &kind_decoded,
             &mut g,
         )
@@ -4100,6 +4181,27 @@ fn ground(
             }
         }
 
+        let unmeasured = || {
+            let mut text = String::from("query-supplied; not measured in selected pack");
+            if context.require_observed
+                && !r.array
+                && evidence.is_some_and(|evidence| {
+                    let source = crate::discovery::source_id(&r.scope);
+                    evidence
+                        .query_observations
+                        .iter()
+                        .chain(evidence.captured_observations)
+                        .filter(|saved| {
+                            saved.source_id == source
+                                && !r.event_family_allows(saved.event_family.as_deref(), true)
+                        })
+                        .any(|saved| saved.fields.iter().any(|f| f.field == r.field))
+                })
+            {
+                text.push_str("; a saved result has this field, but not for an event this query is sure to include. Name the events with = or in(), then save a result with this field from a query for one of them: #event_simpleName=NAME");
+            }
+            text
+        };
         let mut winning_namespace = None;
         let mut observation_error = None;
         if evidence.is_some() || !lenient && r.array {
@@ -4108,6 +4210,7 @@ fn ground(
                 &evidence_packs,
                 evidence,
                 context,
+                own_query.as_deref(),
                 &mut winning_namespace,
             ) {
                 Ok(Some(basis)) => {
@@ -4429,7 +4532,7 @@ fn ground(
                 basis = if active_has_winner {
                     "The selected pack measures this field at a different scope. See the field record at the query's scope in the inventory's active pack.".into()
                 } else {
-                    "query-supplied; not measured in selected pack".into()
+                    unmeasured()
                 };
             }
             record(basis);
@@ -4444,7 +4547,7 @@ fn ground(
             record(if matches.len() > 1 {
                 ambiguity.unwrap_or_else(|| AMBIGUOUS_FIELD.into())
             } else {
-                "query-supplied; not measured in selected pack".into()
+                unmeasured()
             });
             if context.require_observed {
                 g.missing.push(key);
@@ -6125,6 +6228,7 @@ fn query_observation_basis<'a>(
     packs: &[&'a DecodedPack<'_>],
     evidence: Option<GroundingEvidence<'_>>,
     context: &Context,
+    own_query: Option<&str>,
     winning_namespace: &mut Option<FieldNamespace<'a>>,
 ) -> Result<Option<String>, String> {
     let strict = context.require_observed;
@@ -6319,7 +6423,10 @@ fn query_observation_basis<'a>(
         .chain(evidence.captured_observations)
         .filter(|observation| {
             observation.source_id == source_id
-                && (!strict || r.event_family_allows(observation.event_family.as_deref(), true))
+                && (!strict
+                    || r.event_family_allows(observation.event_family.as_deref(), true)
+                    // The rows of this very query passed its event filters.
+                    || own_query == Some(observation.query_sha256.as_str()))
                 && r.target
                     .as_ref()
                     .is_some_and(|target| target == &observation.environment.view)

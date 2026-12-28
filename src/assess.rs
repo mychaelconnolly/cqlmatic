@@ -2009,7 +2009,8 @@ fn filter_fields(filter: &Filter, fields: &mut BTreeSet<String>) {
     }
 }
 
-fn call_filter_fields(call: &Call, fields: &mut BTreeSet<String>) {
+/// The fields a call tests in the current rows, not those a nested query reads.
+pub(crate) fn call_filter_fields(call: &Call, fields: &mut BTreeSet<String>) {
     if let Some(resolved) = catalog::resolve(call) {
         for (name, value) in resolved.ordered {
             match resolved.function.argument_role(&name) {
