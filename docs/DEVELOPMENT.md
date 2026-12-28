@@ -24,6 +24,8 @@ The optional npm launcher uses Node.js 22+ built-ins and has no npm dependencies
 
 `CQLMATIC_CARGO_HOME` overrides the wrapper's project-local Cargo cache; ordinary Cargo settings such as `CARGO_TARGET_DIR` can place build artifacts elsewhere. This does not change the pinned compiler requirement.
 
+The Ubuntu upgrade workflow runs on pushes to `main`, manual dispatches and pull requests that change upgrade-test inputs. After `./dev fetch --locked`, run `python3 tools/upgrade_tests.py` on Linux x86_64 or Apple silicon macOS to use checksummed release assets and list cases that need separately supplied fixtures.
+
 ## Native Windows
 
 Use PowerShell from the repository root; `./dev` requires a POSIX shell. Keep checkout line endings as LF so schema drift tests compare the checked-in bytes. `.gitattributes` sets LF for text files; Windows CI also disables Git's automatic CRLF conversion before checkout and runs the following commands with a project-local Cargo cache:
