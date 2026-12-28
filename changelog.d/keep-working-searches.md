@@ -1,0 +1,7 @@
+- Accept text that holds a `|`: wildcards such as `"*|login|*"`, piped commands such as `CommandLine="*curl*|*bash*"`, flags such as `tcp_flags="SYN|ACK"`, and keys that the query joins with `format()` or `collect()`.
+- Accept substrings that end in a literal star, such as `s3:*`, and paths to dot folders, such as `C:\Users\alex\.ssh`.
+- Give an unused function result as information when the search still shows it.
+- Accept event fields such as `_path` and `_HOSTNAME` after a function that writes its result to a default name.
+- Accept `setField(target=key, value=value)`, where a field of the events holds the name to write.
+- Show a replacement for alternatives such as `"admin*|svc*"` that matches the same text, also for `like`, `text:contains()`, `text:startsWith()` and `text:endsWith()`.
+- Keep the checks for impossible texts and formatted numbers on group keys, `table()` columns and `selectLast()` fields.

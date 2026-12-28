@@ -161,6 +161,172 @@ fn regex_intent_takes_priority_over_impossible_day_name_text() {
 }
 
 #[test]
+fn alternatives_keep_their_stars_and_their_place() {
+    for (original, fixed) in [
+        (r#"label="owl*|newt*""#, "label=/^(?:owl.*|newt.*)$/"),
+        (r#"label="*owl*|*newt*""#, "label=/owl|newt/"),
+        (r#""*owl*|*newt*""#, "/owl|newt/"),
+        (r#"label like "owl|newt""#, "label=/owl|newt/"),
+        (r#"label like "owl*|newt*""#, "label=/owl.*|newt.*/"),
+        (
+            r#"text:contains(label, substring="owl|newt")"#,
+            "label=/owl|newt/",
+        ),
+        (
+            r#"text:startsWith(label, substring="owl|newt")"#,
+            "label=/^(?:owl|newt)/",
+        ),
+        (
+            r#"text:endsWith(label, substring="owl|newt")"#,
+            "label=/(?:owl|newt)$/",
+        ),
+    ] {
+        warns(original, "CQL_PATTERN_AS_TEXT", &format!("write {fixed}."));
+        ready(fixed);
+    }
+}
+
+#[test]
+fn a_pipe_in_a_command_or_in_flags_is_information() {
+    for query in [
+        r#"CommandLine="*curl*|*bash*""#,
+        r#"CommandLine!="*curl*|*bash*""#,
+        r#"process.command_line like "*curl*|*sh*""#,
+        r#"in(cmdline, values=["*curl*|*bash*", "*wget*|*sh*"])"#,
+        r#"wildcard(field=ScriptBlockText, pattern="*iwr*|*iex*", ignoreCase=true)"#,
+        r#"tcpFlags="SYN|ACK""#,
+        r#"in(process.clone_flags, values=["CLONE_NEWNS|CLONE_NEWPID"])"#,
+    ] {
+        ready(query);
+        assert!(
+            check(query)
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_PATTERN_AS_TEXT"
+                    && d.severity == Severity::Info
+                    && d.message.contains("To match any one of them, write ")),
+            "{query}"
+        );
+    }
+    for (original, fixed) in [
+        (
+            r#"CommandLine="curl|bash""#,
+            "CommandLine=/^(?:curl|bash)$/",
+        ),
+        (
+            r#"in(CommandLine, values=["*curl*|*bash*", "curl|bash"])"#,
+            "CommandLine=/curl|bash/ or CommandLine=/^(?:curl|bash)$/",
+        ),
+        (
+            r#"text:contains(CommandLine, substring="*curl*|*bash*")"#,
+            "CommandLine=/curl|bash/",
+        ),
+        (r#"description="*curl*|*bash*""#, "description=/curl|bash/"),
+        // An anchor or an inline flag shows a regex, whatever the field holds.
+        (r#"tcpFlags="^SYN|ACK$""#, "tcpFlags=/^SYN|ACK$/"),
+        (
+            r#"in(tcpFlags, values=["(?i)SYN|ACK"])"#,
+            "tcpFlags=/SYN|ACK/i",
+        ),
+        (
+            r#"CommandLine=".*curl.*|.*bash.*""#,
+            "CommandLine=/.*curl.*|.*bash.*/",
+        ),
+    ] {
+        warns(original, "CQL_PATTERN_AS_TEXT", &format!("write {fixed}."));
+    }
+}
+
+#[test]
+fn pipes_that_belong_to_the_text_stay_quiet() {
+    for query in [
+        r#"line="*|owl|*""#,
+        r#""*|owl|*""#,
+        r#"in(line, values=["*|owl|*", "*|newt|*"])"#,
+        r#"groupBy(bird, function=collect(tree, separator="|")) | tree="oak|elm""#,
+        r#"bitfield:extractFlagsAsString(field=mask, flagNames=[[0, FIN], [1, SYN]], separator="|", as=set) | set="FIN|SYN""#,
+    ] {
+        ready(query);
+    }
+    let pair = r#"pair := format("%s|%s", field=[bird, tree]) | "#;
+    for rest in [
+        r#"pair!="owl|oak""#,
+        r#"pair="owl.*|oak.*""#,
+        r#"!in(pair, values=["owl|oak", "newt|elm"])"#,
+        r#"groupBy(pair, limit=max) | test(pair == "owl|oak")"#,
+        r#"key := lower(pair) | key="owl|oak""#,
+        r#"key := if(size > 1, then=pair, else="none") | key="owl|oak""#,
+        r#"coalesce([pair, bird], as=key) | key="owl|oak""#,
+        r#"default(field=pair, value="none") | pair="owl|oak""#,
+        r#"rename(pair, as=key) | key="owl|oak""#,
+        r#"rename([[pair, key], [bird, name]]) | key="owl|oak""#,
+        r#"case { pair="owl|oak" | seen := true; * }"#,
+        r#"groupBy(bird, function=[{pair="owl|oak" | count()}])"#,
+        r#"groupBy(bird, function=[count(), collect(pair)]) | pair="owl|oak""#,
+        r#"join({#type=seen | pair := concat([bird, tree])}, field=pair, include=[pair]) | pair="owl|oak""#,
+        r#"match(file="pairs.csv", field=pair, include=[pair, size]) | pair="owl|oak""#,
+        r#"regex("(?<key>.+)", field=pair) | key="owl|oak""#,
+        r#"pair=/^(?<key>.+)$/ | key="owl|oak""#,
+        r#"line := concat([pair, size]) | key := splitString(line, by=" ", index=0) | key="owl|oak""#,
+    ] {
+        ready(&format!("{pair}{rest}"));
+    }
+    for rest in [
+        r#"key=lower(bird)) | pair="owl|oak""#,
+        r#"key=lower(pair)) | key="owl|oak""#,
+        r#"key=pair) | key="owl|oak""#,
+    ] {
+        ready(&format!(
+            r#"eval(pair=format("%s|%s", field=[bird, tree]), {rest}"#
+        ));
+    }
+}
+
+#[test]
+fn a_pipe_of_the_query_counts_only_for_the_field_that_gets_it() {
+    let pair = r#"pair := format("%s|%s", field=[bird, tree]) | "#;
+    for rest in [
+        r#"bird="owl|newt""#,
+        r#"bird := lower(bird) | bird="owl|newt""#,
+        r#"bird := splitString(pair, by="\\|", index=0) | bird="owl|newt""#,
+        r#"regex("^(?<bird>[^|]+)", field=pair) | bird="owl|newt""#,
+        r#"pair=/^(?<bird>.+)\|/ | bird="owl|newt""#,
+        r#"bird := replace("\\|", with=" ", field=pair) | bird="owl|newt""#,
+        r#"parseCsv(pair, delimiter="|", columns=[bird, tree]) | bird="owl|newt""#,
+        r#"rename([[pair, key], [name, bird]]) | bird="owl|newt""#,
+        r#"groupBy(bird, function=collect(tree, separator="|")) | bird="owl|newt""#,
+        r#"groupBy(bird, function=collect(pair)) | bird="owl|newt""#,
+    ] {
+        warns(
+            &format!("{pair}{rest}"),
+            "CQL_PATTERN_AS_TEXT",
+            "bird=/^(?:owl|newt)$/",
+        );
+    }
+    warns(
+        &format!(r#"{pair}pair := lower(bird) | pair="owl|newt""#),
+        "CQL_PATTERN_AS_TEXT",
+        "pair=/^(?:owl|newt)$/",
+    );
+    // Each assignment of eval() has its own text.
+    warns(
+        r#"eval(pair=format("%s|%s", field=[bird, tree]), key=lower(bird)) | key="owl|newt""#,
+        "CQL_PATTERN_AS_TEXT",
+        "key=/^(?:owl|newt)$/",
+    );
+    // An anchor or an inline flag shows a regex, whoever wrote the pipe.
+    for (rest, form) in [
+        (r#"pair="^owl|newt$""#, "pair=/^owl|newt$/"),
+        (r#"pair="(?i)owl|newt""#, "pair=/owl|newt/i"),
+        (r#"pair=".*owl|newt.*""#, "pair=/.*owl|newt.*/"),
+        (r#"in(pair, values=["^owl|newt$"])"#, "pair=/^owl|newt$/"),
+        (r#"test(pair == "^owl|newt$")"#, "pair=/^owl|newt$/"),
+    ] {
+        warns(&format!("{pair}{rest}"), "CQL_PATTERN_AS_TEXT", form);
+    }
+}
+
+#[test]
 fn globs_paths_and_other_argument_roles_stay_quiet() {
     for glob in [
         "10.*",
@@ -172,6 +338,8 @@ fn globs_paths_and_other_argument_roles_stay_quiet() {
         "admin$",
         r"*\.ssh*",
         r"C:\Users\*",
+        r"C:\Users\alex\.ssh",
+        r"*\alex\.aws*",
         "^",
         "|",
         "owl | newt",
@@ -241,8 +409,29 @@ fn exact_substring_functions_explain_stars() {
         "CQL_EXPRESSION_WILDCARD",
         r#"wildcard(field=label, pattern="*a*b")"#,
     );
+    warns(
+        r#"text:contains(label, substring="* -enc *")"#,
+        "CQL_EXPRESSION_WILDCARD",
+        r#"substring=" -enc ""#,
+    );
     ready(r#"text:contains(label, substring="*")"#);
     ready(r#"test(label == "*owl*")"#);
+    for query in [
+        r#"text:contains(label, substring="s3:*")"#,
+        r#"text:endsWith(label, substring=":*")"#,
+        r#"text:contains(label, substring="select *")"#,
+        r#"text:contains(label, substring="rm -rf /*")"#,
+        r#"text:contains(label, substring="*/5 * * * *")"#,
+    ] {
+        ready(query);
+        assert!(
+            check(query)
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_EXPRESSION_WILDCARD" && d.severity == Severity::Info),
+            "{query}"
+        );
+    }
 }
 
 #[test]

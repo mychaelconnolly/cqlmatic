@@ -99,10 +99,99 @@ pub(super) struct Outputs {
     unknown_writes: usize,
     default: Option<(&'static str, String)>,
     raw_json: Option<Vec<serde_json::Map<String, serde_json::Value>>>,
+    /// Fields whose text can hold a `|` that the query itself put there.
+    pipes: BTreeSet<String>,
+    writes_pipe: bool,
     literal_kv_keys: Option<BTreeSet<String>>,
 }
 
+/// Whether this pattern names a `|` of the text, as in `[^|]+` or `\|`. A bare `|` separates alternatives.
+fn names_pipe(pattern: &str) -> bool {
+    let (mut escaped, mut class) = (false, false);
+    for c in pattern.chars() {
+        match c {
+            '|' if escaped || class => return true,
+            '[' if !escaped => class = true,
+            ']' if !escaped => class = false,
+            _ => {}
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    false
+}
+
+/// This aggregate and the ones that it runs, such as collect() in
+/// `groupBy(host, function=[count(), collect(user)])`.
+fn aggregates(call: &Call) -> Vec<&Call> {
+    let mut found = vec![call];
+    let inner = catalog::resolve(call).and_then(|call| call.arguments.get("function").copied());
+    for value in inner.into_iter().flat_map(|value| value.items()) {
+        match value {
+            Value::Call(call) => found.extend(aggregates(call)),
+            Value::Query { pipeline, .. } => {
+                if let Some(Step::Call(call)) = pipeline.steps.last() {
+                    found.extend(aggregates(call));
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
 impl Outputs {
+    pub(super) fn may_hold_pipe(&self, name: &str) -> bool {
+        self.pipes.contains(name)
+    }
+
+    /// Whether the text of this value can hold a `|` that the query itself put there.
+    fn gives_pipe(&self, value: &Value) -> bool {
+        match value {
+            Value::String(text) => text.contains('|'),
+            Value::Word(name) => self.pipes.contains(name),
+            Value::Array(items) => items.iter().any(|item| self.gives_pipe(item)),
+            Value::Call(call) => {
+                catalog::resolve(call).is_some_and(|resolved| self.call_gives_pipe(&resolved))
+            }
+            _ => false,
+        }
+    }
+
+    /// The listed arguments end up in the result.
+    fn call_gives_pipe(&self, call: &catalog::ResolvedCall) -> bool {
+        // A pattern that names the pipe replaces it or cuts the text there.
+        let cuts = ["regex", "by"].iter().any(|name| {
+            let pattern = call.arguments.get(*name).and_then(|value| value.text());
+            pattern.is_some_and(names_pipe)
+        });
+        call.arguments.iter().any(|(argument, value)| {
+            match (call.function.name, argument.as_str()) {
+                ("format" | "formatTime", "format")
+                | ("replace", "with")
+                | (
+                    "collect" | "concatArray" | "series" | "bitfield:extractFlagsAsString",
+                    "separator",
+                )
+                | ("concatArray", "prefix" | "suffix")
+                | ("default" | "setField", "value")
+                | ("if", "then" | "else")
+                | ("coalesce", "expressions")
+                | ("text:substring" | "text:trim", "string") => self.gives_pipe(value),
+                (
+                    "format" | "concat" | "concatArray" | "lower" | "upper" | "replace" | "regex"
+                    | "splitString",
+                    "field",
+                ) => {
+                    !cuts
+                        && catalog::fields(value)
+                            .iter()
+                            .any(|name| self.pipes.contains(name))
+                }
+                _ => false,
+            }
+        })
+    }
+
     pub(super) fn merge(&mut self, other: &Self) {
         self.facts.retain(|field, fact| {
             let other = other.facts.get(field);
@@ -129,6 +218,7 @@ impl Outputs {
         });
         self.written.extend(other.written.iter().cloned());
         self.read_inputs.extend(other.read_inputs.iter().cloned());
+        self.pipes.extend(other.pipes.iter().cloned());
         self.unknown |= other.unknown;
         self.unknown_writes = self.unknown_writes.max(other.unknown_writes);
         if self.default != other.default {
@@ -183,7 +273,21 @@ impl Outputs {
         if let Some(fact) = fact {
             self.facts.insert(field.clone(), fact);
         }
+        if self.writes_pipe {
+            self.pipes.insert(field.clone());
+        } else {
+            self.pipes.remove(&field);
+        }
         self.written.insert(field);
+    }
+
+    /// A column from a table can hold the same text as the field that it replaces.
+    fn import(&mut self, name: String) {
+        let piped = self.pipes.contains(&name);
+        self.write(name.clone(), None);
+        if piped {
+            self.pipes.insert(name);
+        }
     }
 
     fn invalidate(&mut self, written: &str) {
@@ -224,7 +328,7 @@ impl Outputs {
         match lookup {
             Some(outputs) => {
                 for name in outputs {
-                    self.write(name.clone(), None);
+                    self.import(name.clone());
                 }
             }
             None => self.opaque(""),
@@ -253,11 +357,13 @@ impl Outputs {
             // Branches are recorded in their own pipeline and merged by the checker.
             Step::Case(_) | Step::Match { .. } | Step::Link { .. } => {}
         }
+        self.writes_pipe = false;
         self.facts.retain(|name, _| !absent(name));
         self.read_inputs.retain(|name| !absent(name));
     }
 
     pub(super) fn assign(&mut self, name: &str, value: &Value) {
+        self.writes_pipe = self.gives_pipe(value);
         let mut fact = self.value_fact(value);
         if let Some(Output::Truth(truth)) = &mut fact
             && matches!(value, Value::Binary { op, .. } if advice::comparison_operator(op))
@@ -359,6 +465,7 @@ impl Outputs {
                 Some(fact @ (Output::Number { .. } | Output::FixedText(_))) => Some(fact.clone()),
                 _ => None,
             };
+            self.writes_pipe = self.pipes.remove(old);
             self.invalidate(old);
             self.write(new.into(), fact);
         }
@@ -413,6 +520,8 @@ impl Outputs {
                 truth.only_true = true;
             }
             for pattern in positive_regexes(filter) {
+                self.writes_pipe = !names_pipe(pattern)
+                    && matches!(filter, Filter::Compare { field, .. } if self.pipes.contains(field));
                 for name in regex_captures(pattern) {
                     self.write(name, None);
                 }
@@ -441,6 +550,7 @@ impl Outputs {
             // The checker records its assignments in argument order.
             return;
         }
+        self.writes_pipe = self.call_gives_pipe(&resolved);
         if spec.name == "test"
             && let Some(Value::Word(input)) = args.get("expression")
             && let Some(Output::Truth(truth)) = self.facts.get_mut(input)
@@ -503,12 +613,24 @@ impl Outputs {
             Effect::Aggregate => {
                 self.default = None;
                 self.raw_json = None;
-                if let Some((fields, true)) = catalog::aggregate_outputs(call) {
-                    for name in fields {
-                        self.write(name, None);
+                match catalog::aggregate_outputs(call) {
+                    Some((fields, true)) => {
+                        for name in fields {
+                            self.write(name, None);
+                        }
                     }
-                } else {
-                    self.facts.clear();
+                    _ => {
+                        let kept = passed_on(call);
+                        self.facts.retain(|name, _| kept.contains(name));
+                    }
+                }
+                // Group keys keep their text. Each function inside writes its own.
+                for inner in aggregates(call) {
+                    if catalog::resolve(inner).is_some_and(|inner| self.call_gives_pipe(&inner))
+                        && let Some((fields, _)) = catalog::aggregate_outputs(inner)
+                    {
+                        self.pipes.extend(fields);
+                    }
                 }
             }
             _ => {}
@@ -529,7 +651,7 @@ impl Outputs {
                 self.opaque("");
             } else {
                 for name in catalog::fields(columns) {
-                    self.write(name, None);
+                    self.import(name);
                 }
             }
         }
@@ -578,9 +700,13 @@ impl Outputs {
             self.literal_kv_keys = literal_keys;
         }
         let fact = self.call_fact(&resolved);
+        let gives_pipe = self.writes_pipe;
         for name in &writes.fields {
+            // default() leaves a value that is there.
+            self.writes_pipe = gives_pipe || spec.name == "default" && self.pipes.contains(name);
             self.write(name.clone(), None);
         }
+        self.writes_pipe = gives_pipe;
         if let Some((name, fact)) = split_distance {
             self.write(name, Some(fact));
         }
@@ -599,6 +725,20 @@ impl Outputs {
             }
         } else if let (Some(name), Some(fact)) = (output.as_ref(), fact) {
             self.write(name.clone(), Some(fact));
+        }
+        // The numbers that the functions inside an aggregate write reach its rows too.
+        for inner in aggregates(call).into_iter().skip(1) {
+            if let Some(resolved) = catalog::resolve(inner)
+                && matches!(self.call_fact(&resolved), Some(Output::Number { .. }))
+                && let Some((names, _)) = catalog::aggregate_outputs(inner)
+            {
+                for name in names {
+                    let fact = Output::Number {
+                        epoch_seconds: false,
+                    };
+                    self.write(name, Some(fact));
+                }
+            }
         }
         if spec.name == "regex"
             && spec.resolved_effect(args) == Effect::Filter
@@ -672,7 +812,8 @@ impl Outputs {
         })
     }
 
-    pub(super) fn missing_default(&self, name: &str, aggregated: bool) -> Option<String> {
+    /// The message for a read of `name`, and whether the name can only be a wrong guess.
+    pub(super) fn missing_default(&self, name: &str, aggregated: bool) -> Option<(String, bool)> {
         let (function, output) = self.default.as_ref()?;
         if aggregated && *function != "neighbor"
             || name == output
@@ -696,10 +837,20 @@ impl Outputs {
                 return None;
             }
         }
-        let output = field(output);
-        Some(format!(
-            "No step writes {name}. {function}() writes {output} by default. Read {output} here."
-        ))
+        let shown = field(output);
+        Some(
+            if output.starts_with('_') && !guesses_output(name, output) {
+                let message = format!(
+                    "No step writes {name}, so this reads a field of the events. {function}() writes {shown} by default."
+                );
+                (message, false)
+            } else {
+                let message = format!(
+                    "No step writes {name}. {function}() writes {shown} by default. Read {shown} here."
+                );
+                (message, true)
+            },
+        )
     }
 
     fn may_write(&self, name: &str) -> bool {
@@ -738,6 +889,31 @@ impl Outputs {
                     .is_some_and(|part| part.starts_with(['.', '[']))
         })
     }
+}
+
+/// Whether a name resembles the default output or names a function, as `_decoded` and `_count` do.
+/// Events can hold names such as `_path` and `_HOSTNAME`.
+fn guesses_output(name: &str, output: &str) -> bool {
+    let plain = name.trim_start_matches('_');
+    if plain.len() < 3 || !plain.contains(|c: char| c.is_ascii_lowercase()) {
+        return false;
+    }
+    let plain = plain.to_ascii_lowercase();
+    let output = output.trim_start_matches('_').to_ascii_lowercase();
+    output.contains(&plain)
+        || plain.contains(&output)
+        || (0..plain.len()).any(|at| {
+            plain
+                .get(at..at + 5)
+                .is_some_and(|part| output.contains(part))
+        })
+        || catalog::FUNCTIONS.iter().any(|function| {
+            function
+                .name
+                .rsplit(':')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&plain))
+        })
 }
 
 fn literal_fact(text: &str) -> Option<Output> {
@@ -1019,7 +1195,35 @@ impl Checker<'_> {
                     && self.holds(target) != Some(true)
                     && !self.silent.may_write(target) =>
             {
-                self.emit("CQL_DYNAMIC_FIELD_TARGET", format!("A bare target reads the field's value as the output name. To write to {target}, put the name in quotes: setField(target={}, value={}).", quote(target), value("value").map_or("…".into(), Value::render)), Some(call), true);
+                let message = format!(
+                    "A bare target reads the field's value as the output name. To write to {target}, put the name in quotes: setField(target={}, value={}).",
+                    quote(target),
+                    value("value").map_or("…".into(), Value::render)
+                );
+                // Events hold names of other fields in fields such as `key` and `field_name`.
+                let holds_name = separated_field_words(target)
+                    .split_whitespace()
+                    .all(|word| {
+                        matches!(
+                            word,
+                            "attribute"
+                                | "column"
+                                | "field"
+                                | "header"
+                                | "key"
+                                | "label"
+                                | "name"
+                                | "param"
+                                | "parameter"
+                                | "property"
+                                | "tag"
+                        )
+                    });
+                if holds_name {
+                    self.info("CQL_DYNAMIC_FIELD_TARGET", message, Some(call));
+                } else {
+                    self.emit("CQL_DYNAMIC_FIELD_TARGET", message, Some(call), true);
+                }
             }
             "text:positionOf" if value("occurrence").and_then(numeric_literal) == Some(0.0) => {
                 self.emit("CQL_ARGUMENT_RANGE", "text:positionOf() writes no result for occurrence=0. The first occurrence is 1. Write occurrence=1.", Some(call), true);
@@ -1682,16 +1886,19 @@ impl<'a> UnusedOutput<'a> {
             output,
             read_input,
         } = self;
-        let discarded = matches!(
-            origin,
-            ProjectionOrigin::Projected | ProjectionOrigin::ReadPersistedAggregation
-        ) && projected.is_some_and(|columns| {
-            (read_input || !removed.contains(input) && projection_has(columns, input))
-                && (removed.contains(&output) || !projection_has(columns, &output))
-        });
-        // The existing lower() warning requires a projection that drops its output.
-        let compared_original = function != "lower" && read_input && projected.is_none();
-        if discarded || compared_original {
+        let discarded = match projected {
+            // The event still shows both fields unless a later step drops the result.
+            None => read_input && removed.contains(&output),
+            Some(columns) => {
+                matches!(
+                    origin,
+                    ProjectionOrigin::Projected | ProjectionOrigin::ReadPersistedAggregation
+                ) && (read_input || !removed.contains(input) && projection_has(columns, input))
+                    && (removed.contains(&output) || !projection_has(columns, &output))
+            }
+        };
+        let shown = function != "lower" && read_input && projected.is_none();
+        if discarded || shown {
             let input = field(input);
             let code = if function == "lower" {
                 "CQL_UNUSED_LOWER"
@@ -1708,7 +1915,11 @@ impl<'a> UnusedOutput<'a> {
                     call.render()
                 )
             };
-            checker.emit(code, message, Some(call), true);
+            if discarded {
+                checker.emit(code, message, Some(call), true);
+            } else {
+                checker.info(code, message, Some(call));
+            }
         }
     }
 }

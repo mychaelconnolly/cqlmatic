@@ -705,6 +705,7 @@ fn lowercase_advice_requires_a_use_that_depends_on_case() {
         r#"lower(h) | regex("abc", field=h) | select([aid])"#,
         r#"lower(h) | test(h == "abc") | select([aid])"#,
         r#"lower(h) | h="abc" | select([aid])"#,
+        r#"lower(h) | h="abc" | drop(_lower)"#,
         "lower(h) | sort(h, type=string, limit=max) | select([aid])",
         "lower(h) | table([h,aid], sortby=h, type=string, limit=max) | drop(h)",
         r#"lower(h) | match(file="hosts.csv", field=h, include=[label]) | select([label])"#,
