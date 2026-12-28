@@ -707,7 +707,7 @@ pub struct HostToolDiscovery {
     pub effective_config_source: Option<String>,
     pub tools: Vec<DiscoveryTool>,
 }
-pub const MCP_SIGN_IN_CID_GUIDANCE: &str = "If you sign in again, choose the CID already used by the map during consent. This keeps another customer's results out of the map.";
+pub const MCP_SIGN_IN_CID_GUIDANCE: &str = "If you sign in again, choose the CID already used by the map during consent, so that the map stays with one account. A view of a parent account can include member accounts.";
 
 /// Match the saved host report exactly; strings containing a tool name are not evidence.
 pub fn verify_discovery(

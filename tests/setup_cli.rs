@@ -960,7 +960,7 @@ fn interactive_search_recovery_and_failed_sign_in_name_the_map_cid() {
     let text = fragments.join("\n");
     for output in [failure["message"].as_str().unwrap(), &text] {
         assert!(output.contains("CID already used by the map"), "{output}");
-        assert!(output.contains("another customer's results"), "{output}");
+        assert!(output.contains("A view of a parent account can include member accounts."), "{output}");
     }
 }
 

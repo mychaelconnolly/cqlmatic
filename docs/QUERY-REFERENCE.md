@@ -88,7 +88,7 @@ Some habits from other query languages fail in CQL, or answer another question. 
 `check` judges the query as a search. Before reusing it, check the destination in the console.
 
 - **Real-time correlation rule.** Use no aggregates. If you need `groupBy`, choose another rule mode. Narrow the filters to the few events that warrant action. A rule that triggers too often can be disabled.
-- **Grouped rule.** Keep a field each for host, user and IP address so the detection can show those details. Use them as `groupBy` keys only if they belong in the grouping. Otherwise use `collect()` to keep them without splitting the count.
+- **Grouped rule.** Keep a field each for host, user and IP address so the detection can show those details. Use them as `groupBy` keys only if they belong in the grouping. Otherwise use `collect()` to keep them without splitting the count. Check the first detection: whether a list is shown depends on the rule.
 - **Scheduled search or rule.** Set the window in the schedule. For a scheduled rule, check the maximum window in the rule form. Reserve [`setTimeInterval()`](https://library.humio.com/crowdstrike-query-language/functions-settimeinterval.html) for interactive searches and dashboards. Use `start()` or `end()` for the scheduled window because `now()` follows the actual run time and [triggers a warning from 1.271.0](https://library.humio.com/release-notes/rn-1-271-0.html).
 - **Filter alert.** Use only filters and transformations. Exclude aggregates such as [`table()`](https://library.humio.com/crowdstrike-query-language/functions-table.html). Do not rename or [drop](https://library.humio.com/release-notes/rn-1-248-0.html) `@id` or `@ingesttimestamp`. Never [assign values](https://library.humio.com/release-notes/rn-1-259-0.html) to either field. If you use `select()`, include both fields.
 - **LogScale alerts and live queries.** Filter alerts and aggregate alerts exclude [`join()`](https://library.humio.com/crowdstrike-query-language/functions-join.html) and [`defineTable()`](https://library.humio.com/crowdstrike-query-language/functions-definetable.html). [`selfJoinFilter()`](https://library.humio.com/crowdstrike-query-language/functions-selfjoinfilter.html) needs two passes. Leave it out of both alert types. A live query needs `beta:repeating()` to use it.
@@ -475,9 +475,9 @@ Element pipelines cannot aggregate, replace or define an event stream. These res
 
 ### Falcon sensor data
 
-Filter by `#event_simpleName` first. For one platform, look for the indexed tag `#os.type` and check its values in your source. If the source has only `event_platform`, use the spelling you find there.
+Filter by `#event_simpleName` first. For one platform, look for the indexed tag `#os.type` and check its values in your source. If the source has only `event_platform`, use the spelling you find there. If it has both, count the events that have only one of them before you filter.
 
-To trace a network, DNS or file event to its process, check for `ContextProcessId`. Match it to `TargetProcessId` on a `ProcessRollup2` event with the same `aid`. To find the parent, match the child's `ParentProcessId` to the parent's `TargetProcessId` on that same device. Confirm the fields on both event types. A process may have started before your search window. Search for the pattern with `cqlmatic catalog ContextProcessId --full`.
+To trace a network, DNS or file event to its process, check for `ContextProcessId`. Match it to `TargetProcessId` on a `ProcessRollup2` event with the same `aid`. To find the parent, match the child's `ParentProcessId` to the parent's `TargetProcessId` on that same device. Confirm the fields on both event types and compare one known event with its launch. A process may have started before your search window. Search for the pattern with `cqlmatic catalog ContextProcessId --full`.
 
 Check the time unit before formatting. For Unix seconds with a fraction, multiply by 1000 to get milliseconds. For example, `startMs := launchSeconds * 1000` preserves the milliseconds for `formatTime()`. Skip the conversion for a field already in milliseconds.
 
