@@ -9458,7 +9458,13 @@ fn absolute_path(path: &Path) -> Result<String, Diagnostic> {
 }
 
 trait ParserBackend {
-    fn list(&mut self, offset: u32, limit: u32, deadline: Instant) -> Result<Value, Diagnostic>;
+    fn list(
+        &mut self,
+        offset: u32,
+        limit: u32,
+        pending_updates: bool,
+        deadline: Instant,
+    ) -> Result<Value, Diagnostic>;
     fn detail(&mut self, id: &str, deadline: Instant) -> Result<Box<RawValue>, Diagnostic>;
     /// HTTP status of the answer to the last request. None when no answer came.
     fn last_status(&self) -> Option<u16> {
@@ -9466,8 +9472,14 @@ trait ParserBackend {
     }
 }
 impl ParserBackend for network::FalconClient {
-    fn list(&mut self, offset: u32, limit: u32, deadline: Instant) -> Result<Value, Diagnostic> {
-        self.list_parsers(offset, limit, deadline)
+    fn list(
+        &mut self,
+        offset: u32,
+        limit: u32,
+        pending_updates: bool,
+        deadline: Instant,
+    ) -> Result<Value, Diagnostic> {
+        self.parser_page(offset, limit, pending_updates, deadline)
     }
     fn detail(&mut self, id: &str, deadline: Instant) -> Result<Box<RawValue>, Diagnostic> {
         self.raw_parser(id, deadline)
@@ -9484,6 +9496,7 @@ fn capture(value: &Value) -> Result<RawSnapshot, Diagnostic> {
 }
 struct ParserFetch {
     pages: Vec<ParserPage>,
+    updates: Option<ParserUpdateListing>,
     details: Vec<ParserSnapshot>,
     listed: usize,
     unreadable: Vec<String>,
@@ -9495,6 +9508,12 @@ fn apply_parser_fetch(
     now: &str,
 ) -> Result<Value, Diagnostic> {
     let counts = if outcome.pages.is_empty() && outcome.details.is_empty() {
+        if outcome.updates.is_some_and(|listing| listing.incomplete) {
+            state
+                .parser_update_listing
+                .get_or_insert_default()
+                .incomplete = true;
+        }
         ParserReviewCounts {
             kept: state.parser_exclusions.len()
                 + state
@@ -9506,7 +9525,11 @@ fn apply_parser_fetch(
             ..ParserReviewCounts::default()
         }
     } else {
-        state.import_parser_inventory(outcome.pages, outcome.details)?
+        state.import_parser_inventory_with_updates(
+            outcome.pages,
+            outcome.details,
+            outcome.updates,
+        )?
     };
     state.parser_runs.push(outcome.run.clone());
     if let Some(diagnostic) = &outcome.run.failure {
@@ -9526,7 +9549,7 @@ fn apply_parser_fetch(
     }
     Ok(reply)
 }
-/// The most pages that one read of the parser list can ask for.
+/// The most ordinary catalog pages one fetch can ask for.
 const MAX_PARSER_PAGES: u32 = 100;
 
 fn validate_parser_budgets(
@@ -9543,6 +9566,18 @@ fn validate_parser_budgets(
         ));
     }
     Ok(())
+}
+#[derive(Default)]
+struct ParserListing {
+    pages: Vec<ParserPage>,
+    ids: BTreeSet<String>,
+    total: Option<u64>,
+    ended: bool,
+}
+impl ParserListing {
+    fn complete(&self) -> bool {
+        self.total == Some(self.ids.len() as u64)
+    }
 }
 fn fetch_parsers(
     backend: &mut impl ParserBackend,
@@ -9562,38 +9597,58 @@ fn fetch_parsers(
         }
         Err(Diagnostic::error("HTTP_DEADLINE", out_of_time))
     };
-    let mut pages = Vec::new();
-    let mut ids = BTreeSet::new();
-    let mut total = None;
-    let mut list_ended = false;
-    let mut result = (|| -> Result<(), Diagnostic> {
-        while !list_ended && pages.len() < max_pages as usize {
+    let mut read_list = |listing: &mut ParserListing, pending_updates, page_budget| {
+        while !listing.ended && listing.pages.len() < page_budget {
             in_time()?;
-            let offset = ids.len() as u32;
+            let offset = listing.ids.len() as u32;
             let page = ParserPage {
                 offset,
                 limit: 100,
-                snapshot: capture(&backend.list(offset, 100, deadline)?)?,
+                snapshot: capture(&backend.list(offset, 100, pending_updates, deadline)?)?,
             };
             let parsed = parse_catalog_page(&page)?;
-            if parsed.ids.iter().any(|id| ids.contains(id)) {
+            if parsed.ids.iter().any(|id| listing.ids.contains(id)) {
                 return Err(fail("Native parser catalog repeated an ID."));
             }
-            total = parsed.total;
-            list_ended = parsed.ids.is_empty();
-            ids.extend(parsed.ids);
-            list_ended |= total == Some(ids.len() as u64);
-            pages.push(page);
+            if let Some(total) = parsed.total {
+                if listing.total.is_some_and(|previous| previous != total) {
+                    return Err(fail(
+                        "Parser catalog totals changed between pages; repeat a bounded inventory.",
+                    ));
+                }
+                listing.total = Some(total);
+            }
+            listing.ended = parsed.ids.is_empty();
+            listing.ids.extend(parsed.ids);
+            listing.ended |= listing.complete();
+            listing.pages.push(page);
         }
         Ok(())
-    })();
-    let complete = total == Some(ids.len() as u64);
+    };
+    let mut ordinary = ParserListing::default();
+    let mut result = read_list(&mut ordinary, false, max_pages as usize);
+    let mut pending = ParserListing::default();
+    // Keep the ordinary page allowance even when the update list is empty.
+    let pending_budget = max_pages as usize + 1 - ordinary.pages.len();
+    let checked_pending = result.is_ok() && ordinary.complete();
+    let pending_error = if checked_pending {
+        read_list(&mut pending, true, pending_budget).err()
+    } else {
+        None
+    };
+    let complete = checked_pending && pending.complete();
+    let ids: BTreeSet<_> = ordinary.ids.union(&pending.ids).cloned().collect();
     // Only a complete list can tell a deleted parser from one that it does not reach.
     let replaces = complete || saved.iter().all(|parser| ids.contains(&parser.id));
+    let can_read_details = pending_error.as_ref().is_none_or(|error| {
+        !error.code.starts_with("AUTH_")
+            && !matches!(error.code.as_str(), "HTTP_DEADLINE" | "HTTP_TRANSPORT")
+            && !matches!(backend.last_status(), Some(401 | 429))
+    });
     let mut details = Vec::new();
     let mut unreadable = Vec::new();
     let mut limit_reached = false;
-    if replaces && result.is_ok() {
+    if replaces && result.is_ok() && can_read_details {
         let dates: BTreeMap<_, _> = saved
             .iter()
             .map(|p| {
@@ -9650,7 +9705,8 @@ fn fetch_parsers(
             Ok(())
         })();
     }
-    let (pages_completed, parsers_completed) = (pages.len(), details.len());
+    let pages_completed = ordinary.pages.len() + pending.pages.len();
+    let parsers_completed = details.len();
     if replaces {
         let read: BTreeSet<_> = details.iter().map(|p| p.id.clone()).collect();
         details.extend(
@@ -9660,18 +9716,19 @@ fn fetch_parsers(
                 .cloned(),
         );
         details.sort_by(|a, b| a.id.cmp(&b.id));
-    } else {
-        pages.clear();
     }
 
-    let mut code = None;
-    let mut report = Vec::new();
-    if let Err(error) = result {
-        report.push(if error.code == "HTTP_DEADLINE" {
+    let explain_error = |error: &Diagnostic| {
+        if error.code == "HTTP_DEADLINE" {
             out_of_time.into()
         } else {
             format!("{}.", error.message.trim_end().trim_end_matches('.'))
-        });
+        }
+    };
+    let mut code = None;
+    let mut report = Vec::new();
+    if let Err(error) = result {
+        report.push(explain_error(&error));
         code = Some(error.code);
     }
     if !unreadable.is_empty() {
@@ -9694,20 +9751,35 @@ fn fetch_parsers(
         report.push("The parser read reached its limit, max_parsers.".into());
         code.get_or_insert_with(|| "PARSER_LIMIT".into());
     }
-    if !complete && pages_completed > 0 {
+    if !ordinary.complete() && !ordinary.pages.is_empty() {
         report.push(format!(
             "The list is not complete: it has {} of {} parsers.",
-            ids.len(),
-            total.map_or("an unknown number of".into(), |total| total.to_string())
+            ordinary.ids.len(),
+            ordinary
+                .total
+                .map_or("an unknown number of".into(), |total| total.to_string())
         ));
-        if !list_ended && pages_completed == max_pages as usize {
-            report.push(if max_pages < MAX_PARSER_PAGES {
-                "Use a larger max_pages.".into()
-            } else {
-                format!("One read lists at most {MAX_PARSER_PAGES} pages, so this list cannot be read in full, and the full map stays incomplete. You can still review and bind the parsers that are saved.")
-            });
-        }
         code.get_or_insert_with(|| "PARSER_LIMIT".into());
+    }
+    if checked_pending && !pending.complete() {
+        report.push("The list of parsers with pending updates is incomplete.".into());
+        if let Some(error) = pending_error {
+            report.push(explain_error(&error));
+            code.get_or_insert(error.code);
+        } else {
+            code.get_or_insert_with(|| "PARSER_LIMIT".into());
+        }
+    }
+    let budget_exhausted = (!ordinary.ended && ordinary.pages.len() == max_pages as usize)
+        || (checked_pending && !pending.ended && pending.pages.len() == pending_budget);
+    if budget_exhausted {
+        report.push(if max_pages < MAX_PARSER_PAGES {
+            "Use a larger max_pages.".into()
+        } else if checked_pending {
+            "The catalog used all available pages for the pending-update list. You can still review and bind the parsers that are saved.".into()
+        } else {
+            format!("One read lists at most {MAX_PARSER_PAGES} ordinary catalog pages, so this list cannot be read in full, and the full map stays incomplete. You can still review and bind the parsers that are saved.")
+        });
     }
     let failure = code.map(|code| {
         if !replaces {
@@ -9740,7 +9812,11 @@ fn fetch_parsers(
     };
     // Successful captures survive a later deadline or transport failure.
     Ok(ParserFetch {
-        pages,
+        pages: if replaces { ordinary.pages } else { vec![] },
+        updates: checked_pending.then(|| ParserUpdateListing {
+            incomplete: !pending.complete(),
+            pages: if replaces { pending.pages } else { vec![] },
+        }),
         details,
         listed: ids.len(),
         unreadable: unreadable.into_iter().map(|(id, _)| id).collect(),
@@ -10580,7 +10656,7 @@ fn parser_read_action(
     ))?;
     loop {
         notice(&format!(
-            "Up to {max_pages} pages, {max_parsers} parsers, {max_seconds} seconds."
+            "Up to {max_pages} catalog pages, plus one for pending updates, {max_parsers} parsers, and {max_seconds} seconds."
         ))?;
         match prompt("Read now? [yes / limits / no]")?
             .to_ascii_lowercase()
@@ -13022,8 +13098,18 @@ mod tests {
         calls: Vec<String>,
     }
     impl ParserBackend for Native {
-        fn list(&mut self, offset: u32, limit: u32, _: Instant) -> Result<Value, Diagnostic> {
-            self.calls.push(format!("list:{offset}:{limit}"));
+        fn list(
+            &mut self,
+            offset: u32,
+            limit: u32,
+            pending_updates: bool,
+            _: Instant,
+        ) -> Result<Value, Diagnostic> {
+            self.calls
+                .push(format!("list:{pending_updates}:{offset}:{limit}"));
+            if pending_updates {
+                return Ok(empty_update_list());
+            }
             Ok(
                 json!({"resources":["synthetic-id"],"meta":{"pagination":{"offset":offset,"total":1}}}),
             )
@@ -13035,11 +13121,17 @@ mod tests {
             )
         }
     }
+    fn empty_update_list() -> Value {
+        json!({"resources":[],"meta":{"pagination":{"offset":0,"total":0}}})
+    }
     #[test]
     fn native_inventory_is_bounded_and_fetches_exact_ids_offline() {
         let mut backend = Native { calls: vec![] };
         let captured = fetch_parsers(&mut backend, &[], 2, 5, 10).unwrap();
-        assert_eq!(backend.calls, ["list:0:100", "detail:synthetic-id"]);
+        assert_eq!(
+            backend.calls,
+            ["list:false:0:100", "list:true:0:100", "detail:synthetic-id"]
+        );
         assert_eq!(captured.pages.len(), 1);
         assert_eq!(captured.details[0].declarations.fields, ["user"]);
         assert!(captured.run.failure.is_none());
@@ -13050,7 +13142,16 @@ mod tests {
     fn native_inventory_keeps_successful_captures_after_later_failure() {
         struct Partial;
         impl ParserBackend for Partial {
-            fn list(&mut self, offset: u32, _: u32, _: Instant) -> Result<Value, Diagnostic> {
+            fn list(
+                &mut self,
+                offset: u32,
+                _: u32,
+                pending_updates: bool,
+                _: Instant,
+            ) -> Result<Value, Diagnostic> {
+                if pending_updates {
+                    return Ok(empty_update_list());
+                }
                 Ok(
                     json!({"resources":[{"ID":"one","Name":"One"},{"ID":"two","Name":"Two"}],"meta":{"pagination":{"offset":offset,"total":2}}}),
                 )
@@ -13071,7 +13172,7 @@ mod tests {
         let capture = fetch_parsers(&mut Partial, &[], 2, 10, 10).unwrap();
         assert_eq!(capture.pages.len(), 1);
         assert_eq!(capture.details.len(), 1);
-        assert_eq!(capture.run.pages_completed, 1);
+        assert_eq!(capture.run.pages_completed, 2);
         assert_eq!(capture.run.parsers_completed, 1);
         let failure = capture.run.failure.as_ref().unwrap();
         assert_eq!(failure.code, "HTTP_DEADLINE");
@@ -13091,7 +13192,16 @@ mod tests {
             first_page: bool,
         }
         impl ParserBackend for Interrupted {
-            fn list(&mut self, _: u32, _: u32, _: Instant) -> Result<Value, Diagnostic> {
+            fn list(
+                &mut self,
+                _: u32,
+                _: u32,
+                pending_updates: bool,
+                _: Instant,
+            ) -> Result<Value, Diagnostic> {
+                if pending_updates {
+                    return Ok(empty_update_list());
+                }
                 if self.first_page {
                     Ok(json!({"resources":["first","third"],"meta":{"pagination":{"total":2}}}))
                 } else {
@@ -13192,6 +13302,10 @@ mod tests {
     #[derive(Default)]
     struct Catalog {
         ids: Vec<String>,
+        updates: Vec<String>,
+        update_refusal: Option<(u32, u16)>,
+        list_calls: Vec<(bool, u32)>,
+        deadlines: Vec<Instant>,
         refused: BTreeMap<String, Option<u16>>,
         broken: BTreeSet<String>,
         lists_until: Option<u32>,
@@ -13210,22 +13324,42 @@ mod tests {
         }
     }
     impl ParserBackend for Catalog {
-        fn list(&mut self, offset: u32, limit: u32, _: Instant) -> Result<Value, Diagnostic> {
-            if self.lists_until.is_some_and(|until| offset >= until) {
-                return Err(Diagnostic::error("HTTP_STATUS", "Synthetic list failure "));
-            }
-            let page: Vec<_> = self
-                .ids
+        fn list(
+            &mut self,
+            offset: u32,
+            limit: u32,
+            pending_updates: bool,
+            deadline: Instant,
+        ) -> Result<Value, Diagnostic> {
+            self.list_calls.push((pending_updates, offset));
+            self.deadlines.push(deadline);
+            let (ids, total) = if pending_updates {
+                if let Some((until, status)) = self.update_refusal
+                    && offset >= until
+                {
+                    self.status = Some(status);
+                    return Err(Diagnostic::error(
+                        "HTTP_STATUS",
+                        "Synthetic update-list refusal.",
+                    ));
+                }
+                (&self.updates, self.updates.len())
+            } else {
+                if self.lists_until.is_some_and(|until| offset >= until) {
+                    return Err(Diagnostic::error("HTTP_STATUS", "Synthetic list failure "));
+                }
+                (&self.ids, self.total.unwrap_or(self.ids.len()))
+            };
+            let page: Vec<_> = ids
                 .iter()
                 .skip(offset as usize)
                 .take(limit as usize)
                 .collect();
-            Ok(
-                json!({"resources":page,"meta":{"pagination":{"offset":offset,"total":self.total.unwrap_or(self.ids.len())}}}),
-            )
+            Ok(json!({"resources":page,"meta":{"pagination":{"offset":offset,"total":total}}}))
         }
-        fn detail(&mut self, id: &str, _: Instant) -> Result<Box<RawValue>, Diagnostic> {
+        fn detail(&mut self, id: &str, deadline: Instant) -> Result<Box<RawValue>, Diagnostic> {
             self.read.push(id.into());
+            self.deadlines.push(deadline);
             if let Some(status) = self.refused.get(id) {
                 self.status = *status;
                 let code = if self.signed_out {
@@ -13262,6 +13396,122 @@ mod tests {
     }
     fn catalog_progress(state: &InventoryState) -> Progress {
         inventory::assess(state, &[]).unwrap().parser_catalog
+    }
+
+    #[test]
+    fn a_native_catalog_includes_parsers_with_pending_updates_once() {
+        let mut state = InventoryState::new("2026-01-01T00:00:00Z").unwrap();
+        let mut backend = Catalog::new(2);
+        backend.updates = vec!["example-000".into(), "example-pending".into()];
+        let reply = read_parsers(&mut state, &mut backend, 1, 3);
+        assert_eq!(backend.list_calls, [(false, 0), (true, 0)]);
+        assert!(
+            backend
+                .deadlines
+                .iter()
+                .all(|deadline| *deadline == backend.deadlines[0])
+        );
+        assert_eq!(
+            backend.read,
+            ["example-000", "example-001", "example-pending"]
+        );
+        assert_eq!(reply["parsers_listed"], 3);
+        assert_eq!(reply["parser_count"], 3);
+        assert!(reply["run"]["failure"].is_null(), "{reply}");
+        assert_eq!(catalog_progress(&state), Progress::Done);
+    }
+
+    #[test]
+    fn a_rejected_update_list_saves_ordinary_parsers_and_can_be_retried() {
+        let mut state = InventoryState::new("2026-01-01T00:00:00Z").unwrap();
+        let mut backend = Catalog::new(2);
+        backend.update_refusal = Some((0, 400));
+        let reply = read_parsers(&mut state, &mut backend, 1, 2);
+        let failure = &reply["run"]["failure"];
+        assert_eq!(failure["code"], "HTTP_STATUS", "{failure}");
+        assert!(
+            failure["message"]
+                .as_str()
+                .unwrap()
+                .contains("list of parsers with pending updates")
+        );
+        assert_eq!(backend.read, ["example-000", "example-001"]);
+        assert_eq!(catalog_progress(&state), Progress::Pending);
+
+        let mut state: InventoryState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        backend.list_calls.clear();
+        backend.read.clear();
+        backend.update_refusal = None;
+        backend.updates = vec!["example-pending".into()];
+        let reply = read_parsers(&mut state, &mut backend, 1, 1);
+        assert_eq!(backend.list_calls, [(false, 0), (true, 0)]);
+        assert_eq!(backend.read, ["example-pending"]);
+        assert_eq!(reply["parser_count"], 3);
+        assert!(reply["run"]["failure"].is_null(), "{reply}");
+        assert_eq!(catalog_progress(&state), Progress::Done);
+
+        // A failed refresh cannot remove a saved parser that the ordinary list omits.
+        let mut cache = state.validate_and_cache_parsers().unwrap();
+        let mut preserved = state.clone();
+        backend.update_refusal = Some((0, 400));
+        let reply = read_parsers(&mut preserved, &mut backend, 1, 3);
+        assert_eq!(preserved.parsers, state.parsers);
+        assert!(!reply["run"]["failure"].is_null(), "{reply}");
+        assert_eq!(catalog_progress(&preserved), Progress::Pending);
+        let packs = IndexedPacks::build(&preserved, &[]).unwrap();
+        let status = inventory::assess_at_verified(
+            &preserved,
+            &packs,
+            &mut cache,
+            &discovery::timestamp(),
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(status.parser_catalog, Progress::Pending);
+    }
+
+    #[test]
+    fn an_update_list_uses_the_remaining_pages_and_can_be_read_again() {
+        let mut state = InventoryState::new("2026-01-01T00:00:00Z").unwrap();
+        let mut backend = Catalog::new(2);
+        backend.updates = (0..101).map(|n| format!("example-{n:03}")).collect();
+        let reply = read_parsers(&mut state, &mut backend, 1, 100);
+        assert_eq!(backend.list_calls, [(false, 0), (true, 0)]);
+        assert_eq!(reply["run"]["pages_completed"], 2);
+        assert_eq!(reply["parser_count"], 100);
+        assert_eq!(catalog_progress(&state), Progress::Pending);
+        let failure = &reply["run"]["failure"];
+        assert_eq!(failure["code"], "PARSER_LIMIT", "{failure}");
+        assert!(
+            failure["message"]
+                .as_str()
+                .unwrap()
+                .contains("larger max_pages")
+        );
+
+        backend.list_calls.clear();
+        backend.read.clear();
+        let reply = read_parsers(&mut state, &mut backend, 2, 1);
+        assert_eq!(backend.list_calls, [(false, 0), (true, 0), (true, 100)]);
+        assert_eq!(backend.read, ["example-100"]);
+        assert_eq!(reply["parsers_listed"], 101);
+        assert_eq!(reply["parser_count"], 101);
+        assert!(reply["run"]["failure"].is_null(), "{reply}");
+        assert_eq!(catalog_progress(&state), Progress::Done);
+    }
+
+    #[test]
+    fn an_update_list_rate_limit_stops_the_read_before_parser_details() {
+        let mut state = InventoryState::new("2026-01-01T00:00:00Z").unwrap();
+        let mut backend = Catalog::new(2);
+        backend.update_refusal = Some((0, 429));
+        let reply = read_parsers(&mut state, &mut backend, 2, 3);
+        assert_eq!(backend.list_calls, [(false, 0), (true, 0)]);
+        assert!(backend.read.is_empty());
+        assert_eq!(reply["run"]["failure"]["code"], "HTTP_STATUS");
+        assert_eq!(catalog_progress(&state), Progress::Pending);
     }
 
     #[test]
@@ -13441,7 +13691,10 @@ mod tests {
         let reply = read_parsers(&mut large, &mut Catalog::new(10_001), 100, 10);
         let message = reply["run"]["failure"]["message"].as_str().unwrap();
         assert!(message.contains("10000 of 10001"), "{message}");
-        assert!(message.contains("at most 100 pages"), "{message}");
+        assert!(
+            message.contains("at most 100 ordinary catalog pages"),
+            "{message}"
+        );
         assert!(!message.contains("larger max_pages"), "{message}");
         assert_eq!(large.parsers.len(), 10);
         // A complete list without a saved parser removes its definition.

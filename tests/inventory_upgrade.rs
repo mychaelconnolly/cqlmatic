@@ -1040,6 +1040,50 @@ fn genuine_version_0120_run_that_hit_the_listing_limit_can_be_repeated() {
 }
 
 #[test]
+#[ignore = "Set CQLMATIC_V0120_BINARY to the unmodified release executable"]
+fn genuine_version_0120_parser_inventory_keeps_its_catalog_and_definitions() {
+    let writer = release_binary("CQLMATIC_V0120_BINARY", "0.1.20");
+    let dir = Temp::new();
+    setup_with(&writer, &dir.0);
+    let page = dir.0.join("page.json");
+    let detail = dir.0.join("parser.json");
+    write(
+        &page,
+        &json!({"resources":["example-parser"],"meta":{"pagination":{"offset":0,"total":1}}}),
+    );
+    write(
+        &detail,
+        &json!({"resources":[{"id":"example-parser","name":"Example","script":"user := true"}]}),
+    );
+    call(
+        &writer,
+        &dir.0,
+        json!({
+            "kind":"import-parsers",
+            "pages":[{"offset":0,"limit":100,"result_file":page}],
+            "details":[{"parser_id":"example-parser","result_file":detail}],
+            "retrieved_at":"2026-01-02T00:00:00Z"
+        }),
+    );
+    let status = |binary: &Path| {
+        let output = cli_support::binary_in(binary, &dir.0)
+            .args(["env", "inventory", "--json", "--state"])
+            .arg(state(&dir.0))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let before = status(&writer);
+    let after = status(current_binary());
+    assert_eq!(before["parser_catalog"], "done", "{before}");
+    assert_eq!(after["parser_catalog"], before["parser_catalog"]);
+    assert_eq!(after["parser_count"], before["parser_count"]);
+    assert_eq!(after["parsers"], before["parsers"]);
+    assert_eq!(after["parsers"][0]["id"], "example-parser");
+}
+
+#[test]
 fn foreign_completed_step_preserves_version_three_inventory_and_every_checkpoint() {
     let dir = Temp::new();
     setup(&dir.0);

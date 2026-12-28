@@ -1629,6 +1629,8 @@ pub struct InventoryState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub known_quiet_sources: Vec<KnownQuietSource>,
     pub parser_pages: Vec<ParserPage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parser_update_listing: Option<ParserUpdateListing>,
     pub parsers: Vec<ParserSnapshot>,
     pub parser_exclusions: Vec<ParserExclusion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1645,6 +1647,15 @@ pub struct InventoryState {
     pub failures: Vec<InventoryFailure>,
     pub reconciled_evidence_sha256: Option<String>,
     pub reconciled_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ParserUpdateListing {
+    pub pages: Vec<ParserPage>,
+    /// The latest fetch could not finish this list, even if an older capture is still saved.
+    pub incomplete: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5413,6 +5424,7 @@ impl InventoryState {
             sources: vec![],
             known_quiet_sources: vec![],
             parser_pages: vec![],
+            parser_update_listing: None,
             parsers: vec![],
             parser_exclusions: vec![],
             suspended_parser_reviews: vec![],
@@ -5606,20 +5618,19 @@ impl InventoryState {
     }
 
     /// Runs full validation and returns a proof token for the immutable parser snapshots and
-    /// catalog pages so a locked batch can skip re-parsing unchanged parser resources.
+    /// catalog listings so a locked batch can skip re-parsing unchanged parser resources.
     pub fn validate_and_cache_parsers(&self) -> Result<ValidatedParsers<'_>, Diagnostic> {
         let (complete, ids, saved_resources) = self.validate_inner_full(None)?;
         Ok(ValidatedParsers::new_borrowed(
-            &self.parsers,
-            &self.parser_pages,
+            self,
             complete,
             ids,
             saved_resources,
         ))
     }
 
-    /// Validates the entire state, skipping re-parsing of `parsers` and `parser_pages` only when
-    /// they are byte-equal to the previously validated snapshot in `cache`.
+    /// Validates the entire state, reusing parser validation when the snapshots and listings
+    /// are byte-equal to the previously validated captures in `cache`.
     pub fn validate_using_parser_cache(
         &self,
         cache: &mut ValidatedParsers<'_>,
@@ -6892,6 +6903,15 @@ impl InventoryState {
         pages: Vec<ParserPage>,
         parsers: Vec<ParserSnapshot>,
     ) -> Result<ParserReviewCounts, Diagnostic> {
+        self.import_parser_inventory_with_updates(pages, parsers, None)
+    }
+
+    pub fn import_parser_inventory_with_updates(
+        &mut self,
+        pages: Vec<ParserPage>,
+        parsers: Vec<ParserSnapshot>,
+        updates: Option<ParserUpdateListing>,
+    ) -> Result<ParserReviewCounts, Diagnostic> {
         enum Review {
             Binding(String, ParserBinding),
             Exclusion(ParserExclusion, usize),
@@ -6913,6 +6933,7 @@ impl InventoryState {
         }
         let mut candidate = self.clone();
         candidate.parser_pages = pages;
+        candidate.parser_update_listing = updates;
         candidate.parsers = parsers;
         candidate.carried_parser_reviews.clear();
         // Every parser binding and exclusion, active or suspended, settles against the new
@@ -7464,8 +7485,8 @@ pub fn parse_catalog_page(page: &ParserPage) -> Result<CatalogPage, Diagnostic> 
     Ok(CatalogPage { ids, total })
 }
 
-fn catalog(state: &InventoryState) -> Result<(bool, BTreeSet<String>), Diagnostic> {
-    let mut pages: Vec<_> = state.parser_pages.iter().collect();
+fn catalog_listing(pages: &[ParserPage]) -> Result<(bool, BTreeSet<String>), Diagnostic> {
+    let mut pages: Vec<_> = pages.iter().collect();
     pages.sort_by_key(|p| p.offset);
     let mut ids = BTreeSet::new();
     let mut next = 0;
@@ -7491,9 +7512,19 @@ fn catalog(state: &InventoryState) -> Result<(bool, BTreeSet<String>), Diagnosti
             }
         }
     }
+    complete &= total.is_some_and(|t| t == ids.len() as u64);
+    Ok((complete, ids))
+}
+
+fn catalog(state: &InventoryState) -> Result<(bool, BTreeSet<String>), Diagnostic> {
+    let (mut complete, mut ids) = catalog_listing(&state.parser_pages)?;
+    if let Some(updates) = &state.parser_update_listing {
+        let (update_complete, update_ids) = catalog_listing(&updates.pages)?;
+        complete &= update_complete && !updates.incomplete;
+        ids.extend(update_ids);
+    }
     let parser_ids: std::collections::HashSet<&str> =
         state.parsers.iter().map(|p| p.id.as_str()).collect();
-    complete &= total.is_some_and(|t| t == ids.len() as u64);
     complete &= ids.iter().all(|id| parser_ids.contains(id.as_str()));
     if state.parsers.iter().any(|p| !ids.contains(&p.id)) {
         return Err(fail(
@@ -8092,7 +8123,11 @@ fn assess_inner_indexed(
         reconciliation,
         completion_detail: Some(completion_detail),
         parser_count: state.parsers.len(),
-        parser_page_count: state.parser_pages.len(),
+        parser_page_count: state.parser_pages.len()
+            + state
+                .parser_update_listing
+                .as_ref()
+                .map_or(0, |updates| updates.pages.len()),
         parsers: state
             .parsers
             .iter()

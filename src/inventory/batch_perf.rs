@@ -134,6 +134,7 @@ pub fn parse_parser_raw(
 pub struct ValidatedParsers<'a> {
     parsers: Cow<'a, [ParserSnapshot]>,
     parser_pages: Cow<'a, [ParserPage]>,
+    parser_update_listing: Option<Cow<'a, super::ParserUpdateListing>>,
     pub(super) catalog_complete: bool,
     pub(super) catalog_ids: BTreeSet<String>,
     pub(super) saved_resources: BTreeMap<String, Option<String>>,
@@ -141,15 +142,15 @@ pub struct ValidatedParsers<'a> {
 
 impl<'a> ValidatedParsers<'a> {
     pub(super) fn new_borrowed(
-        parsers: &'a [ParserSnapshot],
-        parser_pages: &'a [ParserPage],
+        state: &'a InventoryState,
         catalog_complete: bool,
         catalog_ids: BTreeSet<String>,
         saved_resources: BTreeMap<String, Option<String>>,
     ) -> Self {
         Self {
-            parsers: Cow::Borrowed(parsers),
-            parser_pages: Cow::Borrowed(parser_pages),
+            parsers: Cow::Borrowed(&state.parsers),
+            parser_pages: Cow::Borrowed(&state.parser_pages),
+            parser_update_listing: state.parser_update_listing.as_ref().map(Cow::Borrowed),
             catalog_complete,
             catalog_ids,
             saved_resources,
@@ -159,6 +160,7 @@ impl<'a> ValidatedParsers<'a> {
     pub(super) fn matches(&self, state: &InventoryState) -> bool {
         self.parsers.as_ref() == state.parsers.as_slice()
             && self.parser_pages.as_ref() == state.parser_pages.as_slice()
+            && self.parser_update_listing.as_deref() == state.parser_update_listing.as_ref()
     }
 
     pub(super) fn update_owned(
@@ -170,6 +172,7 @@ impl<'a> ValidatedParsers<'a> {
     ) {
         self.parsers = Cow::Owned(state.parsers.clone());
         self.parser_pages = Cow::Owned(state.parser_pages.clone());
+        self.parser_update_listing = state.parser_update_listing.clone().map(Cow::Owned);
         self.catalog_complete = catalog_complete;
         self.catalog_ids = catalog_ids;
         self.saved_resources = saved_resources;

@@ -3445,6 +3445,16 @@
             "$ref": "#/$defs/ParserRun"
           }
         },
+        "parser_update_listing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ParserUpdateListing"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "parsers": {
           "type": "array",
           "items": {
@@ -4172,6 +4182,26 @@
         "name",
         "snapshot",
         "declarations"
+      ]
+    },
+    "ParserUpdateListing": {
+      "type": "object",
+      "properties": {
+        "incomplete": {
+          "description": "The latest fetch could not finish this list, even if an older capture is still saved.",
+          "type": "boolean"
+        },
+        "pages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ParserPage"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pages",
+        "incomplete"
       ]
     },
     "PendingInventoryWork": {
