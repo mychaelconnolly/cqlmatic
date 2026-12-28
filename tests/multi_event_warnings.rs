@@ -86,6 +86,32 @@ fn join_without_max_warns_before_a_comparison_of_a_joined_value() {
             ") | eval(seen = alert_at, gap = seen - login_at) | test(gap > 0)",
             "gap",
         ),
+        (
+            ") | user := lower(user) | test(alert_at > login_at)",
+            "alert_at",
+        ),
+        (") | lower(user) | test(alert_at > login_at)", "alert_at"),
+        (
+            ") | format(\"%s\", field=user, as=u) | test(alert_at > login_at)",
+            "alert_at",
+        ),
+        (") | drop(host) | test(alert_at > login_at)", "alert_at"),
+        (
+            ") | rename(host, as=hostname) | test(alert_at > login_at)",
+            "alert_at",
+        ),
+        (
+            ") | formatTime(\"%H\", field=login_at, as=hour) | test(alert_at > login_at)",
+            "alert_at",
+        ),
+        (
+            ") | seen_at := lower(alert_at) | test(seen_at > login_at)",
+            "seen_at",
+        ),
+        (
+            ") | lower(alert_at, as=seen_at) | test(seen_at > login_at)",
+            "seen_at",
+        ),
         (") | kind=alert | test(alert_at > login_at)", "alert_at"),
     ] {
         let query = format!("{JOIN}{rest}");
@@ -107,17 +133,19 @@ fn join_with_max_or_without_a_comparison_of_a_joined_value_is_quiet() {
         ") | test(login_at > 0)",
         ") | alert_at := login_at | test(alert_at > 0)",
         ") | eval(alert_at = login_at) | test(alert_at > 0)",
+        ") | drop(alert_at) | test(alert_at > login_at)",
+        ") | lower(user, as=alert_at) | test(alert_at > login_at)",
+        ") | alert_at := lower(user) | test(alert_at > login_at)",
+        ") | parseJson(field=message) | test(alert_at > login_at)",
+        ") | head(5) | test(alert_at > login_at)",
         ") | message=/(?<alert_at>[0-9]+)/ | test(alert_at > login_at)",
-        // The check stops at any stage other than a filter, test(), := or eval.
+        // Renaming or overwriting an included field ends tracking for that field.
         ") | rename(alert_at, as=seen_at) | test(seen_at > login_at)",
-        ") | rename(host, as=hostname) | test(alert_at > login_at)",
         ") | seen_at := rename(\"alert_at\") | test(seen_at > login_at)",
-        ") | seen_at := lower(alert_at) | test(seen_at > login_at)",
         ") | rename(alert_at, as=seen) | groupBy([user], function=count(as=seen), limit=max) | seen > 1",
         ") | groupBy([user], function=max(alert_at, as=alert_at), limit=max) | alert_at > 0",
         ") | case { kind=vpn | note := 1; * } | test(alert_at > login_at)",
         ") | kind match { vpn => note := 1; * => * } | test(alert_at > login_at)",
-        ") | formatTime(\"%H\", field=login_at, as=hour) | test(alert_at > login_at)",
     ] {
         let query = format!("{JOIN}{rest}");
         assert!(
@@ -125,6 +153,11 @@ fn join_with_max_or_without_a_comparison_of_a_joined_value_is_quiet() {
             "{query}"
         );
     }
+    let query = "kind=a | join({kind=b}, field=user, include=[time_a, time_b]) | drop(time_a) | rename(host, as=hostname) | test(time_b > @timestamp)";
+    assert_eq!(
+        messages(&ready(query), "CQL_JOIN_MAX"),
+        [join_warning("time_b")]
+    );
     let result = ready(
         "kind=login | test(login_at > 0) | join({kind=alert}, field=[user], include=[alert_at])",
     );
@@ -172,6 +205,60 @@ fn join_to_a_subquery_with_one_row_per_key_is_quiet() {
         "kind=login | join({kind=alert | groupBy([account], function=count(as=alerts), limit=max)}, field=[user], key=[account], include=[alerts]) | alerts > 0",
     );
     assert!(messages(&result, "CQL_JOIN_MAX").is_empty());
+}
+
+#[test]
+fn an_outer_value_of_a_nested_grouping_is_equal_in_every_row_of_its_key() {
+    // One row for each user, host and process: `per_user` repeats in all rows of a user.
+    let grouped = "kind=alert | groupBy([user], limit=max, function=[count(host, distinct=true, as=per_user), groupBy([host], limit=max, function=[count(as=per_host), groupBy([process], limit=max, function=count(as=per_process))])])";
+    for (keys, field, warned) in [
+        ("[user]", "per_user", false),
+        ("[user]", "per_host", true),
+        ("[user]", "per_process", true),
+        ("[user, host]", "per_user", false),
+        ("[user, host]", "per_host", false),
+        ("[user, host]", "per_process", true),
+        // Rows of several users share a host.
+        ("[host]", "per_user", true),
+    ] {
+        for (query, code) in [
+            (
+                format!(
+                    "kind=login | join({{{grouped}}}, field={keys}, include=[{field}]) | {field} <= 3"
+                ),
+                "CQL_JOIN_MAX",
+            ),
+            (
+                format!(
+                    "defineTable(name=summary, query={{{grouped}}}, include=[*]) | kind=login | match(file=summary, field={keys}, include=[{field}], strict=false) | default(field={field}, value=0) | {field} <= 3"
+                ),
+                "CQL_MATCH_NROWS",
+            ),
+        ] {
+            let result = ready(&query);
+            assert_eq!(
+                messages(&result, code).len(),
+                usize::from(warned),
+                "{query}: {result:?}"
+            );
+        }
+    }
+    // A pattern can match the rows of several keys, and an overwritten output says nothing.
+    for query in [
+        format!(
+            "defineTable(name=summary, query={{{grouped}}}, include=[*]) | kind=login | match(file=summary, field=[user], include=[per_user], mode=glob) | per_user <= 3"
+        ),
+        format!(
+            "defineTable(name=summary, query={{{grouped} | per_user := per_process}}, include=[*]) | kind=login | match(file=summary, field=[user], include=[per_user]) | per_user <= 3"
+        ),
+    ] {
+        let result = ready(&query);
+        assert_eq!(
+            messages(&result, "CQL_MATCH_NROWS").len(),
+            1,
+            "{query}: {result:?}"
+        );
+    }
 }
 
 #[test]
@@ -617,6 +704,50 @@ fn match_against_unaggregated_define_table_warns_before_ordered_comparison() {
         assert!(
             messages(&ready(quiet), "CQL_MATCH_NROWS").is_empty(),
             "{quiet}"
+        );
+    }
+}
+
+#[test]
+fn join_field_defaults_and_literal_field_reads_track_their_own_inputs() {
+    let join = "kind=login | join({kind=alert}, field=user, include=[alert_at])";
+    for (steps, expected) in [
+        (
+            "default(field=[alert_at,login_at], value=0) | test(alert_at > 1000)",
+            Some("alert_at"),
+        ),
+        (
+            "default(field=[alert_at,login_at], value=0) | test(login_at > 1000)",
+            None,
+        ),
+        (
+            r#"seen := getField("alert_at") | test(seen > login_at)"#,
+            Some("seen"),
+        ),
+        (
+            r#"getField("alert_at", as=seen) | test(seen > login_at)"#,
+            Some("seen"),
+        ),
+        (
+            r#"seen := getField(lower(alert_at)) | test(seen > login_at)"#,
+            None,
+        ),
+        (
+            "lowercase(field=[alert_at,login_at]) | test(alert_at > 1000)",
+            Some("alert_at"),
+        ),
+        (
+            "lowercase(field=[alert_at,login_at]) | test(login_at > 1000)",
+            None,
+        ),
+        (r#"getField("user", as=seen) | test(seen > login_at)"#, None),
+    ] {
+        let query = format!("{join} | {steps}");
+        let checked = ready(&query);
+        assert_eq!(
+            messages(&checked, "CQL_JOIN_MAX"),
+            expected.map(join_warning).as_slice(),
+            "{query}"
         );
     }
 }
