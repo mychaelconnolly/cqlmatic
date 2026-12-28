@@ -550,6 +550,44 @@ fn repeating_the_source_in_every_branch_changes_no_finding_about_the_map() {
     }
 }
 
+#[test]
+fn other_leading_filters_can_exclude_the_same_type_repository_in_any_position() {
+    let map = pack(&vec![
+        (["repo_a", "type_a"], "", vec![], "unlisted"),
+        (["repo_a", "type_b"], "", vec![], "unlisted"),
+        (["repo_b", "type_b"], "", vec![], "unlisted"),
+    ]);
+    let filter = select(vec![
+        opposite(named(0, "repo_b")),
+        opposite(named(1, "type_b")),
+        and(vec![
+            opposite(named(0, "repo_b")),
+            opposite(named(1, "other")),
+        ]),
+    ]);
+    holds(
+        [40, 1],
+        (filter, any::<bool>(), any::<bool>()),
+        |(filter, piped, first)| {
+            let mut filters = [named(0, "repo_a"), filter];
+            if first {
+                filters.swap(0, 1);
+            }
+            let query = format!("{} | count()", query(&filters, piped));
+            let result = check(&query, false, &map, &[]);
+            prop_assert!(
+                result
+                    .diagnostics
+                    .iter()
+                    .all(|diagnostic| diagnostic.code != "CQL_SAME_TYPE_SOURCE"),
+                "{query}: {:?}",
+                result.diagnostics
+            );
+            Ok(true)
+        },
+    );
+}
+
 /// A strict check calls a query ready only if, for every field the query reads, the map or a saved
 /// result shows that field in an event that the query's filters let through. The sources of the map
 /// have some of these `fields`. If there are none, the map knows just the source that the query

@@ -876,7 +876,11 @@ fn malformed_kind_facet_answer_does_not_replace_an_existing_pack() {
                 let path = dir.path().join(format!("kind-answer-{i}.json"));
                 let kind = probe["kind"].as_str().unwrap();
                 if kind == "record-kind-facet" && probe["field"] == "#type" {
-                    fs::write(&path, r##"{"result":[{"#type":7,"events":5}]}"##).unwrap();
+                    fs::write(
+                        &path,
+                        r##"{"result":[{"#type":{"name":"synthetic"},"events":5}]}"##,
+                    )
+                    .unwrap();
                     answered_bad_facet = true;
                 } else {
                     fs::write(&path, fixture(kind, probe["field"].as_str())).unwrap();

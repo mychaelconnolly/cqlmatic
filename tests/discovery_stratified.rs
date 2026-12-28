@@ -267,6 +267,43 @@ fn the_values_of_a_standard_field_are_listed_without_further_searches() {
 }
 
 #[test]
+fn discovery_saves_scalar_value_lists_as_text() {
+    let scenario = Scenario {
+        sampled: vec!["event.code".into()],
+        facets: BTreeMap::from([(
+            "event.code".into(),
+            vec![
+                json!({"event.code": 4624, "events": 979_000}),
+                json!({"event.code": true, "events": 20_000}),
+                json!({"event.code": false, "events": 1_000}),
+            ],
+        )]),
+        ..Scenario::default()
+    };
+    let mut named = request();
+    named.kind_fields = vec!["event.code".into()];
+    for request in [request(), named] {
+        let (pack, _) = execute(&request, &scenario);
+        let kinds = pack.data.sources[0]["relationship"]["record_kinds"]
+            .as_array()
+            .unwrap();
+        let kind = kinds
+            .iter()
+            .find(|kind| kind["field"] == "event.code")
+            .unwrap();
+        assert_eq!(kind["values"], json!(["4624", "true", "false"]));
+        assert_eq!(kind["truncated"], false);
+        let values: Vec<_> = pack
+            .data
+            .values
+            .iter()
+            .map(|value| &value["value"])
+            .collect();
+        assert_eq!(values, ["4624", "true", "false"]);
+    }
+}
+
+#[test]
 fn rare_kind_cutoff_is_inclusive_and_zero_and_larger_groups_are_skipped() {
     let mut scenario = Scenario::default();
     scenario.facets.insert(

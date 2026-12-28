@@ -693,8 +693,7 @@ fn malformed_kind_facet_must_not_produce_an_activatable_pack() {
     let mut request = discovery_request();
     request.value_fields.clear();
     for row in [
-        json!({"#type":7,"events":5}),
-        json!({"#type":true,"events":5}),
+        json!({"#type":"synthetic","events":5}),
         json!({"#type":{},"events":5}),
         json!({"#type":[],"events":5}),
         json!({"#type":null,"events":5}),
