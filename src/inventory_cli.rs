@@ -13691,7 +13691,10 @@ mod tests {
         let reply = read_parsers(&mut large, &mut Catalog::new(10_001), 100, 10);
         let message = reply["run"]["failure"]["message"].as_str().unwrap();
         assert!(message.contains("10000 of 10001"), "{message}");
-        assert!(message.contains("at most 100 ordinary catalog pages"), "{message}");
+        assert!(
+            message.contains("at most 100 ordinary catalog pages"),
+            "{message}"
+        );
         assert!(!message.contains("larger max_pages"), "{message}");
         assert_eq!(large.parsers.len(), 10);
         // A complete list without a saved parser removes its definition.
