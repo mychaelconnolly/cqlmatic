@@ -106,6 +106,15 @@ pub fn plan_merge(
     candidate: &Pack,
     skip_conflicts: bool,
 ) -> Result<MergePlan, Diagnostic> {
+    plan_merge_with_owner_evidence(old, candidate, skip_conflicts, |_| {})
+}
+
+pub(crate) fn plan_merge_with_owner_evidence(
+    old: Option<&Pack>,
+    candidate: &Pack,
+    skip_conflicts: bool,
+    record_owners: impl FnOnce(&mut PackData),
+) -> Result<MergePlan, Diagnostic> {
     let Some(old) = old else {
         candidate.validate()?;
         environment::validate_incoming_fields(candidate)?;
@@ -208,7 +217,7 @@ pub fn plan_merge(
         return Ok(MergePlan::NoChange { notices, skipped });
     }
 
-    let filtered = filter_candidate(candidate, &skipped_ids)?;
+    let filtered = filter_candidate(candidate, &skipped_ids, record_owners)?;
     let (pack, merge_notices) = environment::merge_with_notices(old, &filtered)?;
     notices.extend(merge_notices);
     Ok(MergePlan::Updated {
@@ -218,7 +227,11 @@ pub fn plan_merge(
     })
 }
 
-fn filter_candidate(candidate: &Pack, skipped_ids: &BTreeSet<String>) -> Result<Pack, Diagnostic> {
+fn filter_candidate(
+    candidate: &Pack,
+    skipped_ids: &BTreeSet<String>,
+    record_owners: impl FnOnce(&mut PackData),
+) -> Result<Pack, Diagnostic> {
     let mut kept_sources = Vec::new();
     let mut referenced_provenance = BTreeSet::new();
 
@@ -304,16 +317,21 @@ fn filter_candidate(candidate: &Pack, skipped_ids: &BTreeSet<String>) -> Result<
         .cloned()
         .collect();
 
+    let mut data = PackData {
+        sources: kept_sources,
+        fields: kept_fields,
+        values: kept_values,
+        provenance: kept_provenance,
+        annotations: kept_annotations,
+    };
+    // The first proof carries run-wide owner evidence and may belong to a skipped source.
+    if data.provenance.first() != candidate.data.provenance.first() {
+        record_owners(&mut data);
+    }
     Pack::new(
         candidate.environment.clone(),
         candidate.created_at.clone(),
-        PackData {
-            sources: kept_sources,
-            fields: kept_fields,
-            values: kept_values,
-            provenance: kept_provenance,
-            annotations: kept_annotations,
-        },
+        data,
     )
 }
 

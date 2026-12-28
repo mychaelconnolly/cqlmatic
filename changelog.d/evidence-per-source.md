@@ -1,0 +1,2 @@
+- Strict checks respect contradictory array evidence on each selected source and check record-kind ambiguity across explicitly named source alternatives.
+- Discovery shows account questions after automatic result delivery and retains owner fingerprints when a census saves some sources and skips others.
