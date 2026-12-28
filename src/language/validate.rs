@@ -1366,6 +1366,17 @@ impl Checker<'_> {
             .map(|(_, binding)| binding)
             .max_by_key(|(binding, _, _)| binding.len())
     }
+    fn timestamp_format_is_parameter(&self, start: usize, end: usize) -> bool {
+        self.query
+            .get(start..end)
+            .filter(|text| text.contains('?'))
+            .and_then(|text| super::parser::call_without_defaults(text).ok())
+            .is_some_and(|call| {
+                catalog::resolve(&call).is_some_and(|resolved| {
+                    matches!(resolved.arguments.get("format"), Some(Value::Parameter(_)))
+                })
+            })
+    }
     fn projected_reads(
         &mut self,
         previous: BTreeSet<String>,
@@ -1458,27 +1469,28 @@ impl Checker<'_> {
                 }
                 if read.function == "parseTimestamp"
                     && field == "@timezone"
-                    && self
-                        .diagnostics
-                        .iter()
-                        .rev()
-                        .take_while(|diagnostic| {
-                            diagnostic
-                                .span
-                                .as_ref()
-                                .is_some_and(|span| span.start >= read.start)
-                        })
-                        .any(|diagnostic| {
-                            (matches!(
-                                diagnostic.code.as_str(),
-                                "CQL_TIME_FORMAT_LITERAL" | "CQL_TIMESTAMP_ZONE_MISSING"
-                            ) || diagnostic.code == "CQL_ARGUMENT_VALUE"
-                                && diagnostic.message.starts_with("Invalid timestamp pattern"))
-                                && diagnostic
+                    && (self.timestamp_format_is_parameter(read.start, read.end)
+                        || self
+                            .diagnostics
+                            .iter()
+                            .rev()
+                            .take_while(|diagnostic| {
+                                diagnostic
                                     .span
                                     .as_ref()
-                                    .is_some_and(|span| span.start == read.start)
-                        })
+                                    .is_some_and(|span| span.start >= read.start)
+                            })
+                            .any(|diagnostic| {
+                                (matches!(
+                                    diagnostic.code.as_str(),
+                                    "CQL_TIME_FORMAT_LITERAL" | "CQL_TIMESTAMP_ZONE_MISSING"
+                                ) || diagnostic.code == "CQL_ARGUMENT_VALUE"
+                                    && diagnostic.message.starts_with("Invalid timestamp pattern"))
+                                    && diagnostic
+                                        .span
+                                        .as_ref()
+                                        .is_some_and(|span| span.start == read.start)
+                            }))
                 {
                     missing_default = true;
                     continue;
@@ -7406,7 +7418,9 @@ impl Checker<'_> {
             ("parseTimestamp", Some(format)) => {
                 let supplies_zone =
                     all_args.contains_key("timezone") || all_args.contains_key("timezoneField");
-                let missing_zone = !supplies_zone && self.known_absent("@timezone");
+                let missing_zone = !supplies_zone
+                    && self.known_absent("@timezone")
+                    && !self.timestamp_format_is_parameter(call.start, call.end);
                 let repair = if epoch_format(format) {
                     None
                 } else if !format.contains('\'') && format.contains('%') {

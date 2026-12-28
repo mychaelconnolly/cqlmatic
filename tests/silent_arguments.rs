@@ -77,10 +77,30 @@ fn local_dates_need_a_zone_only_after_it_is_lost() {
         r#"parseTimestamp("yyyy-MM-dd", field=stamp, timezone=?{zone=UTC})"#,
         r#"parseTimestamp("yyyy-MM-dd", field=stamp, timezoneField=zone)"#,
         "parseTimestamp(?{pattern=seconds}, field=stamp)",
+        r#"parseTimestamp(?{pattern="yyyy-MM-dd"}, field=stamp)"#,
         "parseTimestamp(field=stamp)",
     ] {
         ready(&format!("select([stamp, zone]) | {call}"));
     }
+    let mut request = CheckRequest {
+        schema_version: 1,
+        id: None,
+        query: "select(stamp) | parseTimestamp(format=?pattern, field=stamp)".into(),
+        parameters: Default::default(),
+        context: Context::default(),
+    };
+    let unresolved = app::check(request.clone(), None);
+    assert!(
+        !unresolved
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_TIMESTAMP_ZONE_MISSING")
+    );
+    request
+        .parameters
+        .insert("pattern".into(), "yyyy-MM-dd".into());
+    let resolved = app::check(request, None);
+    assert_eq!(resolved.outcome, Outcome::Ready, "{resolved:?}");
     for pattern in [
         "seconds",
         "millis",
