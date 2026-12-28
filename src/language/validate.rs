@@ -106,11 +106,32 @@ pub(super) fn replacement_for_advice(
     range: Range<usize>,
     replacement_len: usize,
 ) -> bool {
-    let blocks = |diagnostic: &&Diagnostic| {
-        diagnostic.severity == Severity::Error || crate::app::is_unanswered_blocking(diagnostic)
-    };
     let after = check(pipeline, repaired, Evidence::default(), false, None);
-    let mut remaining = after.diagnostics.iter().filter(blocks).peekable();
+    replacement_preserves_blockers(
+        &after.diagnostics,
+        || {
+            let pipeline = super::parser::read_query(original)?;
+            Some(check(&pipeline, original, Evidence::default(), false, None).diagnostics)
+        },
+        range,
+        replacement_len,
+        false,
+    )
+}
+
+pub(super) fn replacement_preserves_blockers(
+    after: &[Diagnostic],
+    before: impl FnOnce() -> Option<Vec<Diagnostic>>,
+    range: Range<usize>,
+    replacement_len: usize,
+    allow_changed_findings: bool,
+) -> bool {
+    let blocks = |diagnostic: &&Diagnostic| {
+        diagnostic.code != "CQL_ANSWER_REQUIRED"
+            && (diagnostic.severity == Severity::Error
+                || crate::app::is_unanswered_blocking(diagnostic))
+    };
+    let mut remaining = after.iter().filter(blocks).peekable();
     if remaining.peek().is_none() {
         return true;
     }
@@ -134,22 +155,26 @@ pub(super) fn replacement_for_advice(
     {
         return false;
     }
-    let Some(original_pipeline) = super::parser::read_query(original) else {
+    let Some(before) = before() else {
         return false;
     };
-    let before = check(
-        &original_pipeline,
-        original,
-        Evidence::default(),
-        false,
-        None,
-    );
     remaining.all(|diagnostic| {
-        before.diagnostics.iter().filter(blocks).any(|old| {
-            old.code == diagnostic.code
-                && old.severity == diagnostic.severity
-                && old.message == diagnostic.message
-                && old.span.as_ref().map(|span| (span.start, span.end)) == original_span(diagnostic)
+        let Some((start, end)) = original_span(diagnostic) else {
+            return false;
+        };
+        before.iter().filter(blocks).any(|old| {
+            old.span.as_ref().is_some_and(|span| {
+                if allow_changed_findings {
+                    (span.end <= range.start || span.start >= range.end)
+                        && (span.start == start || span.start < end && start < span.end)
+                } else {
+                    span.start == start
+                        && span.end == end
+                        && old.code == diagnostic.code
+                        && old.severity == diagnostic.severity
+                        && old.message == diagnostic.message
+                }
+            })
         })
     })
 }
@@ -798,7 +823,7 @@ struct Checker<'a> {
     after_aggregate: bool,
     /// The advice about the words of this stage, until the one error about a text search behind an
     /// aggregate takes it.
-    late_text: Option<String>,
+    late_text: Option<(String, Option<Range<usize>>)>,
     ordered_input: bool,
     unknown_rows: bool,
     aggregate_parents: Vec<&'static str>,
@@ -964,18 +989,24 @@ impl Checker<'_> {
     fn free_text(&mut self, call: Option<&Call>) {
         self.opaque_reads = true;
         if self.after_aggregate
-            && let Some(advice) = self.late_text.take()
+            && let Some((advice, range)) = self.late_text.take()
         {
-            let message = self
+            let (message, parser_range) = self
                 .stage_range
                 .filter(|_| self.advises)
                 .and_then(|(start, end)| {
                     advice::late_text(self.query, start..end, &advice, self.projected_input.as_ref())
                 })
                 .unwrap_or_else(|| {
-                    "Free-text filters must precede the first aggregate; use a field comparison after aggregation.".into()
+                    ("Free-text filters must precede the first aggregate; use a field comparison after aggregation.".into(), false)
                 });
             self.emit("CQL_FREE_TEXT_AFTER_AGGREGATE", message, call, false);
+            if parser_range
+                && let Some(range) = range
+                && let Some(diagnostic) = self.diagnostics.last_mut()
+            {
+                diagnostic.span = Some(Box::new(span(self.query, range.start, range.end)));
+            }
         }
     }
     fn show_step_command(&mut self, first_diagnostic: usize) {
@@ -995,6 +1026,38 @@ impl Checker<'_> {
             return;
         }
         let stage = &self.query[start..end];
+        if let Some((range, message)) =
+            advice::limit_sorted_rows(self.query, start..end, &self.command_repairs)
+        {
+            self.replace_step_message(first_diagnostic, message, false);
+            if let Some(diagnostic) = self.diagnostics[first_diagnostic..]
+                .iter_mut()
+                .find(|d| d.message.contains("Set the limit on the preceding sort"))
+            {
+                diagnostic.span = Some(Box::new(span(self.query, range.start, range.end)));
+            }
+            return;
+        }
+        if self.diagnostics[first_diagnostic..].iter().any(|d| {
+            d.code == "CQL_FILTER_GLUED_TEXT"
+                && d.span.as_ref().is_some_and(|span| span.start == start)
+                && d.message.starts_with(advice::FIXED_FILTER_VALUE)
+                && d.message.contains(" Write ")
+        }) && stage
+            .split_whitespace()
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("where"))
+        {
+            let stage_diagnostics = self.diagnostics.split_off(first_diagnostic);
+            self.diagnostics
+                .extend(stage_diagnostics.into_iter().filter(|d| {
+                    !matches!(
+                        d.code.as_str(),
+                        "CQL_BARE_COMMAND_WORD" | "CQL_FOREIGN_STEP"
+                    )
+                }));
+            return;
+        }
         let command = if self.after_aggregate && stage.trim().eq_ignore_ascii_case("count") {
             None
         } else {
@@ -1006,6 +1069,24 @@ impl Checker<'_> {
                 self.after_aggregate,
             )
         };
+        if command.is_none()
+            && self.diagnostics[first_diagnostic..]
+                .iter()
+                .any(|d| d.code == "CQL_FUNCTION_FILTER_COMPOSITION")
+            && let Some(advisory) = self.diagnostics[first_diagnostic..]
+                .iter()
+                .find(|d| d.code == "CQL_BARE_COMMAND_WORD" && d.message.contains(". Leave out "))
+                .cloned()
+        {
+            self.replace_step_message(first_diagnostic, advisory.message, false);
+            if let Some(error) = self.diagnostics[first_diagnostic..]
+                .iter_mut()
+                .find(|d| d.code == "CQL_FUNCTION_FILTER_COMPOSITION")
+            {
+                error.span = advisory.span;
+            }
+            return;
+        }
         let recognized = command.is_some();
         let preserve_bare_warning =
             stage
@@ -1022,7 +1103,24 @@ impl Checker<'_> {
             message.contains(" Write ") || message.starts_with("Leave out ")
         });
         if let Some(message) = command {
+            let whole = message.starts_with("Match the text ")
+                || message.starts_with("Use a field comparison. Write ");
             self.replace_step_message(first_diagnostic, message, preserve_bare_warning);
+            if whole
+                && let Some(primary) = self.diagnostics[first_diagnostic..]
+                    .iter_mut()
+                    .find(|d| d.message.contains(" Write "))
+            {
+                primary.span = Some(Box::new(span(self.query, start, end)));
+            }
+        }
+        if recognized {
+            let diagnostics = self.diagnostics.split_off(first_diagnostic);
+            self.diagnostics
+                .extend(diagnostics.into_iter().filter(|diagnostic| {
+                    diagnostic.code != "CQL_FILTER_GLUED_TEXT"
+                        || !diagnostic.message.starts_with(advice::FIXED_FILTER_VALUE)
+                }));
         }
         let diagnostics = &mut self.diagnostics[first_diagnostic..];
         if !recognized && diagnostics.iter().any(|d| d.message.contains(" Write ")) {
@@ -1500,7 +1598,7 @@ impl Checker<'_> {
                 .get(index)
                 .filter(|range| !range.is_empty())
                 .map(|range| (range.start, range.end));
-            self.late_text = Some(String::new());
+            self.late_text = Some((String::new(), None));
             for (_, advice) in p.advisories.iter().filter(|(stage, _)| *stage == index) {
                 if after_aggregate
                     && !unknown_rows
@@ -1512,7 +1610,7 @@ impl Checker<'_> {
                             | "CQL_FIELD_EXISTS_TEXT"
                     )
                 {
-                    self.late_text = Some(advice.message.clone());
+                    self.late_text = Some((advice.message.clone(), advice.range.clone()));
                     continue;
                 }
                 // A name that an earlier step wrote is one field for certain.
@@ -3122,6 +3220,36 @@ impl Checker<'_> {
             _ => {}
         }
     }
+    fn is_borrowed_predicate_argument(&self, text: &str) -> bool {
+        let Some((start, end)) = self.stage_range else {
+            return false;
+        };
+        self.diagnostics.iter().rev().any(|diagnostic| {
+            diagnostic.code == "CQL_FILTER_GLUED_TEXT"
+                && diagnostic.message.starts_with(advice::FIXED_FILTER_VALUE)
+                && diagnostic
+                    .span
+                    .as_ref()
+                    .filter(|span| span.start >= start && span.end <= end)
+                    .and_then(|span| self.query.get(span.start..span.end))
+                    .is_some_and(|written| {
+                        let folded = written.to_ascii_lowercase();
+                        ["regex", "cidr"].iter().any(|name| {
+                            folded.match_indices(name).any(|(at, name)| {
+                                let tail =
+                                    advice::filter_scope::trivia(&written[at + name.len()..]);
+                                tail.strip_prefix('(').is_some_and(|argument| {
+                                    matches!(
+                                        super::parser::read_value(argument, 0),
+                                        Some((Pattern::Text(value), _)) if value == text
+                                    )
+                                })
+                            })
+                        })
+                    })
+        })
+    }
+
     fn check_or_free_text(&mut self, f: &Filter) {
         fn collect<'a>(xs: &'a [Filter], out: &mut Vec<&'a Filter>) {
             for x in xs {
@@ -3139,7 +3267,11 @@ impl Checker<'_> {
                     Filter::Compare { field, .. } => Some(field.as_str()),
                     _ => None,
                 }) && let Some(text) = alternatives.iter().find_map(|x| match x {
-                    Filter::Text(Pattern::Text(text)) if text != "&&" => Some(text.as_str()),
+                    Filter::Text(Pattern::Text(text))
+                        if text != "&&" && !self.is_borrowed_predicate_argument(text) =>
+                    {
+                        Some(text.as_str())
+                    }
                     _ => None,
                 }) {
                     self.emit(
@@ -3585,17 +3717,19 @@ impl Checker<'_> {
                 self.function(c, tables, false, negated, false);
                 if self.advises
                     && let Some((start, _)) = self.stage_range
-                    && advice::filter_scope::foreign_predicate(&c.name)
                 {
                     for diagnostic in &mut self.diagnostics[before..] {
-                        if diagnostic.code == "CQL_UNSUPPORTED_FUNCTION" {
-                            advice::filter_scope::predicate_message(
+                        if diagnostic.code == "CQL_UNSUPPORTED_FUNCTION"
+                            && let Some(range) = advice::filter_scope::predicate_message(
                                 self.query,
                                 start,
                                 c.start..c.end,
                                 c,
                                 &mut diagnostic.message,
-                            );
+                            )
+                        {
+                            diagnostic.span =
+                                Some(Box::new(span(self.query, range.start, range.end)));
                         }
                     }
                 }

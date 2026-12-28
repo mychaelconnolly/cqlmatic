@@ -124,6 +124,9 @@ pub(super) fn sort(
     implicit_limit: &str,
 ) -> Option<String> {
     let arguments = words_with_commas(source, true);
+    let begins_with_by = arguments
+        .first()
+        .is_some_and(|word| word.eq_ignore_ascii_case("by"));
     let (mut rest, mut default, mut limit) = match arguments.as_slice() {
         [by, tail @ ..] if by.eq_ignore_ascii_case("by") => (tail, "desc", "max".to_owned()),
         tail if command == "order" => (tail, "desc", "max".to_owned()),
@@ -140,7 +143,8 @@ pub(super) fn sort(
         };
         rest = tail;
     }
-    if let [keys @ .., order] = rest
+    if !begins_with_by
+        && let [keys @ .., order] = rest
         && keys.contains(&",")
         && keys
             .iter()
@@ -163,8 +167,13 @@ pub(super) fn sort(
         } else {
             (signed.unwrap_or(default), tail)
         };
-        let key = alias_name(key).or_else(|| default_aggregate_field(previous_aggregate?, key))?;
-        let key = field(projected_time(&key, bucketed));
+        let key = if command == "order by" {
+            field(safe_field(key)?)
+        } else {
+            let key =
+                alias_name(key).or_else(|| default_aggregate_field(previous_aggregate?, key))?;
+            field(projected_time(&key, bucketed))
+        };
         if !seen.insert(key.clone()) {
             return None;
         }

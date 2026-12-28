@@ -567,7 +567,8 @@ pub(in crate::language) fn aggregate_division(
     range: Range<usize>,
     projected: &BTreeSet<String>,
 ) -> Option<String> {
-    let (target, source) = assigned(query.get(range.clone())?, &["="])?;
+    let stage = without_comments(query.get(range.clone())?);
+    let (target, source) = assigned(stage.trim_end(), &["="])?;
     if projected.contains(&target) {
         return None;
     }

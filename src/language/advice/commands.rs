@@ -9,6 +9,7 @@ pub(super) mod slips;
 use assignments::{assignment_form, assignments, elapsed_seconds, rescales_own_value};
 use conditions::{
     comparison, has_time_operand, mentions_any, mentions_location_column, single_search_text,
+    where_filter,
 };
 use row_forms::{lookup, project, rename_fields, sort, top_metric};
 
@@ -22,7 +23,9 @@ pub(in crate::language) fn message(
     after_aggregate: bool,
 ) -> Option<String> {
     let source = query.get(range.clone())?;
-    let after_pipe = query[..range.start].trim_end().ends_with('|');
+    let after_pipe = query[..range.start]
+        .rsplit_once('|')
+        .is_some_and(|(_, tail)| super::filter_scope::trivia(tail).is_empty());
     let bucketed = repairs.is_some_and(|repairs| {
         repairs
             .ranges
@@ -30,11 +33,38 @@ pub(in crate::language) fn message(
             .ok()
             .is_some_and(|index| follows_bucket(query, repairs.ranges, index))
     });
-    let mut advice = suggestion(source, after_pipe, bucketed)?;
-    add_initial_search(&mut advice, source, &query[..range.start]);
-    if let Some(step) = repairs.and_then(|repairs| repairs.step(query, range.start)) {
+    let repaired = repairs.and_then(|repairs| repairs.step(query, range.start));
+    if command_parts(source).0.eq_ignore_ascii_case("where") {
+        let cleaned = without_comments(source);
+        let (_, body) = command_parts(&cleaned);
+        if repaired.is_some_and(|step| !step.has_instruction()) {
+            return Some("Use a field comparison or a test() filter.".into());
+        }
+        if let Some(form) = where_filter(body)
+            && repaired.is_none_or(|step| step.form == form)
+            && let Some(message) = where_message(query, range.clone(), form)
+        {
+            return Some(message);
+        }
+    }
+    if let Some(step) = repaired.filter(|step| step.has_instruction()) {
         return Some(step.message(false));
     }
+    if after_pipe && let Some(tail) = filter_tail(source, false) {
+        let prefix = tail.opening();
+        let prefix = format!("{prefix} {}", tail.assumption);
+        let mut message = prefix.trim_end().to_owned();
+        if let Some(form) = &tail.form {
+            match filter_edit(query, range.clone(), form) {
+                FilterEdit::Exact => message.push_str(&format!(" Write {form}.")),
+                FilterEdit::ForbiddenRows => message = tail.forbidden_rows(),
+                FilterEdit::Blocked => {}
+            }
+        }
+        return Some(message);
+    }
+    let mut advice = suggestion(source, after_pipe, bucketed)?;
+    add_initial_search(&mut advice, source, &query[..range.start]);
     if mentions_location_column(source) && earlier_location_command(query, range.start, repairs) {
         let mut location = "Each ipLocation() output starts with the input field name.".to_owned();
         add_example("iplocation", &mut location);
@@ -76,10 +106,40 @@ pub(in crate::language) fn message(
             .zip(advice.intro)
             .find_map(|(form, intro)| {
                 let form = form.filter(|form| replacement_ready(query, range.clone(), form))?;
-                Some(format!("{intro} Write {form}."))
+                Some(format!("{intro} Write {form}.{}", folded_text_note(&form)))
             })
             .unwrap_or_else(|| advice.why.into()),
     )
+}
+
+fn where_message(query: &str, range: Range<usize>, form: String) -> Option<String> {
+    if !super::checked_filter_edit(query, range.clone(), &form) {
+        return None;
+    }
+    let mut message = format!("Use a field comparison. Write {form}.");
+    let pipeline = parser::read_query(&form)?;
+    if let Some((node, bare)) = parser::bare_comparisons(&pipeline, &form).first() {
+        let op = if bare.op == "=" { "==" } else { "!=" };
+        let word = &bare.word;
+        let test = format!("test({} {op} {word})", super::field_operand(&bare.field));
+        match pipeline.steps.as_slice() {
+            [Step::Filter(Filter::Compare { .. })] => {
+                if super::checked_filter_edit(query, range, &test) {
+                    message.push_str(&format!(" For the field {word}, write {test}."));
+                }
+            }
+            // Every term of an `and` can move into a step of its own, a term of an `or` cannot.
+            [Step::Filter(Filter::And(terms))]
+                if terms.iter().any(|term| std::ptr::eq(term, *node)) =>
+            {
+                message.push_str(&format!(
+                    " This compares with the text {word}. For a field of that name, write {test} as a step of its own."
+                ));
+            }
+            _ => message.push_str(&format!(" This compares with the text {word}.")),
+        }
+    }
+    Some(message)
 }
 
 pub(in crate::language) fn recognizes_step(query: &str, range: Range<usize>) -> bool {
@@ -665,7 +725,12 @@ fn suggestion(source: &str, after_pipe: bool, bucketed: bool) -> Option<Suggesti
             if matches!(command.as_str(), "filter" | "having") && !after_pipe {
                 return None;
             }
-            let own = comparison(&command, body);
+            let own = if command == "where" {
+                where_filter(body)
+            } else {
+                None
+            }
+            .or_else(|| comparison(&command, body));
             if own.is_none()
                 && !body.contains(['=', '<', '>'])
                 && !(command == "search" && single_search_text(body).is_some())
@@ -732,7 +797,7 @@ impl<'a> CommandRepairs<'a> {
             .get_or_init(|| repair(query, self.ranges))
             .as_ref()?
             .iter()
-            .find(|step| step.start == start && step.has_instruction())
+            .find(|step| step.start == start)
     }
 }
 
@@ -754,11 +819,12 @@ impl RepairedStep {
             return format!("Leave out {}: {reason}.", self.source);
         }
         let form = &self.form;
+        let note = folded_text_note(form);
         if !named {
-            return format!("{} Write {form}.", self.intro.unwrap_or_default());
+            return format!("{} Write {form}.{note}", self.intro.unwrap_or_default());
         }
         let command = self.source.split_whitespace().next().unwrap_or_default();
-        format!("For {command}, write {form}.")
+        format!("For {command}, write {form}.{note}")
     }
 }
 
@@ -833,6 +899,210 @@ fn follows_bucket(query: &str, ranges: &[Range<usize>], index: usize) -> bool {
         .and_then(|previous| query.get(ranges[previous].clone()))
         .and_then(|source| source.trim_start().split_once('('))
         .is_some_and(|(name, _)| name.eq_ignore_ascii_case("bucket"))
+}
+
+pub(in crate::language) struct FilterTail {
+    pub function: &'static str,
+    pub form: Option<String>,
+    pub assumption: &'static str,
+}
+
+impl FilterTail {
+    pub(in crate::language) fn opening(&self) -> &'static str {
+        match self.function {
+            "groupBy" => "Use groupBy() to aggregate rows by field.",
+            "sort" => "Use sort() to order rows.",
+            _ => "Use a row limit.",
+        }
+    }
+
+    pub(in crate::language) fn forbidden_rows(&self) -> String {
+        format!(
+            "Use {}() in a pipeline that permits row operations.",
+            self.function
+        )
+    }
+}
+
+pub(in crate::language) fn filter_tail(source: &str, inline: bool) -> Option<FilterTail> {
+    let cleaned = without_comments(source);
+    let tokens = words_with_commas(&cleaned, true);
+    let mut rest = tokens.as_slice();
+    let mut forms = Vec::new();
+    let mut grouping = false;
+    let mut function = "head";
+    let mut assumption = "";
+    let word = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    let starts = |tail: &[&str]| match tail {
+        [command, by, ..]
+            if word(by, "by")
+                && ["group", "order", "sort"]
+                    .iter()
+                    .any(|name| word(command, name)) =>
+        {
+            true
+        }
+        [keyword, ..] => word(keyword, "having") || word(keyword, "limit"),
+        _ => false,
+    };
+    if let [group, by, keys @ ..] = rest
+        && word(group, "group")
+        && word(by, "by")
+    {
+        grouping = true;
+        function = "groupBy";
+        let end = (1..keys.len())
+            .find(|&i| starts(&keys[i..]))
+            .unwrap_or(keys.len());
+        let fields = keys[..end].join(" ");
+        let fields = fields
+            .split(',')
+            .map(str::trim)
+            .map(|key| alias_name(key).map(|name| field(&name)))
+            .collect::<Option<Vec<_>>>()?;
+        if fields.is_empty() {
+            return None;
+        }
+        forms.push(format!("groupBy([{}], limit=max)", fields.join(", ")));
+        rest = &keys[end..];
+        if let [having, condition @ ..] = rest
+            && word(having, "having")
+        {
+            let end = (1..condition.len())
+                .find(|&i| starts(&condition[i..]))
+                .unwrap_or(condition.len());
+            let condition_text = condition[..end].join(" ");
+            let condition_text = count_result(&condition_text);
+            let query = parser::read_query(&condition_text)?;
+            if !matches!(query.steps.as_slice(), [Step::Filter(_)]) {
+                return None;
+            }
+            forms.push(condition_text);
+            rest = &condition[end..];
+        }
+    }
+    let mut ordered = false;
+    if let [command, by, keys @ ..] = rest
+        && (word(command, "order") || word(command, "sort"))
+        && word(by, "by")
+    {
+        ordered = true;
+        if !grouping {
+            function = "sort";
+        }
+        let asc = inline && word(command, "order");
+        let end = (1..keys.len())
+            .find(|&i| word(keys[i], "limit"))
+            .unwrap_or(keys.len());
+        rest = &keys[end..];
+        let keys = keys[..end].join(" ");
+        let mut count = "max".to_owned();
+        if let [limit, n] = rest
+            && word(limit, "limit")
+        {
+            count = whole_count(n)?.to_string();
+            rest = &[];
+        }
+        let mut output = Vec::new();
+        let mut directions = Vec::new();
+        let mut qualified = !rest.is_empty() || count != "max";
+        let mut implicit = false;
+        let mut null_order = false;
+        for key in words_with_commas(&keys, true).split(|key| *key == ",") {
+            let [name, trailing @ ..] = key else {
+                return None;
+            };
+            let trailing = match trailing {
+                [direction, rest @ ..] if word(direction, "asc") || word(direction, "desc") => {
+                    qualified = true;
+                    directions.push(direction.to_ascii_lowercase());
+                    rest
+                }
+                rest => {
+                    implicit = true;
+                    directions.push(if asc { "asc" } else { "desc" }.into());
+                    rest
+                }
+            };
+            match trailing {
+                [] => {}
+                [nulls, end]
+                    if word(nulls, "nulls") && (word(end, "first") || word(end, "last")) =>
+                {
+                    null_order = true;
+                    qualified = true;
+                }
+                _ => return None,
+            }
+            let name = count_result(name);
+            let name = alias_name(&name)?;
+            let name = if inline {
+                name.as_str()
+            } else {
+                projected_time(&name, false)
+            };
+            output.push(field(name));
+        }
+        if inline && !qualified && output.len() == 1 && keys.starts_with('"') {
+            return None;
+        }
+        if implicit {
+            assumption = if asc {
+                "Keys without a direction use ascending SQL order."
+            } else {
+                "Keys without a direction use descending order."
+            };
+        }
+        if null_order {
+            return Some(FilterTail {
+                function,
+                form: None,
+                assumption,
+            });
+        }
+        let order = if directions.iter().all(|dir| dir == &directions[0]) {
+            directions.remove(0)
+        } else {
+            format!("[{}]", directions.join(", "))
+        };
+        let fields = if output.len() == 1 {
+            output.remove(0)
+        } else {
+            format!("[{}]", output.join(", "))
+        };
+        forms.push(format!("sort({fields}, order={order}, limit={count})"));
+    }
+    if let [limit, n] = rest
+        && word(limit, "limit")
+        && !ordered
+    {
+        forms.push(format!("head({})", whole_count(n)?));
+        rest = &[];
+    }
+    if forms.is_empty() {
+        return None;
+    }
+    Some(FilterTail {
+        function,
+        form: rest.is_empty().then(|| forms.join(" | ")),
+        assumption,
+    })
+}
+
+fn whole_count(text: &str) -> Option<u32> {
+    text.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| text.parse().ok())?
+}
+
+fn count_result(text: &str) -> String {
+    if let Some(stem) = text.get(..8)
+        && stem.eq_ignore_ascii_case("count(*)")
+    {
+        format!("_count{}", &text[8..])
+    } else {
+        text.into()
+    }
 }
 
 fn command_parts(source: &str) -> (&str, &str) {
@@ -936,6 +1206,56 @@ fn row_limit(arguments: &[&str]) -> Option<u32> {
     option(count, "limit").unwrap_or(count).parse().ok()
 }
 
+pub(in crate::language) fn limit_sorted_rows(
+    query: &str,
+    range: Range<usize>,
+    repairs: &CommandRepairs<'_>,
+) -> Option<Advice> {
+    let source = without_comments(query.get(range.clone())?);
+    let (keyword, body) = command_parts(&source);
+    if !["limit", "take"]
+        .iter()
+        .any(|word| keyword.eq_ignore_ascii_case(word))
+    {
+        return None;
+    }
+    let limit = u64::from(row_limit(&words(body))?);
+    let index = repairs
+        .ranges
+        .binary_search_by_key(&range.start, |step| step.start)
+        .ok()?;
+    let previous = repairs.ranges.get(index.checked_sub(1)?)?;
+    let source = query.get(previous.clone())?;
+    if crate::app::takes_parameters(source) {
+        return None;
+    }
+    let pipeline = parser::read_query(source)?;
+    let [Step::Call(sort)] = pipeline.steps.as_slice() else {
+        return None;
+    };
+    if !sort.name.eq_ignore_ascii_case("sort") {
+        return None;
+    }
+    let limit = limit.min(super::super::validate::row_cap(sort, Some(limit))?);
+    let head = Call::new(
+        "head",
+        vec![Arg {
+            name: None,
+            value: Value::Number(limit.to_string()),
+        }],
+    );
+    let form = ordered_rows(sort, &head, "head", limit, |_| true)?;
+    let range = previous.start..range.end;
+    if super::checked_filter_edit(query, range.clone(), &form) {
+        Some((
+            range,
+            format!("Set the limit on the preceding sort to keep its order. Write {form}."),
+        ))
+    } else {
+        None
+    }
+}
+
 fn bin_arguments<'a>(arguments: &[&'a str]) -> Option<(&'a str, &'a str)> {
     let [first, second] = arguments else {
         return None;
@@ -954,8 +1274,10 @@ fn fused_candidates(
     bucketed: bool,
     current_form: Option<&str>,
 ) -> Option<(Vec<Candidate>, Candidate, bool)> {
-    let (command, body) = command_parts(source);
-    let (next_command, next_body) = command_parts(next);
+    let source = without_comments(source);
+    let next = without_comments(next);
+    let (command, body) = command_parts(&source);
+    let (next_command, next_body) = command_parts(&next);
     if ["sort", "order"]
         .iter()
         .any(|name| command.eq_ignore_ascii_case(name))
@@ -1133,7 +1455,11 @@ fn repair(query: &str, ranges: &[Range<usize>]) -> Option<Vec<RepairedStep>> {
     let mut stages = ranges.iter().enumerate().peekable();
     while let Some((index, range)) = stages.next() {
         let source = query.get(range.clone())?;
-        let after_pipe = query[..range.start].trim_end().ends_with('|');
+        let previous_end = index
+            .checked_sub(1)
+            .map_or(0, |previous| ranges[previous].end);
+        let after_pipe =
+            super::filter_scope::trivia(&query[previous_end..range.start]).starts_with('|');
         bucketed |= follows_bucket(query, ranges, index);
         let mapped_source = if mentions_location_column(source) {
             location_prefix.and_then(|input| mapped_location_source(source, input))
@@ -1636,6 +1962,14 @@ fn without_comments(source: &str) -> String {
             && let Some(length) = comment(rest)
         {
             rest = &rest[length..];
+            continue;
+        }
+        if !quoted && matches!(ch, '\n' | '\r') {
+            kept.truncate(kept.trim_end().len());
+            if !kept.is_empty() {
+                kept.push(' ');
+            }
+            rest = rest.trim_start();
             continue;
         }
         if ch == '"' && !escaped {
@@ -2305,6 +2639,7 @@ fn top(fields: &[&str], by: Option<&[&str]>, limit: u32) -> Option<String> {
 }
 
 pub(in crate::language) fn rare_phrase(source: &str) -> bool {
+    let source = without_comments(source);
     source
         .split_once(char::is_whitespace)
         .is_some_and(|(_, body)| ranking_phrase(&words(body)))

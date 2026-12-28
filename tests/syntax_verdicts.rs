@@ -1043,7 +1043,7 @@ fn local_diagnostics_point_to_their_stage_or_token() {
             2,
             "SELECT name FROM events",
         ),
-        ("one=1\n| x=null", "CQL_NULL_TEXT", 2, "null"),
+        ("one=1\n| x=null", "CQL_NULL_TEXT", 2, "x=null"),
         (
             "one=1\n| a=1 AND b=2 OR c=3",
             "CQL_OR_PRECEDENCE",

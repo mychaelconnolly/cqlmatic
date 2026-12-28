@@ -14,7 +14,11 @@ use crate::{
     catalog::{self, Effect, Function},
     contracts::{Diagnostic, DiagnosticClass},
 };
-use std::{collections::BTreeSet, net::IpAddr, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
+    ops::Range,
+};
 
 mod arguments;
 mod brackets;
@@ -26,7 +30,7 @@ pub(super) mod slips;
 pub(super) use arguments::{ArgumentForm, argument_form};
 
 pub(super) use commands::{
-    CommandRepairs, QUOTE_COMMAND, add_example, aggregate_phrase, delta_phrase,
+    CommandRepairs, QUOTE_COMMAND, add_example, aggregate_phrase, delta_phrase, limit_sorted_rows,
     message as step_command, rare_phrase, recognizes_step, repair_failure, replacement_ready,
 };
 
@@ -82,13 +86,19 @@ fn command_stage_ranges(input: &str, stage: usize) -> Option<Vec<Range<usize>>> 
 
 /// The length of the step that starts `source`, without the space and the comments behind it.
 fn command_stage_length(source: &str) -> usize {
+    clause_length(source, true)
+}
+
+pub(super) fn clause_length(source: &str, single_line: bool) -> usize {
     let (mut depth, mut quoted, mut escaped) = (0_usize, false, false);
     let mut end = 0;
     let mut chars = source.char_indices().peekable();
     while let Some((index, ch)) = chars.next() {
         if !quoted {
             match ch {
-                '|' | '}' | ';' | '\n' if depth == 0 => return end,
+                '|' | '}' | ';' if depth == 0 => return end,
+                ')' | ']' if depth == 0 && !single_line => return end,
+                '\n' if depth == 0 && single_line => return end,
                 '(' | '[' | '{' => depth += 1,
                 ')' | ']' | '}' => depth = depth.saturating_sub(1),
                 '/' => {
@@ -137,9 +147,11 @@ type Advice = (Range<usize>, String);
 const LONGEST: usize = 120;
 /// How many terms of a stage are searched for the wrong part. A stage can have thousands.
 const TERMS: usize = 32;
+pub(super) const FIXED_FILTER_VALUE: &str = "A filter compares with a fixed value.";
 const FIXED: &str = "A filter compares a field with a fixed value.";
 const CALCULATED: &str = "test(length(CommandLine) > 100)";
 const SUCH: &str = "a form such as ";
+const OWN_STEP: &str = " as a step of its own, between pipes.";
 const CONDITION: &str =
     "CQL has no ? operator. Write a call such as if(a > 5, then=\"x\", else=\"y\").";
 const OUTPUT_NAME: &str = "An aggregate names its output with as=.";
@@ -193,7 +205,425 @@ pub(super) fn slip_failure(input: &str, stop: &Stop) -> Option<Failure> {
     })
 }
 
+pub(super) use commands::filter_tail;
+
+pub(super) fn checked_filter_edit(input: &str, range: Range<usize>, replacement: &str) -> bool {
+    matches!(filter_edit(input, range, replacement), FilterEdit::Exact)
+}
+
+pub(super) enum FilterEdit {
+    Exact,
+    ForbiddenRows,
+    Blocked,
+}
+
+pub(super) fn filter_edit(input: &str, range: Range<usize>, replacement: &str) -> FilterEdit {
+    if !short(replacement) || input.get(range.clone()).is_none() {
+        return FilterEdit::Blocked;
+    }
+    let mut repaired = input.to_owned();
+    repaired.replace_range(range.clone(), replacement);
+    thread_local! {
+        static CHECKING_EDIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    CHECKING_EDIT.with(|checking| {
+        if checking.replace(true) {
+            return FilterEdit::Blocked;
+        }
+        struct Reset<'a>(&'a std::cell::Cell<bool>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let _reset = Reset(checking);
+        let check = |query| {
+            crate::app::check(
+                crate::contracts::CheckRequest {
+                    schema_version: 1,
+                    id: None,
+                    query,
+                    parameters: Default::default(),
+                    context: Default::default(),
+                },
+                None,
+            )
+        };
+        let after = check(repaired);
+        let start = range.start;
+        if super::validate::replacement_preserves_blockers(
+            &after.diagnostics,
+            || Some(check(input.to_owned()).diagnostics),
+            range,
+            replacement.len(),
+            true,
+        ) {
+            FilterEdit::Exact
+        } else if after.diagnostics.iter().any(|diagnostic| {
+            matches!(
+                diagnostic.code.as_str(),
+                "CQL_FILTER_QUERY_REQUIRED" | "CQL_BRANCH_FUNCTION"
+            ) && diagnostic
+                .span
+                .as_ref()
+                .is_some_and(|span| span.start < start + replacement.len() && start < span.end)
+        }) {
+            FilterEdit::ForbiddenRows
+        } else {
+            FilterEdit::Blocked
+        }
+    })
+}
 pub(super) use commands::slips::{aggregate_division, aggregate_stage_alias};
+
+pub(super) fn row_clause_failure(input: &str, stop: &Stop) -> Option<Failure> {
+    for &start in stop
+        .terms
+        .iter()
+        .rev()
+        .take(TERMS)
+        .filter(|&&start| start >= stop.stage)
+    {
+        if !input[start..]
+            .split_whitespace()
+            .next()
+            .is_some_and(|word| {
+                ["group", "order", "sort", "limit"]
+                    .iter()
+                    .any(|head| word.eq_ignore_ascii_case(head))
+            })
+        {
+            continue;
+        }
+        let before = input[stop.stage..start].trim_end();
+        let inline = !before.is_empty();
+        if inline
+            && !parser::read_query(before).is_some_and(|p| {
+                matches!(
+                    p.steps.as_slice(),
+                    [Step::Filter(
+                        Filter::Compare { .. } | Filter::And(_) | Filter::Or(_)
+                    )]
+                )
+            })
+        {
+            continue;
+        }
+        let end = start + clause_length(&input[start..], false);
+        if !(start..end).contains(&stop.pos) {
+            continue;
+        }
+        let Some(tail) = filter_tail(&input[start..end], inline) else {
+            continue;
+        };
+        let range = start..end;
+        let mut message = if inline {
+            let word = input[start..end].split_whitespace().next()?;
+            format!("{word} is searched as event text.")
+        } else {
+            tail.opening().to_owned()
+        };
+        if !tail.assumption.is_empty() {
+            message.push(' ');
+            message.push_str(tail.assumption);
+        }
+        if let Some(form) = &tail.form {
+            let form = if inline {
+                format!("| {form}")
+            } else {
+                form.clone()
+            };
+            match filter_edit(input, range.clone(), &form) {
+                FilterEdit::Exact => message.push_str(&format!(" Write {form}.")),
+                FilterEdit::ForbiddenRows => message = tail.forbidden_rows(),
+                FilterEdit::Blocked => {}
+            }
+        }
+        return Some(parser::syntax_failure(input, range, message));
+    }
+    None
+}
+
+pub(super) fn comparison_call_failure(input: &str, stop: &Stop) -> Option<Failure> {
+    if !matches!(
+        stop.failure.diagnostic.code.as_str(),
+        "CQL_SYNTAX" | "CQL_UNSUPPORTED_SYNTAX"
+    ) {
+        return None;
+    }
+    stop.terms.iter().rev().take(TERMS).find_map(|&start| {
+        if start < stop.stage || start > stop.pos {
+            return None;
+        }
+        let (range, message) = comparison_call(input, stop.stage, start)?;
+        range
+            .contains(&stop.pos)
+            .then(|| parser::syntax_failure(input, range, message))
+    })
+}
+
+pub(super) fn predicate_edit(
+    input: &str,
+    stage: usize,
+    start: usize,
+    terms: &[usize],
+) -> Option<Advice> {
+    let reader = Reader::at(input, &(stage..start), start);
+    let (name, end) = parser::read_name(input, start)?;
+    let at = reader.skip(end);
+    let (op, _, _) = reader.sign(at)?;
+    if !matches!(op, "=" | "!=") {
+        return None;
+    }
+    let rhs = reader.skip(at + op.len());
+    let (function, end) = parser::read_name(input, rhs)?;
+    let spec = catalog::function(&function)?;
+    let parameter = match spec.name {
+        "cidr" => "subnet",
+        "regex" => "regex",
+        "wildcard" => "pattern",
+        _ => return None,
+    };
+    let open = reader.skip(end);
+    if !reader.rest(open).starts_with('(') {
+        return None;
+    }
+    let separated = open != end;
+    let literal = parser::read_value(input, open + 1)
+        .filter(|(value, _)| matches!(value, Pattern::Regex { .. }));
+    let close = literal
+        .as_ref()
+        .map(|(_, end)| reader.skip(*end))
+        .filter(|&end| reader.rest(end).starts_with(')'))
+        .or_else(|| reader.closing(open))?;
+    let mut values = BTreeMap::new();
+    for argument in parts(&input[open + 1..close]) {
+        let (key, value) = parser::read_name(argument, 0)
+            .and_then(|(key, end)| {
+                Some((
+                    key,
+                    argument[end..].trim_start().strip_prefix('=')?.trim_start(),
+                ))
+            })
+            .unwrap_or_else(|| (parameter.into(), argument));
+        if values.insert(key, value).is_some() {
+            return None;
+        }
+    }
+    let argument = values.remove(parameter)?;
+    if separated && (spec.name != "cidr" || !argument.starts_with(['"', '['])) {
+        return None;
+    }
+    let (stage_form, form) = match spec.name {
+        "cidr" if values.is_empty() => {
+            let prefix = if op == "!=" { "!" } else { "" };
+            (
+                true,
+                format!("{prefix}cidr({}, subnet={argument})", field(&name)),
+            )
+        }
+        "regex" => {
+            let (pattern, end) = parser::read_value(argument, 0)?;
+            if end != argument.len() {
+                return None;
+            }
+            let explicit_flags = values.remove("flags");
+            let regex = match pattern {
+                Pattern::Regex { pattern, flags }
+                    if values.is_empty() && explicit_flags.is_none() =>
+                {
+                    if flags.is_empty() {
+                        format!("/{pattern}/")
+                    } else {
+                        format!("/{pattern}/{flags}")
+                    }
+                }
+                Pattern::Text(pattern) => {
+                    let pattern = parser::regex_text(&pattern)?;
+                    let flags = match explicit_flags {
+                        Some(flags) => match parser::read_value(flags, 0)? {
+                            (Pattern::Text(flags), _) => flags,
+                            _ => return None,
+                        },
+                        None if pattern.contains(['^', '$']) => "m".into(),
+                        None => String::new(),
+                    };
+                    format!("/{pattern}/{flags}")
+                }
+                _ => return None,
+            };
+            if !values.is_empty() {
+                return None;
+            }
+            (false, format!("{}{op}{regex}", field(&name)))
+        }
+        "wildcard" => {
+            let (Pattern::Text(pattern), end) = parser::read_value(argument, 0)? else {
+                return None;
+            };
+            if end != argument.len() {
+                return None;
+            }
+            if let Some(ignore_case) = values.remove("ignoreCase") {
+                if !values.is_empty() || !matches!(ignore_case, "true" | "false") {
+                    return None;
+                }
+                let negation = if op == "!=" { "!" } else { "" };
+                (
+                    true,
+                    format!(
+                        "{negation}wildcard(field={}, pattern={}, ignoreCase={ignore_case})",
+                        field(&name),
+                        quote(&pattern)
+                    ),
+                )
+            } else {
+                if !values.is_empty() {
+                    return None;
+                }
+                (false, format!("{}{op}{}", field(&name), quote(&pattern)))
+            }
+        }
+        _ => return None,
+    };
+    let scope = filter_scope::surrounding_filter(input, stage, start..close + 1)?;
+    let mut range = scope.range;
+    let written = form;
+    let mut form = if scope.negated {
+        filter_scope::negate_filter(&written)?
+    } else {
+        written.clone()
+    };
+    if spec.name == "cidr"
+        && let Some((range, form)) = predicate_disjunction(&reader, &range, &form, terms)
+    {
+        return Some((range, format!("{FIXED_FILTER_VALUE} Write {form}.")));
+    }
+    if ["where", "having"]
+        .iter()
+        .any(|word| reader.is_word(stage, word) && reader.skip(stage + word.len()) == range.start)
+    {
+        range.start = stage;
+    }
+    if stage_form && range.start != stage {
+        form = format!("| {form}");
+    }
+    if checked_filter_edit(input, range.clone(), &form) {
+        Some((range, format!("{FIXED_FILTER_VALUE} Write {form}.")))
+    } else if stage_form && passes(&written) {
+        let step = sentence(&reader.write_step(&(start..close + 1), &written));
+        Some((range, format!("{FIXED_FILTER_VALUE} {step}")))
+    } else {
+        Some((
+            range,
+            format!(
+                "{FIXED_FILTER_VALUE} Use {}() or a field predicate for this condition.",
+                spec.name
+            ),
+        ))
+    }
+}
+
+fn predicate_disjunction(
+    reader: &Reader<'_>,
+    range: &Range<usize>,
+    form: &str,
+    terms: &[usize],
+) -> Option<(Range<usize>, String)> {
+    let start = range.start;
+    let candidates = std::iter::once(start).chain(
+        terms
+            .iter()
+            .copied()
+            .rev()
+            .filter(|&at| (reader.stage..start).contains(&at))
+            .take(TERMS),
+    );
+    let end = start + clause_length(reader.rest(start), false);
+    for at in candidates {
+        let mut condition = reader.text(at..end).to_owned();
+        condition.replace_range(start - at..range.end - at, form);
+        let Some(parsed) = parser::read_query(&condition) else {
+            continue;
+        };
+        let [Step::Filter(filter @ Filter::Or(_))] = parsed.steps.as_slice() else {
+            continue;
+        };
+        let (composed, _) = composition_pipeline(filter)?;
+        let start = terms
+            .iter()
+            .copied()
+            .rev()
+            .filter(|&start| (reader.stage..at).contains(&start))
+            .find(|&start| {
+                ["where", "having"].iter().any(|word| {
+                    reader.is_word(start, word) && reader.skip(start + word.len()) == at
+                })
+            })
+            .unwrap_or(at);
+        let form = if start == reader.stage {
+            composed
+        } else {
+            format!("| {composed}")
+        };
+        let range = start..end;
+        if checked_filter_edit(reader.input, range.clone(), &form) {
+            return Some((range, form));
+        }
+    }
+    None
+}
+
+pub(super) fn comparison_call(input: &str, stage: usize, start: usize) -> Option<Advice> {
+    if let Some(advice) = predicate_edit(input, stage, start, &[]) {
+        return Some(advice);
+    }
+    let reader = Reader::at(input, &(stage..start), start);
+    let (name, end) = parser::read_name(input, start)?;
+    let at = reader.skip(end);
+    let (written, _, _) = reader.sign(at)?;
+    if !matches!(written, "=" | "!=") {
+        return None;
+    }
+    let right = reader.skip(at + written.len());
+    let (function, open) = parser::read_name(input, right)?;
+    let spec = catalog::function(&function)?;
+    if spec.name == "in" || !reader.rest(open).starts_with('(') {
+        return None;
+    }
+    let comparison = reader.compare(start)?;
+    let Value::Call(call) = &comparison.right_value else {
+        return None;
+    };
+    if call.start != right {
+        return None;
+    }
+    let range = comparison.left.start..comparison.right.end;
+    let message = {
+        let left = reader.text(comparison.left.clone());
+        let right = reader.text(comparison.right.clone());
+        let test = format!("test({} {} {right})", field_operand(&name), comparison.sign);
+        if passes(&test) {
+            let note = folded_text_note(&test);
+            let placement = sentence(&reader.write_step(&range, &test));
+            let assignment = format!("{left} := {right}");
+            if comparison.written == "="
+                && start == stage
+                && placement == format!("Write {test}.")
+                && passes(&assignment)
+            {
+                format!(
+                    "To calculate the value, write {assignment}. To compare, use {test} in its own stage.{note}"
+                )
+            } else {
+                placement + &note
+            }
+        } else {
+            "To compare a calculated value, calculate it in a step before this filter.".into()
+        }
+    };
+    Some(reader.filter_advice(range, format!("{FIXED_FILTER_VALUE} {message}")))
+}
 
 /// The failure with a message that says what to write, where the text shows the form without doubt.
 pub(super) fn explain(input: &str, stop: &Stop) -> Option<Failure> {
@@ -500,6 +930,43 @@ fn passing(own: String, general: &str) -> String {
     }
 }
 
+/// A field name inside an expression, where a name in quotes is a text.
+fn field_operand(name: &str) -> String {
+    if field(name) == name && !name.starts_with('#') {
+        name.into()
+    } else {
+        format!("getField({})", quote(name))
+    }
+}
+
+/// `lower("BOB")` reads a field named BOB. A fixed text needs no function.
+fn folded_text_note(form: &str) -> String {
+    structure(form)
+        .filter(|(_, c)| *c == '(')
+        .find_map(|(at, _)| {
+            let word = |c: char| c.is_alphanumeric() || "_:".contains(c);
+            let name = &form[form[..at].trim_end_matches(word).len()..at];
+            let argument = form[at + 1..].starts_with('"').then_some(at + 1)?;
+            let (text, end) = parser::read_name(form, argument)?;
+            let folded = match name {
+                "lower" => text.to_lowercase(),
+                "upper" => text.to_uppercase(),
+                _ => return None,
+            };
+            (form[end..].starts_with(')')
+                && folded != text
+                && !parser::field_like_identifier(&text))
+            .then(|| {
+                format!(
+                    " {name}({}) reads a field of that name. For the text, write {}.",
+                    quote(&text),
+                    quote(&folded)
+                )
+            })
+        })
+        .unwrap_or_default()
+}
+
 /// The brackets and commas of `text` outside double quotes.
 fn structure(text: &str) -> impl Iterator<Item = (usize, char)> {
     let (mut quoted, mut escaped) = (false, false);
@@ -796,13 +1263,17 @@ pub(super) fn late_text(
     range: Range<usize>,
     advice: &str,
     fields: Option<&BTreeSet<String>>,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     let stage = input.get(range.clone())?;
     let follows = |own: &String| passes(&format!("count() | {own}"));
     let Some(mut own) = command(stage).filter(follows) else {
         let advice = without_quotes(advice);
-        return (!advice.is_empty())
-            .then(|| format!("A text search cannot follow an aggregate. {advice}"));
+        return (!advice.is_empty()).then(|| {
+            (
+                format!("A text search cannot follow an aggregate. {advice}"),
+                true,
+            )
+        });
     };
     // The result of count() is _count.
     let left = |name: &str| fields.is_some_and(|fields| fields.contains(name));
@@ -816,15 +1287,21 @@ pub(super) fn late_text(
     let word = stage.split_whitespace().next()?;
     if !replacement_ready(input, range, &own) {
         return if let Some((name, _)) = own.split_once('(') {
-            Some(format!(
-                "A text search cannot follow an aggregate. Use {name}() with the available fields and a free output name if it writes a field."
+            Some((
+                format!(
+                    "A text search cannot follow an aggregate. Use {name}() with the available fields and a free output name if it writes a field."
+                ),
+                false,
             ))
         } else {
-            Some("A text search cannot follow an aggregate. Filter on a field that survived the aggregate.".into())
+            Some(("A text search cannot follow an aggregate. Filter on a field that survived the aggregate.".into(), false))
         };
     }
-    Some(format!(
-        "{word} is searched as text, and a text search cannot follow an aggregate. Write {own}."
+    Some((
+        format!(
+            "{word} is searched as text, and a text search cannot follow an aggregate. Write {own}."
+        ),
+        false,
     ))
 }
 
@@ -1122,7 +1599,7 @@ impl<'a> Reader<'a> {
         {
             format!("write {cql}.")
         } else {
-            format!("write {cql} as a step of its own, between pipes.")
+            format!("write {cql}{OWN_STEP}")
         }
     }
     fn filter_advice(&self, range: Range<usize>, message: String) -> Advice {
@@ -1179,21 +1656,29 @@ impl<'a> Reader<'a> {
     }
     /// "write test(...)" for the comparison.
     fn test(&self, c: &Comparison, general: &str) -> String {
-        let left = self.operand(&c.left, &c.left_value);
+        let left = match &c.left_value {
+            Value::String(name) if field(name) != *name => Some(field_operand(name)),
+            value => self.operand(&c.left, value),
+        };
         let right = self.operand(&c.right, &c.right_value);
         let own = left
             .zip(right)
-            .map(|(left, right)| format!("test({left} {} {right})", c.sign));
-        self.write_step(
-            &(c.left.start..c.right.end),
-            &passing(own.unwrap_or_default(), general),
-        )
+            .map(|(left, right)| format!("test({left} {} {right})", c.sign))
+            .unwrap_or_default();
+        let note = folded_text_note(&own);
+        self.write_step(&(c.left.start..c.right.end), &passing(own, general)) + &note
     }
     fn comparison(&self) -> Option<Advice> {
         self.starts.iter().find_map(|start| {
             // The term behind a negation has a start of its own.
             if self.is_word(*start, "not") || self.rest(*start).starts_with('!') {
                 return None;
+            }
+            if let Some((range, message)) =
+                predicate_edit(self.input, self.stage, *start, &self.starts)
+                && range.contains(&self.pos)
+            {
+                return Some((range, message));
             }
             let c = self.compare(*start)?;
             let (end, message) = self
@@ -1247,7 +1732,10 @@ impl<'a> Reader<'a> {
                 _ => None,
             };
             if let Some(name) = name {
-                let replacement = presence_filter(name, c.filter == "=");
+                let form = presence_filter(name, c.filter == "=");
+                let replacement = self
+                    .scoped_form(range.clone(), form.clone())
+                    .unwrap_or(form);
                 if passes(&replacement) {
                     return Some(format!(
                         "Use a wildcard to check field presence. Write {replacement}."
@@ -1296,6 +1784,11 @@ impl<'a> Reader<'a> {
         }
         if before_now(&c.right_value).is_some() {
             return Some(self.relative_time(c));
+        }
+        if let Some((_, message)) =
+            predicate_edit(self.input, self.stage, c.left.start, &self.starts)
+        {
+            return Some(message);
         }
         match &c.right_value {
             Value::Call(call) if c.sign == "==" && aggregate(&call.name).is_some() => {
@@ -2163,6 +2656,58 @@ impl<'a> Reader<'a> {
             format!("<{name}> is a placeholder. Write a value in its place, as in {cql}.");
         Some((self.pos..self.pos + name.len() + 2, message))
     }
+    fn parenthesized_where_call(&self, range: Range<usize>, step: &Step) -> Option<Advice> {
+        let scope = filter_scope::surrounding_filter(self.input, self.stage, range)?;
+        let prefix = self.text(self.stage..scope.range.start).trim_end();
+        let (before, word) = prefix.rsplit_once(char::is_whitespace)?;
+        if !["where", "having"]
+            .iter()
+            .any(|keyword| word.eq_ignore_ascii_case(keyword))
+        {
+            return None;
+        }
+        let before = before.trim_end();
+        let pipeline = parser::read_query(before)?;
+        let [Step::Filter(filter)] = pipeline.steps.as_slice() else {
+            return None;
+        };
+        let last = match filter {
+            Filter::And(parts) => parts.last()?,
+            filter => filter,
+        };
+        if !matches!(last, Filter::Compare { .. }) && !before.ends_with(')') {
+            return None;
+        }
+        let filter_call = |call: &Call| {
+            catalog::resolve(call).is_some_and(|resolved| {
+                resolved.function.resolved_effect(&resolved.arguments) == Effect::Filter
+            })
+        };
+        let form = match step {
+            Step::Call(call) | Step::Filter(Filter::Call(call)) if filter_call(call) => {
+                call.render()
+            }
+            Step::Filter(Filter::Not(inner)) if matches!(inner.as_ref(), Filter::Call(call) if filter_call(call)) =>
+            {
+                format!("!{}", inner.render())
+            }
+            Step::Filter(filter) if !scope.negated => composition_pipeline(filter)?.0,
+            _ => return None,
+        };
+        let form = if scope.negated {
+            filter_scope::negate_filter(&form)?
+        } else {
+            form
+        };
+        let range = self.stage + prefix.len() - word.len()..scope.range.end;
+        let form = format!("| {form}");
+        let mut message = format!("Leave out {word} and use the condition as a pipeline step.");
+        if checked_filter_edit(self.input, range.clone(), &form) {
+            message.push_str(&format!(" Write {form}."));
+        }
+        Some((range, message))
+    }
+
     fn parenthesized_call(&self) -> Option<Advice> {
         let end = self.end;
         if !self.rest(self.skip(end)).starts_with(['|', ';', '}'])
@@ -2180,6 +2725,9 @@ impl<'a> Reader<'a> {
             let [step] = pipeline.steps.as_slice() else {
                 return None;
             };
+            if let Some(advice) = self.parenthesized_where_call(start..end, step) {
+                return Some(advice);
+            }
             if let Step::Call(call) | Step::Filter(Filter::Call(call)) = step {
                 let range = start + 1 + call.start..start + 1 + call.end;
                 if filter_scope::foreign_predicate(&call.name) {
@@ -2390,7 +2938,7 @@ pub(super) fn filter_composition(filter: &Filter) -> Option<String> {
     passes(&cql).then(|| format!("{why} Write {cql}."))
 }
 
-fn composition_pipeline(filter: &Filter) -> Option<(String, String)> {
+pub(super) fn composition_pipeline(filter: &Filter) -> Option<(String, String)> {
     let (terms, separator, problem) = match filter {
         Filter::And(terms) => (terms, " | ", "Function calls each need a pipeline step."),
         Filter::Or(terms) => (terms, "; ", "OR cannot combine function calls."),
