@@ -1775,10 +1775,12 @@ impl Checker<'_> {
                     continue;
                 }
                 // A name that an earlier step wrote is one field for certain.
-                if matches!(advice.code, "CQL_MODULO_SPACING" | "CQL_OPERATOR_TEXT")
-                    && let Some(range) = advice.range.clone()
+                if matches!(
+                    advice.code,
+                    "CQL_MODULO_SPACING" | "CQL_OPERATOR_SPACING" | "CQL_OPERATOR_TEXT"
+                ) && let Some(range) = advice.range.clone()
                     && self.query.get(range).is_some_and(|name| {
-                        (advice.code == "CQL_MODULO_SPACING"
+                        (advice.code != "CQL_OPERATOR_TEXT"
                             || name.contains('^')
                             || name.contains("**"))
                             && self.written.contains(name)

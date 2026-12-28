@@ -1,2 +1,6 @@
 - Check rejects bare Boolean literals on the left of filter comparisons and `like` filters.
-- Check asks for parentheses after unary minus before a negation and for spaces when tight arithmetic after a negative number would misread the next operand.
+- Check asks for parentheses when applying unary minus to a negation.
+- Check flags an arithmetic operator that joins a negative number to another operand and suggests a calculation with spaces.
+- Check warns when a leading plus in an expression reads a field name, including before digits.
+- Check points out unquoted addresses, versions, dates, uppercase Booleans and other literal spellings that an expression reads as fields or arithmetic.
+- Check explains how to test for missing values when comparisons use bare `NULL`, `None` or `nil`.

@@ -178,11 +178,61 @@ fn bare_units_read_fields_in_expressions() {
 }
 
 #[test]
+fn expression_literals_need_quoting_or_numeric_spelling() {
+    for (query, raw, replacement) in [
+        ("test(ip == 10.0.0.1)", "10.0.0.1", r#""10.0.0.1""#),
+        ("x := coalesce([1.2.3, 0])", "1.2.3", r#""1.2.3""#),
+        ("x := if(TRUE, then=1, else=2)", "TRUE", "true"),
+        ("eval(x = FALSE)", "FALSE", "false"),
+        ("x := 0xC0000234", "0xC0000234", "3221226036"),
+        ("x := 0b101", "0b101", "5"),
+        ("x := 0o17", "0o17", "15"),
+        ("test(n == 5_000)", "5_000", "5000"),
+        ("x := 5k", "5k", "5000"),
+        ("x := 5M", "5M", "5000000"),
+        ("x := 5%", "5%", "0.05"),
+        ("x := 5000L", "5000L", "5000"),
+        ("x := 1.5E-3*a", "1.5E-3", "0.0015"),
+        ("x := 1e+3", "1e+3", "1000"),
+        ("test(day == 2026-01-01)", "2026-01-01", r#""2026-01-01""#),
+        ("x := 2026/01/01", "2026/01/01", r#""2026/01/01""#),
+    ] {
+        diagnosed(query, "CQL_FIELD_LITERAL", Outcome::NeedsFix);
+        let result = check(query);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_FIELD_LITERAL" && d.message.contains(replacement)),
+            "{query}: {result:?}"
+        );
+        let fixed = query.replace(raw, replacement);
+        assert_eq!(check(&fixed).outcome, Outcome::Ready, "{fixed}");
+    }
+    for query in [
+        "x := 5xx + 2fa_enabled + 3pi_name",
+        "ip = 10.0.0.1",
+        "a > 1e-3",
+        "x := 1.5e3",
+        "x := -1e-3",
+        "x := 2026 - 01 - 01",
+        r#"x := "0x10" | count(as=TRUE)"#,
+        r#""TRUE" := true | test(t == TRUE)"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+    }
+}
+
+#[test]
 fn null_comparisons_read_a_field() {
     for query in [
         "test(route == null)",
         r#"eval(known=if(null != route, then="known", else="missing"))"#,
         "known := route != null",
+        "test(route == None)",
+        "test(NULL != route)",
+        "test(route == nil)",
     ] {
         diagnosed(query, "CQL_NULL_TEXT", Outcome::NeedsFix);
     }

@@ -735,6 +735,7 @@ pub const BLOCKING_DEFECT_CODES: &[&str] = &[
     "CQL_WHERE_CLAUSE_FIELD",
     "CQL_TEXT_ARITHMETIC",
     "CQL_MODULO_SPACING",
+    "CQL_OPERATOR_SPACING",
     "CQL_CONSTANT_TEST",
     "CQL_SPLIT_SEPARATOR",
     "CQL_TIMESTAMP_SECONDS",
@@ -1297,6 +1298,7 @@ impl FamilyConstraint {
 enum ReadAdvice {
     Duration,
     DataSize,
+    FieldLiteral(String),
     Null(Option<NullComparison>),
     QuotedField,
     TimeField,
@@ -3085,6 +3087,100 @@ fn unit_read_advice(name: &str) -> Option<ReadAdvice> {
     .then_some(ReadAdvice::DataSize)
 }
 
+fn all_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn literal_read_advice(name: &str) -> Option<ReadAdvice> {
+    let unsigned = name.strip_prefix('-').unwrap_or(name);
+    let sign = if name.starts_with('-') { "-" } else { "" };
+    let text = language::ast::quote(name);
+    let advice = if matches!(name, "TRUE" | "True" | "FALSE" | "False") {
+        format!("Write {} for a Boolean.", name.to_ascii_lowercase())
+    } else if matches!(name, "NaN" | "nan" | "inf" | "Infinity") {
+        "Use a finite number or omit the value.".into()
+    } else if name.split('.').count() >= 3 && name.split('.').all(all_digits)
+        || name.contains(':') && name.parse::<std::net::Ipv6Addr>().is_ok()
+    {
+        format!("Put the literal text in double quotes: {text}.")
+    } else if let Some(value) = [
+        ("0x", 16),
+        ("0X", 16),
+        ("0b", 2),
+        ("0B", 2),
+        ("0o", 8),
+        ("0O", 8),
+    ]
+    .into_iter()
+    .find_map(|(prefix, radix)| u64::from_str_radix(unsigned.strip_prefix(prefix)?, radix).ok())
+    {
+        format!("For a number, write {sign}{value}; for literal text, write {text}.")
+    } else if unsigned.contains('_') && unsigned.split('_').all(all_digits) {
+        format!(
+            "Write the number without underscores: {}.",
+            name.replace('_', "")
+        )
+    } else if let Some(digits) = unsigned.strip_suffix('L').filter(|s| all_digits(s)) {
+        format!("Write the number without L: {sign}{digits}.")
+    } else if language::parser::signed_exponent(name) && sign.is_empty() {
+        match name.parse::<f64>() {
+            Ok(number) if number != 0.0 && number.is_finite() => {
+                format!("Write the plain decimal number {number}.")
+            }
+            _ => "Write the value as a plain decimal number.".into(),
+        }
+    } else if let Some(number) = name
+        .strip_suffix('%')
+        .and_then(|digits| digits.parse::<f64>().ok())
+        && number.is_finite()
+    {
+        format!("Write the plain number {}.", number / 100.0)
+    } else if let Some((digits, scale)) = [('k', 1e3), ('K', 1e3), ('M', 1e6)]
+        .into_iter()
+        .find_map(|(suffix, scale)| Some((name.strip_suffix(suffix)?, scale)))
+        && let Ok(value) = digits.parse::<f64>()
+        && (value * scale).is_finite()
+    {
+        format!("Write the plain number {}.", value * scale)
+    } else if unsigned.strip_suffix(['e', 'E']).is_some_and(all_digits) {
+        "Complete the exponent or write a plain number.".into()
+    } else if !sign.is_empty()
+        && unsigned.starts_with(|c: char| c.is_ascii_digit())
+        && !unsigned.contains(['+', '-', '*', '/', '%', '^'])
+    {
+        format!("Use a plain number or write getField({text}) to read that field.")
+    } else {
+        return None;
+    };
+    Some(ReadAdvice::FieldLiteral(advice))
+}
+
+fn null_word(name: &str) -> bool {
+    matches!(name, "null" | "NULL" | "None" | "nil")
+}
+
+fn arithmetic_date(source: &str) -> bool {
+    let Some(separator @ ('-' | '/')) = source.get(4..5).and_then(|s| s.chars().next()) else {
+        return false;
+    };
+    let mut parts = source.split(separator);
+    let (Some(year), Some(month), Some(day), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if !(all_digits(year)
+        && all_digits(month)
+        && all_digits(day)
+        && month.len() <= 2
+        && day.len() <= 2)
+    {
+        return false;
+    }
+    let date = format!("{year}-{month:0>2}-{day:0>2}");
+    language::validate::date_field_literal(&date)
+}
+
 fn mark_read(state: &Flow, out: &mut GroundingScan<'_>, advice: Option<ReadAdvice>) {
     if let Some(read) = out
         .requirements
@@ -3111,7 +3207,11 @@ fn expression_fields(v: &Value, state: &Flow, out: &mut GroundingScan<'_>) {
         Value::Word(s) => {
             add(state, s, out);
             if local_binding(state, s).is_none() {
-                mark_read(state, out, unit_read_advice(s));
+                mark_read(
+                    state,
+                    out,
+                    literal_read_advice(s).or_else(|| unit_read_advice(s)),
+                );
             }
         }
         Value::Binary {
@@ -3120,13 +3220,31 @@ fn expression_fields(v: &Value, state: &Flow, out: &mut GroundingScan<'_>) {
             right,
             range,
         } => {
+            if let Some(range) = range
+                && let Some(text) = out.query_text.get(range.clone())
+                && arithmetic_date(text)
+            {
+                let quoted = language::ast::quote(text);
+                let mut diagnostic = Diagnostic::warning(
+                    "CQL_FIELD_LITERAL",
+                    format!(
+                        "The expression reads {quoted} as arithmetic. Put the date in double quotes, or use epoch milliseconds for a numeric comparison."
+                    ),
+                );
+                diagnostic.span = Some(Box::new(language::ast::span(
+                    out.query_text,
+                    range.start,
+                    range.end,
+                )));
+                out.warnings.push(diagnostic);
+            }
             for (operand, other) in [(left, right), (right, left)] {
                 expression_fields(operand, state, out);
                 if matches!(op.as_str(), "==" | "!=")
-                    && matches!(operand.as_ref(), Value::Word(name) if name == "null" && local_binding(state, name).is_none())
+                    && matches!(operand.as_ref(), Value::Word(name) if null_word(name) && local_binding(state, name).is_none())
                 {
                     let comparison = plain_expression_field(other)
-                        .filter(|name| *name != "null")
+                        .filter(|name| !null_word(name))
                         .map(|field| NullComparison {
                             field: field.into(),
                             absent: op == "==",
@@ -3200,11 +3318,12 @@ fn quoted_field_advice(names: &[String]) -> String {
 }
 
 fn null_comparison_advice(
+    name: &str,
     comparison: Option<&NullComparison>,
     query: &str,
     stage: Option<(usize, usize)>,
 ) -> String {
-    let prefix = "The expression reads null as a field name.";
+    let prefix = format!("The expression reads {name} as a field name.");
     let Some(comparison) = comparison else {
         return format!(
             "{prefix} Use wildcard(field=FIELD, pattern=\"*\") for presence, or negate it with ! for absence. In a filter, use FIELD=* or FIELD!=*."
@@ -6887,9 +7006,13 @@ fn ground(
                     "The expression reads {quoted} as a field name. Use a number in the same units as the field you are comparing, such as a byte count."
                 ),
             ),
+            ReadAdvice::FieldLiteral(advice) => (
+                "CQL_FIELD_LITERAL",
+                format!("The expression reads {quoted} as a field name. {advice}"),
+            ),
             ReadAdvice::Null(comparison) => (
                 "CQL_NULL_TEXT",
-                null_comparison_advice(comparison.as_ref(), query, r.stage_range),
+                null_comparison_advice(&r.field, comparison.as_ref(), query, r.stage_range),
             ),
             ReadAdvice::QuotedField => ("CQL_UNMAPPED_FIELD", quoted_field_advice(&[quoted])),
             ReadAdvice::TimeField => (
