@@ -1870,10 +1870,7 @@ impl Checker<'_> {
             self.texts_never_written(&p.steps[..index], step);
             match step {
                 Step::Filter(f) => {
-                    let tested_present = fields_proven_present(f);
-                    self.silent_filter_numbers(f, &|name| {
-                        present.contains(name) || tested_present.contains(name)
-                    });
+                    self.silent_filter_numbers(f, &|name| present.contains(name));
                     let previous = std::mem::take(&mut self.fields);
                     self.filter(f, tables, true, false, None, false);
                     self.show_step_command(first_diagnostic);
@@ -1900,7 +1897,7 @@ impl Checker<'_> {
                         self.check_or_free_text(f);
                     }
                     self.check_empty_negations(f, &present, &filter_facts);
-                    present.extend(tested_present);
+                    present.extend(fields_proven_present(f));
                     absent = proven_absent(f);
                     narrowed |= narrowing_filter(f);
                     self.projected_reads(
@@ -2196,6 +2193,8 @@ impl Checker<'_> {
                         &removed,
                         None,
                     );
+                    let mut silent = self.silent.clone();
+                    silent.remember_inputs(&self.reads);
                     let merged = self.branches(
                         arms.iter()
                             .map(|(pattern, p)| {
@@ -2228,7 +2227,7 @@ impl Checker<'_> {
                             timestamp_written,
                             implicit_time,
                             times: self.times.clone(),
-                            silent: self.silent.clone(),
+                            silent,
                             ..PipelineState::default()
                         },
                     );
@@ -3146,12 +3145,13 @@ impl Checker<'_> {
                     self.emit("CQL_DEFAULT_OUTPUT", message, None, true);
                 }
             }
-            self.silent.record(step, lookup_outputs.as_ref(), |name| {
-                removed.contains(name)
-                    || projected
-                        .as_ref()
-                        .is_some_and(|fields| !projection_has(fields, name))
-            });
+            self.silent
+                .record(step, lookup_outputs.as_ref(), &self.reads, |name| {
+                    removed.contains(name)
+                        || projected
+                            .as_ref()
+                            .is_some_and(|fields| !projection_has(fields, name))
+                });
             unused.retain_mut(|output| output.observe(&self.reads, self.opaque_reads, step));
             implicit_time &= projected
                 .as_ref()

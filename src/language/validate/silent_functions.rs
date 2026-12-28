@@ -44,6 +44,7 @@ enum Output {
 pub(super) struct Outputs {
     facts: BTreeMap<String, Output>,
     written: BTreeSet<String>,
+    read_inputs: BTreeSet<String>,
     unknown: bool,
     default: Option<(&'static str, String)>,
     raw_json: Option<Vec<serde_json::Map<String, serde_json::Value>>>,
@@ -54,6 +55,7 @@ impl Outputs {
         self.facts
             .retain(|field, fact| other.facts.get(field) == Some(fact));
         self.written.extend(other.written.iter().cloned());
+        self.read_inputs.extend(other.read_inputs.iter().cloned());
         self.unknown |= other.unknown;
         if self.default != other.default {
             self.default = None;
@@ -70,8 +72,13 @@ impl Outputs {
     }
 
     fn invalidate(&mut self, written: &str) {
-        self.facts
-            .retain(|field, _| !crate::app::field_change_covers(written, field));
+        // A write to one element invalidates facts shared by the entire array.
+        self.facts.retain(|field, _| {
+            !crate::app::field_change_covers(written, field)
+                && !field.split_once("[]").is_some_and(|(root, _)| {
+                    crate::app::array_covers(&field[..root.len() + 2], written)
+                })
+        });
         if written == "@rawstring" {
             self.raw_json = None;
         }
@@ -83,12 +90,19 @@ impl Outputs {
         self.raw_json = None;
     }
 
+    pub(super) fn remember_inputs(&mut self, fields: &BTreeSet<String>) {
+        self.read_inputs
+            .extend(fields.iter().filter(|name| name.starts_with('_')).cloned());
+    }
+
     pub(super) fn record(
         &mut self,
         step: &Step,
         lookup: Option<&BTreeSet<String>>,
+        reads: &BTreeSet<String>,
         absent: impl Fn(&str) -> bool,
     ) {
+        self.remember_inputs(reads);
         match lookup {
             Some(outputs) => {
                 for name in outputs {
@@ -119,6 +133,7 @@ impl Outputs {
             Step::Case(_) | Step::Match { .. } | Step::Link { .. } => {}
         }
         self.facts.retain(|name, _| !absent(name));
+        self.read_inputs.retain(|name| !absent(name));
     }
 
     pub(super) fn assign(&mut self, name: &str, value: &Value) {
@@ -381,7 +396,11 @@ impl Outputs {
 
     pub(super) fn missing_default(&self, name: &str, aggregated: bool) -> Option<String> {
         let (function, output) = self.default.as_ref()?;
-        if aggregated && *function != "neighbor" || name == output || self.may_write(name) {
+        if aggregated && *function != "neighbor"
+            || name == output
+            || self.read_inputs.contains(name)
+            || self.may_write(name)
+        {
             return None;
         }
         if !output.starts_with('_') {
@@ -803,7 +822,7 @@ impl Checker<'_> {
     pub(super) fn silent_filter_numbers(
         &mut self,
         filter: &Filter,
-        present: &impl Fn(&str) -> bool,
+        present: &dyn Fn(&str) -> bool,
     ) {
         match filter {
             Filter::Compare {
@@ -828,7 +847,14 @@ impl Checker<'_> {
                     }
                 }
             }
-            Filter::And(filters) | Filter::Or(filters) if !filter_sets_fields(filter) => {
+            Filter::And(filters) if !filter_sets_fields(filter) => {
+                let local = fields_proven_present(filter);
+                let present_here = |name: &str| present(name) || local.contains(name);
+                for filter in filters {
+                    self.silent_filter_numbers(filter, &present_here);
+                }
+            }
+            Filter::Or(filters) if !filter_sets_fields(filter) => {
                 for filter in filters {
                     self.silent_filter_numbers(filter, present);
                 }
