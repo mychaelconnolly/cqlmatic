@@ -11843,9 +11843,19 @@ fn query_observation_basis<'a>(
             continue;
         };
         matching = true;
-        if contradictions.iter().all(|(pack, ids, windows, dated, statement_date)| {
-            measurement_precedes_observation(pack, ids, windows, *dated, *statement_date, observation)
-        }) {
+        if contradictions
+            .iter()
+            .all(|(pack, ids, windows, dated, statement_date)| {
+                measurement_precedes_observation(
+                    pack,
+                    ids,
+                    windows,
+                    *dated,
+                    *statement_date,
+                    observation,
+                )
+            })
+        {
             return Ok(Some(format!(
                 "{}; id={}; positive_rows={}; retrieved_at={}; observation_window={}/{}",
                 if observation.caller_assertion
