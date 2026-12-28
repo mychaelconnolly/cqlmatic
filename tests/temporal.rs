@@ -32,8 +32,8 @@ fn accepted_outcome(result: &Analysis) -> Outcome {
 fn temporal_functions_keep_native_arguments_and_caps() {
     for q in [
         r#"findTimestamp(field=date,as=event_time,timezone=UTC,timezoneAs=zone,addErrors=false) | formatTime("%F",field=event_time,as=day)"#,
-        r#"bucket(1h,field=[user],function=[count(),sum(bytes)],buckets=1500,limit=500,minSpan="1 hour",timezone=UTC,unit=["",""])"#,
-        r#"timeChart(user,span=1d,minSpan=1h,limit=500,timezone=UTC,unit="")"#,
+        r#"bucket(1h,field=[user],function=[count(),sum(bytes)],buckets=1500,limit=500,minSpan="1 hour",timezone=UTC,unit=["events","bytes/hour"])"#,
+        r#"timeChart(user,span=1d,minSpan=1h,limit=500,timezone=UTC,unit="bytes/hour")"#,
         r#"session(function=count(),maxpause=15m)"#,
         r#"series(user,maxpause=5m,maxduration=1h,startmatch={kind=start},endmatch={kind=end},memlimit="1KiB")"#,
         r#"count() | neighbor(_count,direction=succeeding,distance=10000,prefix=next)"#,

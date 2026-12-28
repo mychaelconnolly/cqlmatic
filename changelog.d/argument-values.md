@@ -3,8 +3,8 @@
 - Warn when attached text or a quoted term becomes a separate filter.
 - Require an explicit unit for `slidingTimeWindow()` spans.
 - Flag `writeJson()` output names that match an input.
-- Check explicit variable names in `array:exists()`.
-- Check rate units in `bucket()` and `timeChart()`.
+- Check the name in `var` for `array:exists()`. Accept names with a space or a hyphen in the array functions, and any name in `array:filter()`.
+- Check the units of `bucket()` and `timeChart()`: a unit has one or two words, and a slash needs a time unit behind it.
 - Check that the target of `unit:convert()` matches its explicit unit, including custom unit text.
 - Accept exact whole numbers written as decimals or with exponents, including quoted spellings.
 - Accept quoted bit numbers in `bitfield:` functions.

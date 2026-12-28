@@ -234,16 +234,43 @@ fn json_output_name_must_differ_from_inputs() {
 }
 
 #[test]
-fn array_exists_binding_requires_a_simple_name() {
-    for binding in ["item.value", "item[", "item]"] {
-        advises(
-            &format!(r#"array:exists("entries[]", condition={{item=active}}, var="{binding}")"#),
-            Severity::Error,
-            Some("CQL_ARRAY_BINDING"),
-            &["simple"],
-        );
+fn array_bindings_refuse_paths_and_tag_names() {
+    let query = |function: &str, name: &str| match function {
+        "array:filter" => format!(
+            r#"array:filter("entries[]", function={{"{name}"=active}}, var="{name}", asArray="out[]")"#
+        ),
+        "array:eval" => format!(
+            r#"array:eval("entries[]", function={{out := upper("{name}")}}, var="{name}", asArray="out[]")"#
+        ),
+        "objectArray:eval" => format!(
+            r#"objectArray:eval("entries[]", function={{out := upper("{name}.kind")}}, var="{name}", asArray="out[]")"#
+        ),
+        "objectArray:exists" => format!(
+            r#"objectArray:exists("entries[]", condition={{"{name}.kind"=active}}, var="{name}")"#
+        ),
+        _ => format!(r#"{function}("entries[]", condition={{"{name}"=active}}, var="{name}")"#),
+    };
+    for function in [
+        "array:eval",
+        "array:exists",
+        "objectArray:eval",
+        "objectArray:exists",
+    ] {
+        for name in ["item.value", "item[", "item]", "@item", "#item"] {
+            advises(
+                &query(function, name),
+                Severity::Error,
+                Some("CQL_ARRAY_BINDING"),
+                &["simple", "var=item"],
+            );
+        }
+        for name in ["item", "item-1", "my item", "1item", "item:x"] {
+            ready(&query(function, name));
+        }
     }
-    ready(r#"array:exists("entries[]", condition={item=active}, var=item)"#);
+    for name in ["item", "item-1", "my item", "item.value", "@item"] {
+        ready(&query("array:filter", name));
+    }
 }
 
 #[test]
@@ -262,8 +289,17 @@ fn chart_rate_denominators_are_checked_on_both_sides() {
             "bytes/interval",
             "a/b/c",
             "bytes / hour",
-            "bytes /hour",
+            "bytes  /hour",
             "bytes/ hour",
+            "bytes/hour ",
+            " bytes/hour",
+            "bytes/hour to",
+            "bytes/5 minutes",
+            "events per minute",
+            "number of failed logins",
+            "logins to hosts to users",
+            "failed  logins",
+            "",
             "bytes/HOUR",
             "bytes/month to kbytes/hour",
             "bytes/hour to kbytes/month",
@@ -281,6 +317,10 @@ fn chart_rate_denominators_are_checked_on_both_sides() {
             "foo/hour",
             "count",
             "a b",
+            "bytes /hour",
+            "failed logins/day",
+            "bytes/hour  to  kbytes/day",
+            "failed logins to blocked users",
             "bytes/hour to kbytes/day",
             "bytes/span to kbytes/hour",
             "foo to bar",
@@ -419,6 +459,8 @@ fn explicit_conversion_unit_must_match_the_target() {
         ("req", "req"),
         ("req", "Kireq"),
         ("req", "dareq"),
+        ("req", "Yireq"),
+        ("req", "freq"),
     ] {
         ready(&format!(
             r#"unit:convert(size, unit="{source}", to="{target}")"#

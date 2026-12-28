@@ -5940,14 +5940,13 @@ impl Checker<'_> {
             {
                 self.output_field(output, Some(c));
             }
-            // An empty name binds nothing, for a function that does not read the element.
-            if let Some(binding) = known_args.get("var").and_then(|v| v.text())
-                && !binding.is_empty()
-                && (!super::ast::bare_field(binding) || binding.contains(['.', '[', ']', '@', '#']))
+            if spec.name != "array:filter"
+                && let Some(binding) = known_args.get("var").and_then(|v| v.text())
+                && (binding.contains(['.', '[', ']']) || binding.starts_with(['@', '#']))
             {
                 self.emit(
                     "CQL_ARRAY_BINDING",
-                    "An explicit array binding must be a simple data-field identifier.",
+                    "The name in var cannot contain a dot or a bracket, or start with @ or #. Write a simple name, such as var=item.",
                     Some(c),
                     false,
                 );
@@ -6502,7 +6501,7 @@ impl Checker<'_> {
         if let Some(unit) = units.clone().find(|unit| !valid_chart_unit(unit)) {
             self.emit(
                 "CQL_ARGUMENT_VALUE",
-                format!("Invalid chart unit {}. Use a unit name of one or two words, or a rate such as unit=\"bytes/hour\". Put a lowercase time unit, span or bucket after each slash with no space around it.", quote(unit)),
+                format!("Invalid chart unit {}. Use a name of one or two words with one space between them, or a rate such as unit=\"bytes/hour\". Put a lowercase time unit, span or bucket directly after each slash.", quote(unit)),
                 Some(call),
                 false,
             );
@@ -10778,41 +10777,46 @@ fn chart_factor(unit: &str) -> (f64, bool) {
     .unwrap_or((number, true))
 }
 
+/// A unit is one or two words, and a conversion has " to " between two units.
 fn valid_chart_unit(unit: &str) -> bool {
-    let (from, to) = unit.split_once(" to ").unwrap_or(("", unit));
-    [from, to].into_iter().all(|side| {
-        let Some((size, rate)) = side.trim().split_once('/') else {
-            return side.split_ascii_whitespace().take(3).count() <= 2;
-        };
-        let suffix = rate.trim_start_matches(|c: char| c.is_ascii_digit());
-        !size.ends_with(char::is_whitespace)
-            && (matches!(
-                suffix,
-                "ms" | "milli"
-                    | "millis"
-                    | "millisecond"
-                    | "milliseconds"
-                    | "s"
-                    | "sec"
-                    | "second"
-                    | "seconds"
-                    | "m"
-                    | "min"
-                    | "minute"
-                    | "minutes"
-                    | "h"
-                    | "hour"
-                    | "hours"
-                    | "d"
-                    | "day"
-                    | "days"
-                    | "w"
-                    | "week"
-                    | "weeks"
-                    | "y"
-                    | "year"
-                    | "years"
-            ) || matches!(rate, "span" | "bucket"))
+    let sides = unit.split_once(" to ").map_or(vec![unit], |(from, to)| {
+        vec![from.trim_end_matches(' '), to.trim_start_matches(' ')]
+    });
+    sides.into_iter().all(|side| {
+        side.split(' ').count() <= 2
+            && side
+                .split(' ')
+                .all(|word| !word.is_empty() && !word.contains(char::is_whitespace))
+            && side.split_once('/').is_none_or(|(_, rate)| {
+                matches!(rate, "span" | "bucket")
+                    || matches!(
+                        rate.trim_start_matches(|c: char| c.is_ascii_digit()),
+                        "ms" | "milli"
+                            | "millis"
+                            | "millisecond"
+                            | "milliseconds"
+                            | "s"
+                            | "sec"
+                            | "second"
+                            | "seconds"
+                            | "m"
+                            | "min"
+                            | "minute"
+                            | "minutes"
+                            | "h"
+                            | "hour"
+                            | "hours"
+                            | "d"
+                            | "day"
+                            | "days"
+                            | "w"
+                            | "week"
+                            | "weeks"
+                            | "y"
+                            | "year"
+                            | "years"
+                    )
+            })
     })
 }
 
@@ -10929,8 +10933,8 @@ fn valid_conversion_rate(rate: &str) -> bool {
 }
 
 const CONVERSION_PREFIXES: &[&str] = &[
-    "", "k", "M", "G", "T", "P", "E", "Z", "Y", "m", "u", "n", "p", "c", "d", "h", "da", "Ki",
-    "Mi", "Gi", "Ti", "Pi", "Ei", "Zi",
+    "", "k", "M", "G", "T", "P", "E", "Z", "Y", "m", "u", "n", "p", "f", "a", "z", "y", "c", "d",
+    "h", "da", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei", "Zi", "Yi",
 ];
 
 fn matches_conversion_unit(unit: &str, target: &str) -> bool {
