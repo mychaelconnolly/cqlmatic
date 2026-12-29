@@ -1348,17 +1348,16 @@ pub fn output_writes(call: &Call) -> Option<OutputWrites> {
         "parseCEF" | "parseLEEF" => {
             writes.dynamic_prefix = Some(String::new());
         }
-        "parseXml" | "eventInternals" => {
-            writes.dynamic_prefix = Some(
-                args.get("prefix")
-                    .and_then(|v| v.text())
-                    .unwrap_or(if spec.name == "eventInternals" {
-                        "@"
-                    } else {
-                        ""
-                    })
-                    .into(),
-            );
+        "parseXml" => {
+            let prefix = args.get("prefix").and_then(|v| v.text()).unwrap_or("");
+            writes.dynamic_prefix = Some(match prefix {
+                "" => String::new(),
+                _ => format!("{prefix}."),
+            });
+        }
+        "eventInternals" => {
+            let prefix = args.get("prefix").and_then(|v| v.text());
+            writes.dynamic_prefix = Some(prefix.unwrap_or("@").into());
         }
         "matchAsArray" if spec.named_outputs(args).is_none() => {
             writes.dynamic_prefix = Some(String::new());
@@ -1396,19 +1395,15 @@ pub fn output_writes(call: &Call) -> Option<OutputWrites> {
                 }
             }
         }
-        "parseJson" | "kvParse" => {
-            writes.dynamic_prefix = Some(
-                args.get(if spec.name == "parseJson" {
-                    "prefix"
-                } else {
-                    "as"
-                })
-                .and_then(|v| v.text())
-                .unwrap_or("")
-                .into(),
-            );
-            writes.preserves_existing = spec.name == "kvParse"
-                && args.get("override").and_then(|v| v.boolean()) != Some(true);
+        "parseJson" => {
+            let prefix = args.get("prefix").and_then(|v| v.text());
+            writes.dynamic_prefix = Some(prefix.unwrap_or("").into());
+        }
+        "kvParse" => {
+            let prefix = args.get("as").and_then(|v| v.text());
+            writes.dynamic_prefix = Some(prefix.map_or(String::new(), |p| format!("{p}.")));
+            writes.preserves_existing =
+                args.get("override").and_then(|v| v.boolean()) != Some(true);
         }
         "array:eval" | "array:filter" | "objectArray:eval" => {
             if !(spec.name == "objectArray:eval"

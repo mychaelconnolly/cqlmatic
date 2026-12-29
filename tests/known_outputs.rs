@@ -116,6 +116,33 @@ fn a_prefix_covers_the_parsed_names_but_not_the_error_fields() {
 }
 
 #[test]
+fn parsers_join_their_prefix_and_the_name_with_or_without_a_dot() {
+    for (parser, written, absent) in [
+        ("kvParse(note, as=n)", "n.host", "nhost"),
+        ("parseXml(note, prefix=n)", "n.host", "nhost"),
+        ("parseJson(note, prefix=n)", "nhost", "host"),
+        ("parseJson(note, prefix=n.)", "n.host", "nhost"),
+    ] {
+        let query = |field: &str| check(&format!("select(note) | {parser} | {field}=*"));
+        let result = query(written);
+        assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+        assert!(has(&query(absent), "CQL_DROPPED_FIELD"), "{parser}");
+    }
+    for (parser, written) in [
+        ("kvParse(as=p)", "Read p.host,"),
+        ("parseJson(prefix=p_)", "Read p_host,"),
+        (
+            "kvParse(as=p) | parseJson(prefix=q.)",
+            "Read p.host or q.host,",
+        ),
+    ] {
+        let query = format!(r#"createEvents(["host=x"]) | {parser} | host=x"#);
+        let text = message(&query, "CQL_SYNTHETIC_FIELD_BEFORE_PARSE");
+        assert!(text.contains(written), "{query}: {text}");
+    }
+}
+
+#[test]
 fn functions_without_an_output_name_write_their_own() {
     for (step, field, missing) in [
         (r#"callFunction("max", field=bytes)"#, "_max", "_function"),

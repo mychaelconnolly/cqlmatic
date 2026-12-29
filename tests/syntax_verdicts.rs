@@ -236,7 +236,10 @@ fn bare_field_name_comparison_warning() {
                 r#"createEvents(["a=1 b=1","a=1 b=2","c=3"]) | kvParse() | a = "b""#,
                 &[],
             ),
-            (r#"createEvents(["a=1 b=1"]) | kvParse(as=p) | a = b"#, &[]),
+            (
+                r#"createEvents(["a=1 b=1"]) | kvParse(as=p) | a = b"#,
+                &["CQL_SYNTHETIC_FIELD_BEFORE_PARSE"],
+            ),
             (r#"b := 1 | a = "b""#, &[]),
             ("a = b | b := 2", &[]),
             (r#"a=b | b:=2 | a="b""#, &[]),

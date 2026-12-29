@@ -1579,9 +1579,22 @@ impl Checker<'_> {
                 match origin {
                     ProjectionOrigin::CreateEvents => {
                         code = "CQL_SYNTHETIC_FIELD_BEFORE_PARSE";
-                        format!(
-                            "createEvents emits raw strings, so {shown} does not exist until a step extracts it. Parse with kvParse() or parseJson(), or extract it with regex(), parseCsv() or an assignment, before reading it."
-                        )
+                        let prefixes = patterns
+                            .iter()
+                            .filter_map(|pattern| pattern.strip_suffix('*'))
+                            .filter(|prefix| !prefix.contains(['*', '?', '[']));
+                        let prefixed: Vec<_> =
+                            prefixes.map(|prefix| format!("{prefix}{field}")).collect();
+                        if prefixed.is_empty() {
+                            format!(
+                                "createEvents emits raw strings, so {shown} does not exist until a step extracts it. Parse with kvParse() or parseJson(), or extract it with regex(), parseCsv() or an assignment, before reading it."
+                            )
+                        } else {
+                            format!(
+                                "{shown} does not exist here, because the parser before this step puts a prefix in front of every name. Read {}, or parse without the prefix.",
+                                prefixed.join(" or ")
+                            )
+                        }
                     }
                     ProjectionOrigin::Correlate => correlate_drop_message(field),
                     ProjectionOrigin::ReadFile => format!(

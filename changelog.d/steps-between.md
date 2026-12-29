@@ -5,4 +5,5 @@
 - `check` no longer reports `CQL_TEXT_NEVER_WRITTEN` when a lookup, a `join()` or a `rename()` in between writes the field.
 - `length()` of another field no longer silences the note that `text:substring()` gives no result for a short text.
 - `check` reports `CQL_DROPPED_FIELD` also when a `join()`, a parser with a prefix such as `parseJson(note, prefix="n.")`, a parser with named columns or a negated array filter stands between the step that removes the field and the read. After a parser with a prefix, it also still finds a wrong name for a default output, such as `_decoded` after `base64Decode()`.
+- `check` knows that `kvParse(as=p)` and `parseXml(prefix=p)` write `p.host`, not `phost`. After `createEvents()` and such a parser, `CQL_SYNTHETIC_FIELD_BEFORE_PARSE` names the field with its prefix.
 - `check` accepts reads of the list `@error_msg[0]` and of the nanoseconds, such as `day.nanos`, that `parseTimestamp()` and `findTimestamp()` write. Previously, it called them not available.
