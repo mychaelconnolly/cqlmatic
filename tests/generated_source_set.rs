@@ -854,6 +854,24 @@ fn spelling_advice_respects_the_window_and_incomplete_lists() {
         ("#Vendor=Birch", Some(1), false, "birch"),
         ("#event_simpleName=MailSentt", None, false, "MailSent"),
         ("#Vendor=birch #event.module=disk", None, false, "mail"),
+        (
+            "(#Vendor=Birch shared=x) or (#Vendor=birch shared=y)",
+            None,
+            false,
+            "birch",
+        ),
+        (
+            "case { #Vendor=birchh | kind := 1; * }",
+            None,
+            false,
+            "birch",
+        ),
+        (
+            "#Vendor=birch | join({#Vendor=birchh}, field=shared)",
+            None,
+            true,
+            "birch",
+        ),
     ] {
         let result = check(&map(cut), query, false);
         let code = if blocking {

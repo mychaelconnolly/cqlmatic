@@ -132,6 +132,7 @@ Each rule below is paired with what enforces it. On macOS and Linux, `python3 to
 | Shipped code deletes or replaces files only at reviewed, marked sites. | Gates `clippy-shipped` and `clippy-windows-shipped`. |
 | An unreleased changelog entry is its own file, `changelog.d/NAME.md`. `CHANGELOG.md` changes only through `python3 tools/changelog.py release`. | Gate `changelog`. |
 | The bundled JSON schemas match the Rust request and result types. | Schema drift test in gate `test`. |
+| A query that names a `#repo` or `#type` the map lacks is always told so. It is stopped only when the filters of that search together leave no mapped source. A map file, the saved inventory and the guard give the same answer. | `tests/generated_unknown_sources.rs` in gate `test`. |
 | A map that holds a different measurement never makes a finished discovery run fail. The dates decide which measurement stays, nothing else in the run is lost, and a result held back is named. | `tests/generated_merge.rs` in gate `test`. |
 | A command changes only the files it was told to write and CQLmatic's own files: its state folder and the lock beside a file it writes. A command that refuses leaves every other file as it was. | `tests/written_files.rs` in gate `test`. |
 | Whatever query, request, saved result or map CQLmatic is given, it answers with one of its outcomes or a clear error, never with a panic or a hang. | `tests/generated_altered_inputs.rs` in gate `test`. |

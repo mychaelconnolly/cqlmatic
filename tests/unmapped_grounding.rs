@@ -5,6 +5,10 @@ use cqlmatic::{
     inventory::{InventorySource, InventoryState, TargetScope},
 };
 use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 
 const ALPHA: &str = "#repo=alpha_repo #type=alpha-json";
 const BETA: &str = "#repo=beta_repo #type=beta-syslog";
@@ -2764,6 +2768,7 @@ fn literal_source_lists_report_when_every_name_is_unmapped() {
         "in(#repo, values=[nosuch, nosuch2])",
         "(#repo=nosuch or #repo=nosuch2) | user=*",
         r#"in(#repo, values=["nosuch region", nosuch2])"#,
+        "#repo=example | join({(#repo=nosuch or #repo=nosuch2)}, field=user)",
     ] {
         let result = check(query, Some(&legacy), false);
         let message = one_warning(&result, "CQL_UNMAPPED_SOURCE");
@@ -2774,6 +2779,21 @@ fn literal_source_lists_report_when_every_name_is_unmapped() {
             query.contains("nosuch2"),
             "{query}: {message}"
         );
+    }
+
+    // Each branch has a finding of its own.
+    for query in [
+        "case { #repo=nosuch | n := 1; #repo=nosuch2 | n := 2 }",
+        "#repo match { nosuch => n := 1; nosuch2 => n := 2 }",
+    ] {
+        let result = check(query, Some(&legacy), false);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        let found = warnings(&result, "CQL_UNMAPPED_SOURCE");
+        assert_eq!(found.len(), 2, "{query}: {found:?}");
+        for name in ["#repo=nosuch ", "#repo=nosuch2 "] {
+            let named = found.iter().any(|message| message.starts_with(name));
+            assert!(named, "{query}: {found:?}");
+        }
     }
 
     let typed = pack();
@@ -2807,6 +2827,26 @@ fn literal_source_lists_name_unmapped_alternatives_without_blocking() {
             &typed,
             "(#type=alpha-json or #type=nosuch or #type=nosuch2) | count()",
         ),
+        (
+            &legacy,
+            "(#repo=nosuch user=x) or (#repo=nosuch2 user=y) or (#repo=example user=z)",
+        ),
+        (
+            &legacy,
+            "case { #repo=nosuch | n := 1; #repo=nosuch2 | n := 2; * }",
+        ),
+        (
+            &legacy,
+            "#repo match { nosuch => n := 1; nosuch2 => n := 2; * => n := 3 }",
+        ),
+        (
+            &legacy,
+            "#repo=example | join({in(#repo, values=[example, nosuch, nosuch2])}, field=user)",
+        ),
+        (
+            &legacy,
+            "user=x | case { user=y | in(#repo, values=[nosuch, nosuch2]); * }",
+        ),
     ] {
         let result = check(query, Some(pack), false);
         assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
@@ -2826,6 +2866,16 @@ fn literal_source_lists_name_unmapped_alternatives_without_blocking() {
             "{query}: {result:?}"
         );
     }
+
+    // The map has both names, but not together.
+    let query = r#"(#repo=alpha_repo or #repo=beta_repo) #type="beta-syslog" | count()"#;
+    let result = check(query, Some(&typed), false);
+    assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+    let mut notes = result.diagnostics.iter();
+    let note = notes.find(|d| d.code == "CQL_PARTIAL_SOURCE_MATCH");
+    let pair =
+        "pairs of #repo and #type have no mapped source (#repo=alpha_repo #type=beta-syslog)";
+    assert!(note.unwrap().message.contains(pair), "{result:?}");
 }
 
 #[test]
@@ -2835,8 +2885,7 @@ fn source_lists_respect_unrecorded_selectors_and_runtime_values() {
     for query in [
         "in(#type, values=[nosuch, nosuch2]) | user=*",
         r#"in(#repo, values=["nosuch*"]) | user=*"#,
-        "(#repo=nosuch or #repo=/nosuch2/) | user=*",
-        "in(#repo, values=[?{repo=nosuch}]) | user=*",
+        r#"in(#repo, values=[?{repo="*"}]) | user=*"#,
         "!in(#repo, values=[nosuch, nosuch2]) | user=*",
     ] {
         let result = check(query, Some(&legacy), false);
@@ -2849,6 +2898,18 @@ fn source_lists_respect_unrecorded_selectors_and_runtime_values() {
             "{query}: {result:?}"
         );
     }
+
+    // The name is exact, whatever the pattern beside it can cover.
+    let query = "(#repo=nosuch or #repo=/nosuch2/) | user=*";
+    let result = check(query, Some(&legacy), false);
+    assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+    let mut notes = result.diagnostics.iter();
+    let note = notes.find(|d| d.code == "CQL_PARTIAL_SOURCE_MATCH");
+    let note = &note.unwrap().message;
+    assert!(
+        note.contains("nosuch") && !note.contains("nosuch2"),
+        "{note}"
+    );
 
     let result = check(r#"in(#repo, values=["search-all"])"#, Some(&legacy), false);
     let message = one_warning(&result, "CQL_UNMAPPED_SOURCE");
@@ -2872,6 +2933,245 @@ fn source_lists_respect_unrecorded_selectors_and_runtime_values() {
         false,
     );
     one_warning(&result, "CQL_UNMAPPED_SOURCE");
+}
+
+/// Each search decides at its end about the sources that it names: a name that the map lacks stops
+/// the query when nothing mapped is left, and gets a note otherwise.
+#[test]
+fn each_search_decides_about_the_sources_it_names() {
+    let mut known = sources();
+    for source in &mut known {
+        source["relationship"]["record_kinds"] =
+            json!([{"field": "#Vendor", "values": ["birch"], "truncated": false}]);
+    }
+    let pack = pack_from(known, fields(), "synthetic-view");
+    const KAPPA: &str = r#"(#type="alpha-json" or #type=kappa)"#;
+    for (query, stopped, noted) in [
+        // Nothing after the aggregate or the new events changes what the search selected.
+        (format!("{KAPPA} | count() | #repo=beta_repo"), "", "kappa"),
+        (
+            format!(r#"{KAPPA} | createEvents(["a=1"]) | #repo=beta_repo"#),
+            "",
+            "kappa",
+        ),
+        (
+            r#"in(#type, values=[kappa, sigma]) | createEvents(["a=1"])"#.into(),
+            "kappa sigma",
+            "",
+        ),
+        (format!("{KAPPA} | $saved()"), "", "kappa"),
+        // One search says nothing about another one.
+        (
+            format!("{KAPPA} | join({{#type=sigma | user=*}}, field=user)"),
+            "sigma",
+            "kappa",
+        ),
+        (
+            format!("#type=sigma | join({{{KAPPA} | user=*}}, field=user)"),
+            "sigma",
+            "kappa",
+        ),
+        (
+            format!(
+                "correlate(a: {{{KAPPA}}} include: [user], b: {{#type=sigma | user <=> a.user}} include: [user], within=1h)"
+            ),
+            "sigma",
+            "kappa",
+        ),
+        (
+            format!(
+                "correlate(a: {{user=*}} include: [user], b: {{#type=sigma | user <=> a.user}} include: [user], aggregation=[c: {{{KAPPA} | user <=> a.user | count()}}], within=1h)"
+            ),
+            "sigma",
+            "kappa",
+        ),
+        (
+            format!("{KAPPA} | groupBy(user, function={{#type=sigma | count()}})"),
+            "sigma",
+            "kappa",
+        ),
+        // These braces leave the other events and rows in the result.
+        (
+            "#repo=alpha_repo | head(9) | series(user, endmatch={in(#type, values=[kappa, sigma])})"
+                .into(),
+            "",
+            "kappa sigma",
+        ),
+        (
+            "#repo=alpha_repo | head(9) | appendAggregation({in(#type, values=[kappa, sigma]) | count()})"
+                .into(),
+            "",
+            "kappa sigma",
+        ),
+        // A series starts with an event that its marker finds.
+        (
+            "#repo=alpha_repo | head(9) | series(user, startmatch={in(#type, values=[kappa, sigma])})"
+                .into(),
+            "kappa sigma",
+            "",
+        ),
+        // The same alternatives in other words get the same answer, once.
+        (
+            "not (#repo!=kappa and #repo!=sigma)".into(),
+            "kappa sigma",
+            "",
+        ),
+        (
+            "(#repo=kappa or #repo=sigma) or #repo=omega".into(),
+            "kappa omega sigma",
+            "",
+        ),
+        // A filter that also saves a match selects its sources all the same.
+        (
+            "(#repo=kappa or #repo=sigma) /(?<id>[a-z]+)/".into(),
+            "kappa sigma",
+            "",
+        ),
+        // The values of other tags do not decide about a name.
+        (
+            "(#repo=alpha_repo or #repo=alpha_rep) #Vendor=none | count()".into(),
+            "",
+            "alpha_rep",
+        ),
+        (
+            "case { in(#repo, values=[alpha_rep, sigma]) | a:=1; #repo=alpha_repo } | #Vendor=none"
+                .into(),
+            "",
+            "alpha_rep sigma",
+        ),
+        // A list can contradict the name before it.
+        (
+            "#repo=alpha_repo | in(#repo, values=[kappa, sigma])".into(),
+            "kappa sigma",
+            "",
+        ),
+        (
+            "#repo=alpha_repo | in(#repo, values=[alpha_repo, kappa])".into(),
+            "",
+            "kappa",
+        ),
+        // A parameter has its default value, or any value if it has no default.
+        (
+            "in(#type, values=[kappa, sigma]) | user=?{name=*}".into(),
+            "kappa sigma",
+            "",
+        ),
+        (format!("{KAPPA} | user=?{{name=*}}"), "", "kappa"),
+        (
+            r#"in(#type, values=["alpha-json", ?{kind=kappa}])"#.into(),
+            "",
+            "kappa",
+        ),
+        (r#"in(#type, values=[?kind, kappa])"#.into(), "", ""),
+        (
+            "in(#type, values=[?kind]) | in(#repo, values=[alpha_repo, kappa])".into(),
+            "",
+            "kappa",
+        ),
+    ] {
+        let result = check(&query, Some(&pack), false);
+        for (code, names) in [
+            ("CQL_UNMAPPED_SOURCE", stopped),
+            ("CQL_PARTIAL_SOURCE_MATCH", noted),
+        ] {
+            let found = result.diagnostics.iter().filter(|d| d.code == code);
+            let found: Vec<_> = found.map(|d| d.message.as_str()).collect();
+            let words = |text: &str| -> BTreeSet<String> {
+                let known = |word: &&str| ["kappa", "sigma", "omega", "alpha_rep"].contains(word);
+                let words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
+                words.filter(known).map(str::to_owned).collect()
+            };
+            let named = words(&found.join(" "));
+            assert_eq!(named, words(names), "{code} {query}: {found:?}");
+            assert_eq!(found.len(), usize::from(!names.is_empty()), "{found:?}");
+        }
+    }
+
+    // The note has the names of each tag, and pairs only where the map has both names.
+    let query = r##"in(#repo, values=[alpha_repo]) | in(#type, values=["alpha-json", KIND])"##;
+    for (kind, text) in [
+        (
+            "kappa",
+            "Some selected #type values have no mapped source (kappa).",
+        ),
+        (
+            r#""beta-syslog""#,
+            "Some selected pairs of #repo and #type have no mapped source (#repo=alpha_repo #type=beta-syslog).",
+        ),
+    ] {
+        let result = check(&query.replace("KIND", kind), Some(&pack), false);
+        assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+        assert!(result.diagnostics.iter().any(|d| d.message == text));
+    }
+
+    // Wherever the repository is named, the answer says that the types are missing beside it.
+    for query in [
+        r##"in(#type, values=["alpha-json", kappa]) | #repo=beta_repo"##,
+        r##"in(#type, values=["alpha-json", kappa]) | n := 1 | #repo=beta_repo"##,
+        r##"#repo=beta_repo | n := 1 | in(#type, values=["alpha-json", kappa])"##,
+    ] {
+        let result = check(query, Some(&pack), false);
+        let text = "No mapped source matches the selected #type values (alpha-json; kappa) with #repo=beta_repo.";
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.message.starts_with(text)),
+            "{query}: {result:?}"
+        );
+    }
+}
+
+/// Every arm of a `case` holds what the steps before it select. Written out in each arm, that
+/// would multiply with every further `case`.
+#[test]
+fn many_case_steps_in_a_row_are_checked_in_time() {
+    let mut known = sources();
+    for source in &mut known {
+        source["relationship"]["record_kinds"] =
+            json!([{"field": "#Vendor", "values": ["birch"], "truncated": false}]);
+    }
+    let pack = pack_from(known, fields(), "synthetic-view");
+    for arms in [
+        "#repo=alpha_repo; #repo=beta_repo; #repo=kappa; #repo=sigma",
+        "#Vendor!=oak; #Vendor!=elm; #Vendor!=ash",
+    ] {
+        let query = vec![format!("case {{ {arms} }}"); 13].join(" | ");
+        let start = Instant::now();
+        check(&query, Some(&pack), false);
+        assert!(start.elapsed() < Duration::from_secs(2), "{arms}");
+    }
+}
+
+/// A name such as `none` looks like a placeholder, so its source waits for a review. It is still a
+/// source that the search selects.
+#[test]
+fn a_source_that_waits_for_review_counts_as_selected() {
+    let mut known = sources();
+    known.push(source("env:repo:draft", "draft_repo", "none"));
+    let pack = pack_from(known, fields(), "synthetic-view");
+    for (query, stops) in [
+        ("in(#type, values=[none, nosuch]) | count()", false),
+        ("(#type=none or #type=nosuch) | count()", false),
+        (
+            "case { #type=none | n := 1; #type=nosuch | n := 2 } | count()",
+            false,
+        ),
+        (
+            "in(#type, values=[none, nosuch]) | #type!=none | count()",
+            true,
+        ),
+    ] {
+        let result = check(query, Some(&pack), false);
+        let code = ["CQL_PARTIAL_SOURCE_MATCH", "CQL_UNMAPPED_SOURCE"][usize::from(stops)];
+        assert_eq!(result.outcome == Outcome::NeedsFix, stops, "{result:?}");
+        let named = |d: &&Diagnostic| d.code == code && d.message.contains("nosuch");
+        assert_eq!(
+            result.diagnostics.iter().filter(named).count(),
+            1,
+            "{result:?}"
+        );
+    }
 }
 
 #[test]
