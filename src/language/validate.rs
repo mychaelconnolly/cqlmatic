@@ -11383,7 +11383,17 @@ fn chronological_sort(steps: &[Step], sort: usize, cap: usize, direction: &str) 
                 is_call(
                     step,
                     &["sort", "table", "head", "tail", "select", "drop", "rename"],
-                ) || !may_aggregate(step) && leaves_value(step, "@timestamp")
+                ) || if direction == "ascending"
+                    && let Step::Call(call) = step
+                    && sequence_calculation(step)
+                {
+                    !call.args.iter().any(|arg| has_parameter(&arg.value))
+                        && catalog::aggregate_outputs(call).is_some_and(|(outputs, retains)| {
+                            retains && !outputs.contains("@timestamp")
+                        })
+                } else {
+                    !may_aggregate(step) && leaves_value(step, "@timestamp")
+                }
             })
 }
 

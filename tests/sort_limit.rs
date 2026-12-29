@@ -1036,3 +1036,35 @@ fn sequence_functions_and_dns_keep_the_earlier_order_relevant() {
         );
     }
 }
+
+#[test]
+fn ascending_event_time_agrees_with_head_and_tail_after_a_sequence() {
+    for stage in [
+        "accumulate(sum(amount, as=running), current=include)",
+        "neighbor([amount], prefix=prior)",
+        "slidingWindow(events=3, function=count())",
+        "slidingTimeWindow(span=5m, function=count())",
+    ] {
+        for cap in ["head(2)", "tail(2)"] {
+            for (key, direction, expected) in [
+                ("@timestamp", "asc", Outcome::Ready),
+                ("@timestamp", "desc", Outcome::NeedsFix),
+                ("amount", "asc", Outcome::NeedsFix),
+            ] {
+                let query = format!(
+                    "kind=sample | sort({key}, order={direction}, limit=900) | {stage} | amount > 10 | shown := amount | {cap}"
+                );
+                let result = check(&query);
+                assert_eq!(result.outcome, expected, "{query}: {result:?}");
+                assert_eq!(
+                    result.diagnostics.iter().any(|d| d.code == "CQL_SORT_HEAD"),
+                    expected == Outcome::NeedsFix,
+                    "{query}: {result:?}"
+                );
+            }
+        }
+    }
+
+    let query = "sort(@timestamp, order=asc, limit=900) | neighbor([amount]) | @timestamp := amount | head(2)";
+    assert!(sort_head_message(query).contains("Keep the full input"));
+}

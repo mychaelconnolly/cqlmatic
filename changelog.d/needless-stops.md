@@ -1,0 +1,1 @@
+- Accept `head()` and `tail()` after an ascending sort on the original event time, including across sequence calculations.
