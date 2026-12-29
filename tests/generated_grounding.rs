@@ -538,8 +538,11 @@ fn repeating_the_source_in_every_branch_changes_no_finding_about_the_map() {
                 // A message repeats the filters in the order of the query.
                 let found: Vec<_> = found
                     .map(|x| {
-                        let mut words: Vec<_> =
-                            x.message.split([' ', ';']).map(str::to_owned).collect();
+                        let mut words: Vec<_> = x
+                            .message
+                            .split([' ', ';', '.'])
+                            .map(str::to_owned)
+                            .collect();
                         words.sort();
                         (x.code, words)
                     })
