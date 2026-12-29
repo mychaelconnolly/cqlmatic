@@ -868,6 +868,24 @@ fn a_result_is_read_under_the_name_it_has() {
             "kind=ship | [count(), avg(size)]",
         ),
         (
+            "kind=ship | sum(size, as=total) | table([size, total])",
+            DROPPED,
+            "To keep size, write [sum(size, as=total), collect(size)] in place of sum().",
+            "kind=ship | [sum(size, as=total), collect(size)] | table([size, total])",
+        ),
+        (
+            "kind=ship | sum(paid) | sum(due)",
+            DROPPED,
+            "Put both in one step, and give each result its own name with as=.",
+            "kind=ship | [sum(paid, as=paid), sum(due, as=due)]",
+        ),
+        (
+            "kind=ship | count() | stats([count(), max(size)])",
+            DROPPED,
+            "Put both in one step: write [count(), max(size)].",
+            "kind=ship | [count(), max(size)]",
+        ),
+        (
             "kind=ship | total := count() | mean := avg(size)",
             DROPPED,
             "Put both in one step: write [count(as=total), avg(size, as=mean)].",
@@ -902,6 +920,12 @@ fn a_result_is_read_under_the_name_it_has() {
             DROPPED,
             "count() returns only its result. Leave it out, or put it in function= of groupBy().",
             "kind=ship | groupBy(user, limit=max)",
+        ),
+        (
+            "kind=ship | count() | groupBy(user, limit=1)",
+            DROPPED,
+            "count() returns only its result. Leave it out, or put it in function= of groupBy().",
+            "kind=ship | groupBy(user, limit=1)",
         ),
         (
             "kind=ship | sum(size) | top(user)",
@@ -1038,6 +1062,13 @@ fn a_bucket_that_should_round_the_time_is_replaced() {
             r#"write day := formatTime("%F", field=@timestamp, timezone="Europe/Oslo") | groupBy([day, host], limit=max) in place of both steps."#,
             r#"kind=ship | day := formatTime("%F", field=@timestamp, timezone="Europe/Oslo") | groupBy([day, host], limit=max)"#,
         ),
+        // The numbers of @timestamp have no days in a time zone, so this stays a text.
+        (
+            "kind=ship | bucket(span=1d, timezone=\"Europe/Oslo\") | groupBy([_bucket, host], limit=max) | sort(_bucket, limit=max)",
+            DROPPED,
+            r#"write day := formatTime("%F", field=@timestamp, timezone="Europe/Oslo") in its place and use day for _bucket."#,
+            r#"kind=ship | day := formatTime("%F", field=@timestamp, timezone="Europe/Oslo") | groupBy([day, host], limit=max) | sort(day, limit=max)"#,
+        ),
         (
             "kind=ship | bucket(span=1h) | groupBy([_bucket, host], function=sum(_count), limit=max)",
             DROPPED,
@@ -1089,6 +1120,19 @@ fn a_group_key_of_a_later_step_is_a_key_of_the_earlier_one() {
             "To keep host, write field=[user, host] in bucket().",
             "kind=ship | bucket(field=[user, host], span=1h, limit=50) | groupBy([_bucket, host], limit=max)",
         ),
+        // This step does not read the time.
+        (
+            "kind=ship | bucket(field=@timestamp, span=1h) | groupBy(host, limit=max)",
+            DROPPED,
+            "To keep host, write field=[host] and limit=500 in bucket().",
+            "kind=ship | bucket(field=[host], limit=500, span=1h) | groupBy(host, limit=max)",
+        ),
+        (
+            "kind=ship | groupBy(user, limit=max) | top(host)",
+            DROPPED,
+            "To keep host, write field=[user, host] in groupBy().",
+            "kind=ship | groupBy(field=[user, host], limit=max) | top(host)",
+        ),
         (
             "kind=ship | top(user) | groupBy(host, limit=max)",
             DROPPED,
@@ -1120,6 +1164,103 @@ fn a_group_key_of_a_later_step_is_a_key_of_the_earlier_one() {
             advice,
         );
     }
+}
+
+/// A list of the numbers in one text has no average, and a number that many events share is one key.
+#[test]
+fn a_calculation_needs_each_value() {
+    let average = "groupBy() does not pass on each value of size. For a result in each group, put avg(size) in its functions. To calculate avg(size) from all events, leave groupBy() out.";
+    let query = "kind=ship | groupBy(user, limit=max) | avg(size)";
+    follows(&[
+        (
+            query,
+            DROPPED,
+            average,
+            "kind=ship | groupBy(user, function=avg(size), limit=max)",
+        ),
+        (query, DROPPED, average, "kind=ship | avg(size)"),
+        (
+            "kind=ship | groupBy(user, limit=1) | avg(size)",
+            DROPPED,
+            average,
+            "kind=ship | groupBy(user, function=avg(size), limit=1)",
+        ),
+        (
+            "kind=ship | groupBy(user, limit=max) | groupBy(host, function=count(port, distinct=true), limit=max)",
+            DROPPED,
+            "To calculate count(port, distinct=true) from all events, leave groupBy() out.",
+            "kind=ship | groupBy(host, function=count(port, distinct=true), limit=max)",
+        ),
+        (
+            "kind=ship | top(user) | percentile(size)",
+            DROPPED,
+            "top() does not pass on each value of size. To calculate percentile(size) from all events, leave top() out.",
+            "kind=ship | percentile(size)",
+        ),
+        (
+            "kind=ship | avg(size, as=mean) | avg(size, as=mean)",
+            DROPPED,
+            "avg() does not pass on each value of size. To calculate avg(size, as=mean) from all events, leave avg() out.",
+            "kind=ship | avg(size, as=mean)",
+        ),
+        (
+            "kind=ship | select([user]) | avg(size)",
+            DROPPED,
+            "To keep size, write [user, size] in select().",
+            "kind=ship | select([user, size]) | avg(size)",
+        ),
+        (
+            "kind=ship | table([user], limit=1) | avg(size)",
+            DROPPED,
+            "To keep size, write [user, size] in table().",
+            "kind=ship | table([user, size], limit=1) | avg(size)",
+        ),
+        (
+            "kind=ship | sum(paid) | accumulate(sum(due))",
+            DROPPED,
+            "To keep due, write [sum(paid), sum(due, as=due)] in place of sum().",
+            "kind=ship | [sum(paid), sum(due, as=due)] | accumulate(sum(due))",
+        ),
+    ]);
+    let query = "kind=ship | groupBy(user, limit=max) | [avg(a), count(b), percentile(c), range(d), stdDev(e)]";
+    for function in [
+        "avg(a)",
+        "count(b)",
+        "percentile(c)",
+        "range(d)",
+        "stdDev(e)",
+    ] {
+        advises(
+            query,
+            DROPPED,
+            &format!("For a result in each group, put {function} in its functions."),
+        );
+    }
+    for step in [
+        "bucket(span=1h)",
+        "timeChart(span=1h)",
+        "session(maxpause=1h)",
+    ] {
+        let name = &step[..step.find('(').unwrap()];
+        advises(
+            &format!("kind=ship | {step} | avg(size)"),
+            DROPPED,
+            &format!(
+                "put avg(size) in its functions. To calculate avg(size) from all events, leave {name}() out."
+            ),
+        );
+    }
+    // With a rounded time in place of bucket(), the calculation still has each value.
+    advises(
+        "kind=ship | bucket(span=1h) | groupBy([_bucket, host], function=avg(size), limit=max)",
+        DROPPED,
+        r#"'size' is not among the known projected/aggregate outputs. Available fields are _bucket, _count. bucket() is an aggregate and drops the other fields. To keep host and size, write hour := formatTime("%F %H:00", field=@timestamp) | groupBy([hour, host], function=avg(size), limit=max) in place of both steps."#,
+    );
+    advises(
+        "kind=ship | groupBy(user, limit=max) | groupBy(user, function=[avg(size), collect(host)], limit=max)",
+        DROPPED,
+        "To keep host, write function=[count(), collect(host)] in groupBy().",
+    );
 }
 
 #[test]
@@ -1159,6 +1300,14 @@ fn a_result_name_goes_where_the_platform_reads_it() {
         (
             "kind=ship | groupBy(user, function=selectLast([name, path], as=program), limit=max) | program=ssh",
             "'program' is not among the known projected/aggregate outputs. Available fields are name, path, user.",
+        ),
+        (
+            "kind=ship | groupBy(user, function=count(as=n), as=total, limit=max) | total > 5",
+            "'total' is not among the known projected/aggregate outputs. Available fields are n, user.",
+        ),
+        (
+            "kind=ship | groupBy(user, function=selectLast(size), as=total, limit=max) | total > 5",
+            "'total' is not among the known projected/aggregate outputs. Available fields are size, user.",
         ),
         (
             "kind=ship | stats(count(), as=total) | total > 5",

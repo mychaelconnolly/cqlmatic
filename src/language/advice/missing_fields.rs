@@ -264,9 +264,13 @@ impl MissingRead<'_> {
         if rounds {
             return self.rounded_time(at, call, &together);
         }
+        if let Some(text) = self.calculated_too_late(call, missing, &shown) {
+            return Some(text);
+        }
         together.retain(|other| {
             *other == missing
                 || misplaced_name(call, other, &shown).is_none()
+                    && self.calculated_too_late(call, other, &shown).is_none()
                     && self.groups_by(other) == self.groups_by(missing)
         });
         if moves && one_row {
@@ -313,11 +317,20 @@ impl MissingRead<'_> {
                 }
             }
         }
-        let all = if list.len() > 2 { "all" } else { "both" };
+        let all = match list.len() {
+            0 | 1 => return None,
+            2 => "both",
+            _ => "all",
+        };
         let form = format!("[{}]", list.join(", "));
-        (list.len() > 1 && form.len() <= MAX_FORM && super::ready(&form)).then(|| {
-            format!("An aggregate passes on only its result. Put {all} in one step: write {form}.")
-        })
+        let step = if form.len() <= MAX_FORM && super::ready(&form) {
+            format!("in one step: write {form}.")
+        } else {
+            "in one step, and give each result its own name with as=.".into()
+        };
+        Some(format!(
+            "An aggregate passes on only its result. Put {all} {step}"
+        ))
     }
 
     /// This step groups, and reads nothing of the one row that it gets.
@@ -463,6 +476,7 @@ impl MissingRead<'_> {
             .map(|(name, _)| element(name))
             .collect::<Option<_>>()?;
         let time = names.contains(&"@timestamp");
+        let calculates = !totals.is_empty();
         let mut added: Vec<_> = totals
             .into_iter()
             .filter_map(|(_, partial)| partial)
@@ -506,7 +520,8 @@ impl MissingRead<'_> {
                 };
                 let mut reads = BTreeSet::new();
                 assess::call_filter_fields(call, &mut reads);
-                let form = if time || names.iter().any(|name| reads.contains(*name)) {
+                let read_again = names.iter().any(|name| reads.contains(*name));
+                let form = if time || calculates || read_again {
                     function_form(call, &added, &shown)?
                 } else {
                     let keys: Vec<_> = names
@@ -524,20 +539,44 @@ impl MissingRead<'_> {
         }
     }
 
-    /// This step adds up `size`, so the earlier one passes on partial sums. A list of the
-    /// numbers in one text has no sum.
-    fn partial_result(&self, name: &str) -> Option<String> {
-        functions(self.call?).iter().find_map(|function| {
-            let Value::Call(call) = function else {
+    /// The function of this step that calculates with the values of `name`, if it is one of these.
+    fn calculation(&self, name: &str, of: &[&str]) -> Option<(&'static str, Value)> {
+        functions(self.call?).into_iter().find_map(|value| {
+            let Value::Call(call) = &value else {
                 return None;
             };
             let resolved = catalog::resolve(call)?;
-            let function = resolved.function.name;
             let input = catalog::static_field_name(resolved.arguments.get("field")?);
-            let name = field(name);
-            (matches!(function, "sum" | "min" | "max") && input.map(field).as_ref() == Some(&name))
-                .then(|| format!("{function}({name}, as={name})"))
+            (of.contains(&resolved.function.name) && input.map(field) == Some(field(name)))
+                .then_some((resolved.function.name, value))
         })
+    }
+
+    /// This step adds up `size`, so the earlier one passes on partial sums. A list of the
+    /// numbers in one text has no sum.
+    fn partial_result(&self, name: &str) -> Option<String> {
+        let (function, _) = self.calculation(name, &["sum", "min", "max"])?;
+        let name = field(name);
+        Some(format!("{function}({name}, as={name})"))
+    }
+
+    /// This step needs each value of `size`, and no result of the earlier one stands for them.
+    fn calculated_too_late(&self, earlier: &Call, name: &str, shown: &str) -> Option<String> {
+        const EACH: [&str; 5] = ["avg", "count", "percentile", "range", "stdDev"];
+        let earlier = catalog::function(&earlier.name)?.name;
+        let (_, function) = self.calculation(name, &EACH)?;
+        let function = render_within(&function)?;
+        let mut text = format!("{shown} does not pass on each value of {}.", field(name));
+        match earlier {
+            "select" | "table" => return None,
+            "groupBy" | "bucket" | "timeChart" | "session" => {
+                text += &format!(" For a result in each group, put {function} in its functions.");
+            }
+            _ => {}
+        }
+        Some(format!(
+            "{text} To calculate {function} from all events, leave {shown} out."
+        ))
     }
 
     /// `bucket()` followed by a step that wants the events with a rounded time.
@@ -734,8 +773,11 @@ fn misplaced_name(call: &Call, missing: &str, shown: &str) -> Option<String> {
     })
 }
 
+/// Whether a step gives one result over all its events. A list of rows with `limit=1` is none.
 fn single(call: &Call) -> bool {
-    validate::single_aggregate(&Value::Call(call.clone()))
+    let rows = ["groupBy", "bucket", "timeChart", "top", "table"];
+    catalog::function(&call.name).is_some_and(|spec| !rows.contains(&spec.name))
+        && validate::single_aggregate(&Value::Call(call.clone()))
 }
 
 /// `count(status=500, as=n)` counts the matching events as `{status=500 | count(as=n)}`.
