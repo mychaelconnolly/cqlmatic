@@ -1,7 +1,6 @@
 //! What the functions of one list write into their common row. A list such as
-//! `groupBy(user, function=[count(), tail(1)])` returns every combination of the rows of its
-//! functions. When two functions give one field different values, the combined row comes back
-//! without values.
+//! `groupBy(user, function=[count(), tail(1)])` combines rows from its functions.
+//! Combinations with different values for a shared field lose their values.
 
 use super::{
     ast::*,
@@ -538,17 +537,37 @@ impl List {
         if self.sequence {
             return None;
         }
+        let implicit_group_count = |function: &Value| {
+            matches!(function, Value::Call(call) if catalog::resolve(call).is_some_and(|resolved|
+                resolved.function.name == "groupBy" && !resolved.arguments.contains_key("function")))
+        };
+        let default_group_counts = implicit_group_count(first) && implicit_group_count(second);
         let shared: BTreeSet<_> = row
             .named
-            .iter()
-            .filter(|(name, origin)| {
-                other
-                    .named
-                    .get(*name)
-                    .is_some_and(|beside| !self.equal((origin, row), (beside, other), events))
+            .keys()
+            .chain(other.named.keys())
+            .filter_map(|name| {
+                if default_group_counts && name == "_count" {
+                    return None;
+                }
+                let one = row.origin(name)?;
+                let two = other.origin(name)?;
+                (self.exists(&one, events)
+                    && self.exists(&two, events)
+                    && !self.equal((&one, row), (&two, other), events))
+                .then(|| name.clone())
             })
-            .map(|(name, _)| name.clone())
             .collect();
+        let combinations = if row.event && other.event {
+            "Rows with different values in shared event fields do not combine, so those rows are lost.".into()
+        } else if !shared.is_empty() {
+            format!(
+                "Rows with different values for {} do not combine, so those rows are lost.",
+                quoted(&shared)
+            )
+        } else {
+            "The list returns every combination of their rows.".into()
+        };
         let renamed = match shared.is_empty() {
             true => String::new(),
             false => format!(", with another name for {},", quoted(&shared)),
@@ -556,7 +575,7 @@ impl List {
         Some((
             "CQL_PAIRED_ROWS",
             format!(
-                "{} and {} each return several rows, and a list of functions returns every combination of them. Keep one of them here. Use collect() or limit=1{renamed} to get one row from the other, or run another search for it.",
+                "{} and {} each return several rows. {combinations} Keep one of them here. Use collect() or limit=1{renamed} to get one row from the other, or run another search for it.",
                 name(first),
                 name(second)
             ),
