@@ -426,6 +426,10 @@ fn whole_array_names_in_field_positions_warn_with_a_repair() {
             r#"labels[0] := 1 | drop(["labels"])"#,
             r#"array:drop("labels[]")"#,
         ),
+        (
+            r#"labels[0].name := 1 | drop(["labels"])"#,
+            r#"drop("labels[*", mode=glob)"#,
+        ),
     ] {
         let result = check(query);
         assert_eq!(
@@ -457,6 +461,7 @@ fn array_arguments_and_known_literal_field_names_do_not_warn() {
         r#"default(field="labels[]", value=0) | count("labels[]")"#,
         r#""labels[]" := "abc" | length("labels[]")"#,
         r#""labels[]" := 1 | drop(["labels[]"])"#,
+        r#""labels[]" := 1 | drop(["labels[]"]) | "labels[]"=*"#,
         r#"labels := 1 | labels[0] := 2 | drop(["labels"])"#,
         r#"labels[0] := 1 | parseJson() | drop(["labels"])"#,
         r#"array:contains("labels[]", value=5)"#,

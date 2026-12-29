@@ -1330,7 +1330,7 @@ enum ArrayFieldUse {
     Filter,
     Projection,
     Count,
-    Drop,
+    Drop { descendants: bool },
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -2888,6 +2888,7 @@ fn named_read(
     if field.ends_with("[]")
         && !read.derived
         && !read.conditional
+        && !read.removed
         && !state.named_inputs.contains(field)
         && let Some(use_) = use_
     {
@@ -3219,18 +3220,22 @@ fn array_field_message(field: &str, use_: ArrayFieldUse) -> String {
         (ArrayFieldUse::Count, Some(array_path)) => {
             format!("To count elements in each event, use array:length({array_path}).")
         }
-        (ArrayFieldUse::Drop, _) if field.contains("[]") && !field.ends_with("[]") => {
+        (ArrayFieldUse::Drop { .. }, _) if field.contains("[]") && !field.ends_with("[]") => {
             let glob = quote(&field.replace("[]", "[*]"));
             format!("To remove these indexed fields, use drop({glob}, mode=glob).")
         }
-        (ArrayFieldUse::Drop, Some(array_path)) => {
+        (ArrayFieldUse::Drop { descendants: true }, _) => {
+            let glob = quote(&format!("{array}[*"));
+            format!("To remove the indexed fields and their members, use drop({glob}, mode=glob).")
+        }
+        (ArrayFieldUse::Drop { .. }, Some(array_path)) => {
             format!("To remove the array elements, use array:drop({array_path}).")
         }
         _ => {
             format!("Read an indexed field or use split({prefix}) for one row per element.")
         }
     };
-    let action = if use_ == ArrayFieldUse::Drop {
+    let action = if matches!(use_, ArrayFieldUse::Drop { .. }) {
         "drop() removes only the exact field"
     } else {
         "This reads the exact field"
@@ -5906,8 +5911,19 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                                             out.stage_range,
                                             None,
                                         );
+                                        let array = field.strip_suffix("[]").unwrap_or(field);
+                                        let array = format!("{array}[]");
+                                        let descendants =
+                                            state.derived.iter().chain(&state.conditional).any(
+                                                |name| {
+                                                    indexed_member(name, &array)
+                                                        .is_some_and(|tail| !tail.is_empty())
+                                                },
+                                            );
                                         read.advice =
-                                            Some(ReadAdvice::ArrayField(ArrayFieldUse::Drop));
+                                            Some(ReadAdvice::ArrayField(ArrayFieldUse::Drop {
+                                                descendants,
+                                            }));
                                         out.drop_advice.push(read);
                                     }
                                 }
