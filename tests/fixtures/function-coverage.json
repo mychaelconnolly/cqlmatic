@@ -5162,9 +5162,9 @@
     {
       "id": "wildcard-renaming",
       "query": "lowercase([\"*\"], include=\"both\")",
-      "outcome": "unsupported",
+      "outcome": "ready",
       "typed": true,
-      "diagnostic": "CQL_UNSUPPORTED_DYNAMIC_OUTPUT"
+      "diagnostic": "CQL_LOWERCASE_RETENTION"
     },
     {
       "id": "computed-aggregate-selector",
