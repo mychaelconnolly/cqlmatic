@@ -33,8 +33,9 @@ pub(super) mod slips;
 pub(super) use arguments::{ArgumentForm, argument_form};
 
 pub(super) use commands::{
-    CommandRepairs, QUOTE_COMMAND, add_example, aggregate_phrase, delta_phrase, limit_sorted_rows,
-    message as step_command, rare_phrase, recognizes_step, repair_failure, replacement_ready,
+    CommandRepairs, FILTER_STEP, QUOTE_COMMAND, QUOTE_PHRASE, add_example, aggregate_phrase,
+    delta_phrase, filter_command, limit_sorted_rows, message as step_command, rare_phrase,
+    recognizes_step, repair_failure, replacement_ready,
 };
 
 pub(super) fn amend_step_failure(input: &str, stage: usize, mut failure: Failure) -> Failure {

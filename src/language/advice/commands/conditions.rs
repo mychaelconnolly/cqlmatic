@@ -477,6 +477,60 @@ fn word_comparison(name: &str, tail: &str) -> Option<Condition> {
     Some(Condition::filter(form))
 }
 
+/// The filter for a condition with operator words such as `contains`. A comparison with a bare word
+/// has two readings, so it has no form here.
+pub(super) fn word_condition(body: &str) -> Option<String> {
+    let form = where_condition(body, false, 0)?.form;
+    (!form.contains("test(")).then_some(form)
+}
+
+/// The filter for `field like "%text%"`.
+pub(super) fn percent_like(body: &str) -> Option<String> {
+    let query = parser::read_query(body)?;
+    match query.steps.as_slice() {
+        [
+            Step::Filter(Filter::Compare {
+                field: name,
+                op,
+                value: Pattern::Text(text),
+                ..
+            }),
+        ] if op == "like" && text.contains('%') && !text.contains(['*', '_']) => {
+            Some(parser::percent_form(&field(name), text))
+        }
+        _ => None,
+    }
+}
+
+/// The rest of a `search` step that contains text to find.
+pub(super) fn search_terms(body: &str) -> Option<String> {
+    fn any_text(filter: &Filter) -> bool {
+        match filter {
+            Filter::Text(_) => true,
+            Filter::And(terms) | Filter::Or(terms) => terms.iter().any(any_text),
+            Filter::Not(inner) => any_text(inner),
+            _ => false,
+        }
+    }
+    fn terms_only(filter: &Filter) -> bool {
+        match filter {
+            Filter::Text(_) => true,
+            Filter::And(terms) | Filter::Or(terms) => terms.iter().all(terms_only),
+            Filter::Not(inner) => terms_only(inner),
+            _ => filter_shape(filter),
+        }
+    }
+    if has_time_operand(body) {
+        return None;
+    }
+    let query = parser::read_query(body)?;
+    let [Step::Filter(filter)] = query.steps.as_slice() else {
+        return None;
+    };
+    (any_text(filter) && terms_only(filter))
+        .then(|| search_inequality(filter).unwrap_or_else(|| body.to_owned()))
+}
+
 pub(super) fn single_search_text(body: &str) -> Option<String> {
     let mut terms = Vec::new();
     for word in words(body) {

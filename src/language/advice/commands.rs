@@ -8,12 +8,14 @@ mod row_forms;
 pub(super) mod slips;
 use assignments::{assignment_form, assignments, elapsed_seconds, rescales_own_value};
 use conditions::{
-    comparison, has_time_operand, mentions_any, mentions_location_column, single_search_text,
-    where_filter,
+    comparison, has_time_operand, mentions_any, mentions_location_column, percent_like,
+    search_terms, single_search_text, where_filter, word_condition,
 };
 use row_forms::{lookup, project, rename_fields, sort, top_metric};
 
 const TIMESTAMP_INTRO: &str = "The @timestamp field counts milliseconds.";
+pub(in crate::language) const FILTER_STEP: &str = "Use a field comparison or a test() filter.";
+const SEARCH_WORD: &str = "Leave out search, which is searched as event text.";
 
 pub(in crate::language) fn message(
     query: &str,
@@ -64,7 +66,12 @@ pub(in crate::language) fn message(
         return Some(message);
     }
     let mut advice = suggestion(source, after_pipe, bucketed)?;
-    add_initial_search(&mut advice, source, &query[..range.start]);
+    if after_aggregate && advice.why == SEARCH_WORD {
+        return Some(
+            "Put the text search before the aggregate, or compare a field that the aggregate returns."
+                .into(),
+        );
+    }
     if mentions_location_column(source) && earlier_location_command(query, range.start, repairs) {
         let mut location = "Each ipLocation() output starts with the input field name.".to_owned();
         add_example("iplocation", &mut location);
@@ -254,6 +261,10 @@ const EXAMPLES: &[(&str, &str)] = &[
 
 pub(in crate::language) const QUOTE_COMMAND: &str =
     " To search for the words, put them in double quotes.";
+
+/// The end of a message about an operator of another language.
+pub(in crate::language) const QUOTE_PHRASE: &str =
+    " To search for the phrase, put it in double quotes.";
 
 pub(in crate::language) fn add_example(stage: &str, message: &mut String) {
     if message.contains(" Write ") || message.contains("such as") || message.contains("for example")
@@ -725,19 +736,24 @@ fn suggestion(source: &str, after_pipe: bool, bucketed: bool) -> Option<Suggesti
             if matches!(command.as_str(), "filter" | "having") && !after_pipe {
                 return None;
             }
-            let own = if command == "where" {
-                where_filter(body)
-            } else {
-                None
-            }
-            .or_else(|| comparison(&command, body));
+            let own = percent_like(body)
+                .or_else(|| (command == "where").then(|| where_filter(body))?)
+                .or_else(|| comparison(&command, body))
+                .or_else(|| word_condition(body));
             if own.is_none()
-                && !body.contains(['=', '<', '>'])
-                && !(command == "search" && single_search_text(body).is_some())
+                && command == "search"
+                && let Some(form) = single_search_text(body).or_else(|| search_terms(body))
             {
+                return Some(Suggestion {
+                    why: SEARCH_WORD,
+                    intro: [SEARCH_WORD; 2],
+                    forms: [Some(form), None],
+                });
+            }
+            if own.is_none() && !body.contains(['=', '<', '>']) {
                 return None;
             }
-            ("Use a field comparison or a test() filter.", own)
+            (FILTER_STEP, own)
         }
         "select" if clause(&arguments, "from").1.is_some() => (
             "Choose the source in the search target or with a source filter. Use groupBy() to aggregate or select() to project fields.",
@@ -1114,6 +1130,15 @@ fn command_parts(source: &str) -> (&str, &str) {
         })
 }
 
+/// The condition behind a command of another language that filters events.
+pub(in crate::language) fn filter_command(stage: &str) -> Option<&str> {
+    let (command, body) = command_parts(stage);
+    ["where", "filter", "search", "having"]
+        .iter()
+        .any(|word| command.eq_ignore_ascii_case(word))
+        .then_some(body)
+}
+
 fn is_location_command(source: &str) -> bool {
     command_parts(source).0.eq_ignore_ascii_case("iplocation")
 }
@@ -1180,22 +1205,6 @@ fn earlier_location_command(
     } else {
         parser::read_query(&query[..before])
             .is_some_and(|pipeline| has_location(&pipeline.step_ranges))
-    }
-}
-
-fn add_initial_search(advice: &mut Suggestion, source: &str, prefix: &str) {
-    let (command, body) = command_parts(source);
-    if !command.eq_ignore_ascii_case("search") || advice.forms[0].is_some() {
-        return;
-    }
-    if let Some(form) = single_search_text(body)
-        && let Some(prefix) = prefix.trim_end().strip_suffix('|').map(str::trim)
-        && prefix.starts_with('#')
-        && parser::read_query(prefix)
-            .is_some_and(|query| matches!(query.steps.as_slice(), [Step::Filter(_)]))
-    {
-        advice.forms[0] = Some(form);
-        advice.intro[0] = "Use quoted text to search event contents.";
     }
 }
 
@@ -1539,7 +1548,6 @@ fn repair(query: &str, ranges: &[Range<usize>]) -> Option<Vec<RepairedStep>> {
             bucketed = fused.2;
             stages.next();
         } else {
-            add_initial_search(&mut advice, source, &query[..range.start]);
             match_count_name(&mut advice, source, &query[range.end..]);
             keep_rounded_name(&mut advice, source, &query[range.end..]);
             let mut forms: Vec<_> = advice
@@ -1666,7 +1674,7 @@ fn choice_ready(query: &str, ranges: &[Range<usize>], choices: &[(usize, &Candid
         }
     }
     result.push_str(&query[prior..]);
-    ready_to_suggest(&result, &inputs)
+    ready_to_suggest(&result, &inputs, None)
 }
 
 pub(in crate::language) fn repair_failure(
@@ -1726,13 +1734,18 @@ fn replacement_fields(form: &str) -> Option<ReplacementFields> {
     fields.writes.is_disjoint(&fields.keys).then_some(fields)
 }
 
-fn ready_to_suggest(query: &str, inputs: &[CommandInput<'_>]) -> bool {
+fn ready_to_suggest(
+    query: &str,
+    inputs: &[CommandInput<'_>],
+    edit: Option<(&str, Range<usize>, usize)>,
+) -> bool {
     if query.len() > crate::contracts::MAX_QUERY_UTF16
         && query.encode_utf16().count() > crate::contracts::MAX_QUERY_UTF16
     {
         return false;
     }
-    parser::read_query(query).is_some_and(|pipeline| ready_for_commands(&pipeline, query, inputs))
+    parser::read_query(query)
+        .is_some_and(|pipeline| ready_for_commands(&pipeline, query, inputs, edit))
 }
 
 pub(in crate::language) fn replacement_ready(query: &str, range: Range<usize>, form: &str) -> bool {
@@ -1741,8 +1754,12 @@ pub(in crate::language) fn replacement_ready(query: &str, range: Range<usize>, f
     };
     let mut repaired = query.to_owned();
     let start = range.start;
-    repaired.replace_range(range, form);
-    ready_to_suggest(&repaired, &[fields.input_at(start)])
+    repaired.replace_range(range.clone(), form);
+    ready_to_suggest(
+        &repaired,
+        &[fields.input_at(start)],
+        Some((query, range, form.len())),
+    )
 }
 
 #[derive(Default)]

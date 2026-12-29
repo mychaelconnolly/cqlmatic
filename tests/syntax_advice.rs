@@ -900,7 +900,7 @@ fn other_text_behind_an_aggregate_is_named_once_for_each_stage() {
     for (query, advice) in [
         (
             "count() | search error",
-            "Use a field comparison or a test() filter.",
+            "Put the text search before the aggregate, or compare a field that the aggregate returns.",
         ),
         (
             "count() | rex \"x\"",

@@ -222,6 +222,16 @@ const WINDOWS_VARIABLES: [&str; 25] = [
 
 /// Whether a percent sign in `text` belongs to an encoded byte such as `%2e` or to a variable
 /// such as `%APPDATA%`.
+/// The filter for a `like` pattern with `%` as its wildcard.
+pub(super) fn percent_form(tested: &str, text: &str) -> String {
+    let inner = text.trim_matches('%');
+    if text.starts_with('%') && text.ends_with('%') && !inner.contains('%') {
+        format!("{tested} like {}", quote(inner))
+    } else {
+        format!("{tested}={}", quote(&text.replace('%', "*")))
+    }
+}
+
 fn literal_percent(text: &str) -> bool {
     text.match_indices('%').any(|(at, _)| {
         let rest = &text[at + 1..];
@@ -2548,11 +2558,11 @@ impl<'a> Parser<'a> {
                         && !literal_percent(text)
                     {
                         let tested = field(&name);
-                        let inner = text.trim_matches('%');
-                        let hint = if text.starts_with('%') && text.ends_with('%') && !inner.contains('%') {
-                            format!("like already finds the text anywhere in the field: write {tested} like {}.", quote(inner))
+                        let form = percent_form(&tested, text);
+                        let hint = if form.contains(" like ") {
+                            format!("like already finds the text anywhere in the field: write {form}.")
                         } else {
-                            format!("For a wildcard, write {tested}={}.", quote(&text.replace('%', "*")))
+                            format!("For a wildcard, write {form}.")
                         };
                         let literal = quote(&format!("*{text}*"));
                         p.advise("CQL_OPERATOR_TEXT", format!("In a like filter, % is an ordinary character. {hint} To find the percent signs too, write {tested}={literal}."), false, Some(start..p.pos));

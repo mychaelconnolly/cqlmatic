@@ -27,6 +27,7 @@ pub struct Report {
     pub dropped: BTreeSet<String>,
     pub(crate) explained_outputs: ListedReads,
     pub(crate) option_reads: BTreeMap<(usize, usize), BTreeSet<String>>,
+    pub(crate) replaced_steps: Vec<ReplacedStep>,
 }
 
 pub const GROUPBY_DEFAULT_LIMIT: &str = "groupBy without limit defaults to 20,000 groups and can discard groups before a later sort or row cap. Consider limit=max and verify execution completeness.";
@@ -201,10 +202,13 @@ struct CommandProbe<'a> {
     foreign: &'a Cell<bool>,
 }
 
+/// With `edit`, the range of `original` that a text of this length replaced, a blocker elsewhere
+/// that was there before may stay.
 pub(super) fn ready_for_commands(
     pipeline: &Pipeline,
     query: &str,
     inputs: &[CommandInput<'_>],
+    edit: Option<(&str, Range<usize>, usize)>,
 ) -> bool {
     let fits = Cell::new(0);
     let foreign = Cell::new(false);
@@ -221,8 +225,24 @@ pub(super) fn ready_for_commands(
             matches!(
                 diagnostic.code.as_str(),
                 "CQL_DROPPED_FIELD" | "CQL_UNEXPORTED_FIELD"
-            ) || crate::app::is_unanswered_blocking(diagnostic)
+            )
         })
+        && match edit {
+            Some((original, range, length)) => replacement_preserves_blockers(
+                &report.diagnostics,
+                || {
+                    let pipeline = super::parser::read_query(original)?;
+                    Some(check(&pipeline, original, Evidence::default(), false, None).diagnostics)
+                },
+                range,
+                length,
+                false,
+            ),
+            None => !report
+                .diagnostics
+                .iter()
+                .any(crate::app::is_unanswered_blocking),
+        }
 }
 
 fn check(
@@ -311,6 +331,7 @@ fn check(
         advises,
         command_probe,
         command_repairs: advice::CommandRepairs::new(&pipeline.step_ranges),
+        replaced_steps: Vec::new(),
         written: BTreeSet::new(),
     };
     let mut state = PipelineState::default();
@@ -450,6 +471,29 @@ fn check(
         dropped: checker.dropped,
         explained_outputs: checker.explained_outputs,
         option_reads: checker.option_reads_by_stage,
+        replaced_steps: checker.replaced_steps,
+    }
+}
+
+/// A step of another query language, and the finding that says what to write for all of it.
+#[derive(Debug)]
+pub(crate) struct ReplacedStep {
+    range: Range<usize>,
+    pub code: String,
+    span: (usize, usize),
+    /// The rest of the step stays a filter, so what the map says about its fields still holds.
+    pub keeps_filter: bool,
+}
+
+impl ReplacedStep {
+    /// Whether `diagnostic` reads a word of this step as if the step were a filter.
+    pub(crate) fn answers(&self, diagnostic: &Diagnostic) -> bool {
+        diagnostic.severity != Severity::Error
+            && diagnostic.span.as_ref().is_some_and(|span| {
+                self.range.start <= span.start
+                    && span.end <= self.range.end
+                    && (diagnostic.code != self.code || (span.start, span.end) != self.span)
+            })
     }
 }
 fn is_positional_error(code: &str) -> bool {
@@ -910,6 +954,7 @@ struct Checker<'a> {
     advises: bool,
     command_probe: Option<CommandProbe<'a>>,
     command_repairs: advice::CommandRepairs<'a>,
+    replaced_steps: Vec<ReplacedStep>,
     /// Fields that the query wrote itself so far, in any of its pipelines.
     written: BTreeSet<String>,
 }
@@ -1083,6 +1128,42 @@ impl Checker<'_> {
         let Some((start, end)) = self.stage_range else {
             return;
         };
+        let form = self.show_command_form(first_diagnostic, start, end);
+        let exact = form.is_some();
+        let keeps_filter = advice::filter_command(&self.query[start..end]).is_some();
+        // General advice about a filter step leaves the findings about its comparison.
+        if !exact && keeps_filter {
+            return;
+        }
+        let recognized = || advice::recognizes_step(self.query, start..end);
+        if let Some(primary) =
+            self.diagnostics[first_diagnostic..]
+                .iter()
+                .find(|d| match (&form, d.code.as_str()) {
+                    (Some(form), code) => code == form,
+                    (None, "CQL_BARE_FUNCTION_NAME") => recognized(),
+                    (None, code) => matches!(code, "CQL_BARE_COMMAND_WORD" | "CQL_FOREIGN_STEP"),
+                })
+            && let Some(span) = &primary.span
+            && span.start == start
+        {
+            self.replaced_steps.push(ReplacedStep {
+                range: start..end,
+                code: primary.code.clone(),
+                span: (span.start, span.end),
+                keeps_filter,
+            });
+        }
+    }
+
+    /// Shows what to write for a command of another language. Returns the code of the finding that
+    /// names a form for the whole step.
+    fn show_command_form(
+        &mut self,
+        first_diagnostic: usize,
+        start: usize,
+        end: usize,
+    ) -> Option<String> {
         if let Some(diagnostic) = self.diagnostics[first_diagnostic..]
             .iter_mut()
             .find(|d| d.code == "CQL_FILTER_GLUED_TEXT")
@@ -1090,20 +1171,20 @@ impl Checker<'_> {
             && advice::slips::checked_replacement(self.query, start..end, &form)
         {
             diagnostic.message = format!("Use as= to name an aggregate result. Write {form}.");
-            return;
+            return None;
         }
         let stage = &self.query[start..end];
         if let Some((range, message)) =
             advice::limit_sorted_rows(self.query, start..end, &self.command_repairs)
         {
-            self.replace_step_message(first_diagnostic, message, false);
+            self.replace_step_message(first_diagnostic, message, false, false);
             if let Some(diagnostic) = self.diagnostics[first_diagnostic..]
                 .iter_mut()
                 .find(|d| d.message.contains("Set the limit on the preceding sort"))
             {
                 diagnostic.span = Some(Box::new(span(self.query, range.start, range.end)));
             }
-            return;
+            return None;
         }
         if self.diagnostics[first_diagnostic..].iter().any(|d| {
             d.code == "CQL_FILTER_GLUED_TEXT"
@@ -1123,7 +1204,7 @@ impl Checker<'_> {
                         "CQL_BARE_COMMAND_WORD" | "CQL_FOREIGN_STEP"
                     )
                 }));
-            return;
+            return None;
         }
         let command = if self.after_aggregate && stage.trim().eq_ignore_ascii_case("count") {
             None
@@ -1145,15 +1226,37 @@ impl Checker<'_> {
                 .find(|d| d.code == "CQL_BARE_COMMAND_WORD" && d.message.contains(". Leave out "))
                 .cloned()
         {
-            self.replace_step_message(first_diagnostic, advisory.message, false);
+            self.replace_step_message(first_diagnostic, advisory.message, false, false);
             if let Some(error) = self.diagnostics[first_diagnostic..]
                 .iter_mut()
                 .find(|d| d.code == "CQL_FUNCTION_FILTER_COMPOSITION")
             {
                 error.span = advisory.span;
             }
-            return;
+            return None;
         }
+        let names_form =
+            |message: &str| message.contains(" Write ") || message.starts_with("Leave out ");
+        // A finding about the operator covers the rest of the step. Its form then replaces all of it.
+        let command = match command {
+            Some(message) if names_form(&message) => Some(message),
+            general => advice::filter_command(stage)
+                .and_then(|body| {
+                    self.diagnostics[first_diagnostic..].iter().find_map(|d| {
+                        let span = d.span.as_ref()?;
+                        if !matches!(d.code.as_str(), "CQL_OPERATOR_TEXT" | "CQL_NULL_TEXT")
+                            || (span.start, span.end) != (end - body.len(), end)
+                        {
+                            return None;
+                        }
+                        let (_, form) = d.message.split_once(" Write ")?;
+                        let form = form.strip_suffix(advice::QUOTE_PHRASE)?.strip_suffix('.')?;
+                        advice::replacement_ready(self.query, start..end, form)
+                            .then(|| format!("{} Write {form}.", advice::FILTER_STEP))
+                    })
+                })
+                .or(general),
+        };
         let recognized = command.is_some();
         let preserve_bare_warning =
             stage
@@ -1166,38 +1269,37 @@ impl Checker<'_> {
                             .to_ascii_lowercase()
                             .starts_with("isnotempty(")
                 });
-        let exact = command.as_ref().is_some_and(|message| {
-            message.contains(" Write ") || message.starts_with("Leave out ")
-        });
+        let mut form = None;
         if let Some(message) = command {
-            let whole = message.starts_with("Match the text ")
-                || message.starts_with("Use a field comparison. Write ");
-            self.replace_step_message(first_diagnostic, message, preserve_bare_warning);
-            if whole
-                && let Some(primary) = self.diagnostics[first_diagnostic..]
+            let exact = names_form(&message);
+            let code =
+                self.replace_step_message(first_diagnostic, message, preserve_bare_warning, exact);
+            if exact {
+                if let Some(primary) = self.diagnostics[first_diagnostic..]
                     .iter_mut()
-                    .find(|d| d.message.contains(" Write "))
-            {
-                primary.span = Some(Box::new(span(self.query, start, end)));
+                    .find(|d| d.code == code)
+                {
+                    primary.span = Some(Box::new(span(self.query, start, end)));
+                }
+                form = Some(code);
             }
         }
+        let exact = form.is_some();
         if recognized {
             let diagnostics = self.diagnostics.split_off(first_diagnostic);
             self.diagnostics
                 .extend(diagnostics.into_iter().filter(|diagnostic| {
                     !(diagnostic.code == "CQL_FILTER_GLUED_TEXT"
-                        && diagnostic.message.starts_with(advice::FIXED_FILTER_VALUE)
-                        || exact
-                            && diagnostic.code == "CQL_PATTERN_AS_TEXT"
-                            && diagnostic.message.starts_with(quoted_patterns::EXPLANATION))
+                        && diagnostic.message.starts_with(advice::FIXED_FILTER_VALUE))
                 }));
         }
         let diagnostics = &mut self.diagnostics[first_diagnostic..];
         if !recognized && diagnostics.iter().any(|d| d.message.contains(" Write ")) {
-            return;
+            return None;
         }
         for diagnostic in diagnostics {
             if recognized
+                && !exact
                 && matches!(
                     diagnostic.code.as_str(),
                     "CQL_FILTER_GLUED_TEXT" | "CQL_OPERATOR_TEXT" | "CQL_NULL_TEXT"
@@ -1253,6 +1355,7 @@ impl Checker<'_> {
                 }
             }
         }
+        form
     }
 
     fn replace_step_message(
@@ -1260,7 +1363,8 @@ impl Checker<'_> {
         first_diagnostic: usize,
         mut message: String,
         preserve_bare_warning: bool,
-    ) {
+        exact: bool,
+    ) -> String {
         let replacement_codes = [
             "CQL_FUNCTION_FILTER_COMPOSITION",
             "CQL_NUMERIC_FILTER",
@@ -1268,9 +1372,13 @@ impl Checker<'_> {
             "CQL_SQL_STATEMENT",
             "CQL_BARE_COMMAND_WORD",
             "CQL_BARE_FUNCTION_NAME",
+            "CQL_OPERATOR_TEXT",
+            "CQL_NULL_TEXT",
         ];
+        // Only a form for the whole step takes the place of a finding about its operator.
+        let codes = &replacement_codes[..if exact { 8 } else { 6 }];
         let diagnostics = &self.diagnostics[first_diagnostic..];
-        let replace = replacement_codes.iter().find_map(|code| {
+        let replace = codes.iter().find_map(|code| {
             diagnostics
                 .iter()
                 .position(|diagnostic| diagnostic.code == *code)
@@ -1280,15 +1388,17 @@ impl Checker<'_> {
                 message.push_str(advice::QUOTE_COMMAND);
             }
             self.emit("CQL_FOREIGN_STEP", message, None, true);
-            return;
+            return "CQL_FOREIGN_STEP".into();
         };
         let primary = &diagnostics[replace];
+        let code = primary.code.clone();
         if primary.code == "CQL_FREE_TEXT_AFTER_AGGREGATE" {
             message = format!("A text search cannot follow an aggregate. {message}");
-        } else if primary.code == "CQL_BARE_COMMAND_WORD"
-            && !self.after_aggregate
+        } else if matches!(
+            primary.code.as_str(),
+            "CQL_BARE_COMMAND_WORD" | "CQL_OPERATOR_TEXT" | "CQL_NULL_TEXT"
+        ) && !self.after_aggregate
             && !message.starts_with("Leave out ")
-            && !message.starts_with("Use quoted text to search event contents.")
         {
             message.push_str(advice::QUOTE_COMMAND);
         }
@@ -1322,6 +1432,7 @@ impl Checker<'_> {
         } else {
             self.diagnostics[first_diagnostic + replace].message = message;
         }
+        code
     }
     fn unsupported(
         &mut self,
