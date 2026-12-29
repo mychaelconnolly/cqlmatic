@@ -1,3 +1,3 @@
-- Check computed number filters against the text they write, including uppercase scientific notation, and suggest a numeric comparison when the decimal spelling cannot match.
-- Keep pipe-delimited identifiers such as `edge|7` searchable and recognize literal pipes written into raw events or a `top()` rest label.
-- Explain that zero-precision float conversions in `format()` can write scientific notation, and show the integer conversion that keeps every digit.
+- `check` compares a text filter on a computed number with the text that the number gets. `avg(bytes, as=n) | n=20000001.5` never matches, because the average is written as `2.00000015E7`. `check` now says so and suggests `test(n == 20000001.5)`.
+- `check` accepts a value whose parts between pipes are of different kinds, such as `build="edge|7"`, and a pipe that the query itself writes into a raw event or a `top()` rest label. Previously, it stopped the query, because it took the value for a list of alternatives.
+- `check` notes that `format("%.0f", field=n)` writes numbers above 1,000,000,000 in scientific notation, such as `1.07e+09`, and shows the `%d` form that keeps every digit.
