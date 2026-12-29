@@ -8068,10 +8068,15 @@ fn ground(
                             && selected.is_empty()
                             && r.field != "#event_simpleName"
                             && !selects_mapped(&r.search, !is_name);
-                        selection_warnings.insert((blocking, format!(
-                            "The map did not list {}={} in its measured window. Check the spelling against {}.",
-                            r.field, display_name(literal), display_name(suggestion)
-                        )));
+                        selection_warnings.insert((
+                            blocking,
+                            format!(
+                                "The map does not list {}={}. Check the spelling against {}.",
+                                r.field,
+                                display_name(literal),
+                                display_name(suggestion)
+                            ),
+                        ));
                     } else if selected.is_empty()
                         && (!values.is_empty() || complete && positive)
                         && (!is_builtin_field(&r.field)
@@ -8092,12 +8097,8 @@ fn ground(
                         } else {
                             format!("The map lists {} for {}.", known(), r.field)
                         };
-                        selection_warnings.insert((
-                            false,
-                            format!(
-                                "No mapped source matches {asked} in the measured window. {listed}"
-                            ),
-                        ));
+                        selection_warnings
+                            .insert((false, format!("No mapped source matches {asked}. {listed}")));
                     } else if !complete
                         && !is_builtin_field(&r.field)
                         && positive
@@ -8123,7 +8124,7 @@ fn ground(
                     && matches!(selected.as_slice(), [s] if source_matches_scope_dimensions(s, &r.scope));
                 if selected.is_empty() || !exact && !missing.is_empty() {
                     let reason = if selected.is_empty() {
-                        "No mapped source matches these filters in the measured window.".into()
+                        "No mapped source matches these filters.".into()
                     } else {
                         format!(
                             "The map cannot confirm the tag filters for {}. Run field discovery for these sources or use exact source selectors.",
