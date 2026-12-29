@@ -3235,14 +3235,15 @@ fn array_field_message(field: &str, use_: ArrayFieldUse) -> String {
             format!("Read an indexed field or use split({prefix}) for one row per element.")
         }
     };
-    let action = if matches!(use_, ArrayFieldUse::Drop { .. }) {
-        "drop() removes only the exact field"
+    if matches!(use_, ArrayFieldUse::Drop { .. }) {
+        format!(
+            "drop() removes {quoted} only if a field has that exact name. Array elements are stored in fields such as {first} and {second}. {repair}"
+        )
     } else {
-        "This reads the exact field"
-    };
-    format!(
-        "{action} {quoted}. Array elements are stored in fields such as {first} and {second}. {repair}"
-    )
+        format!(
+            "The array has no field called {quoted}. Its elements are stored in fields such as {first} and {second}. {repair}"
+        )
+    }
 }
 
 fn unit_read_advice(name: &str) -> Option<ReadAdvice> {
