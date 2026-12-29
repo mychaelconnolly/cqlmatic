@@ -2449,6 +2449,10 @@ fn computed_number_filters_use_the_platform_spelling() {
         ("n := size / 1000 | n=-0.0005", "Write test(n == -0.0005)."),
         ("n := size / 1000 | n=1E18", "Write n=1000000000000000000."),
         (
+            r#"unit:convert(size, from="B", to="B", as=n) | n=0.50"#,
+            "Write n=0.5.",
+        ),
+        (
             "n := size / 1000 | in(n, values=[-0.0005, 0.5])",
             r#"Write "-5.0E-4" in values="#,
         ),
@@ -2472,6 +2476,8 @@ fn computed_number_filters_use_the_platform_spelling() {
         "n := size / 1000 | n=1000000000000000000",
         "n := size / 1000 | n=0.30000000000000004",
         "n=1798472869.549",
+        r#"unit:convert(size, from="B", to="B", as=n) | n=0.5"#,
+        r#"unit:convert(size, from="B", to="B", keepUnit=true, as=n) | n="0.5 B""#,
     ]);
 }
 
