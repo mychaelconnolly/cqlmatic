@@ -3811,3 +3811,31 @@ fn the_notice_about_a_second_source_gives_the_last_counts() {
         assert!(!message.contains("count"), "{message}");
     }
 }
+
+#[test]
+fn a_map_can_list_a_literal_field_with_array_brackets() {
+    let mapped = pack_from(
+        sources(),
+        vec![
+            field("env:repo:alpha", "labels[]", true),
+            field("env:repo:alpha", "labels", true),
+            field("env:repo:alpha", "labels[0]", true),
+            field("env:repo:alpha", "colors[0]", true),
+        ],
+        "synthetic-view",
+    );
+    for query in [
+        r#"select(["labels[]"])"#,
+        r#"drop(["labels[]"])"#,
+        r#"labels[1] := 1 | drop(["labels"])"#,
+    ] {
+        let result = check(&format!("{ALPHA} | {query}"), Some(&mapped), false);
+        no_warning(&result, "CQL_ARRAY_PROJECTION_LITERAL");
+    }
+    let result = check(
+        &format!(r#"{ALPHA} | select(["colors[]"])"#),
+        Some(&mapped),
+        false,
+    );
+    one_warning(&result, "CQL_ARRAY_PROJECTION_LITERAL");
+}
