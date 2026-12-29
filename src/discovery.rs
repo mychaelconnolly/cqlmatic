@@ -413,6 +413,12 @@ pub struct Probe {
     #[serde(default)]
     pub field: Option<String>,
 }
+impl Probe {
+    /// What the service gets. Probes that agree in it have the same answer.
+    fn search(&self) -> [&str; 3] {
+        [&self.query, &self.start, &self.end]
+    }
+}
 pub fn probe_id(view: &str, p: &Probe) -> String {
     probe_id_for(view, &p.query, &p.start, &p.end)
 }
@@ -3716,9 +3722,19 @@ struct Run<'a, B> {
     graph: Graph,
     /// Give a search the backend has no answer to a plain one. See `rehearse`.
     rehearsal: bool,
+    searches: usize,
+    /// Its captures hold an answer once for each source that uses it. See `into_report`.
     report: DiscoverReport,
 }
 impl<B: SearchBackend> Run<'_, B> {
+    /// The report with one capture for each search, under the probe that asked for it first.
+    fn into_report(mut self) -> DiscoverReport {
+        let mut searches = BTreeSet::new();
+        let captures = &mut self.report.captures;
+        captures.retain(|c| searches.insert(c.probe.search().map(str::to_owned)));
+        self.report
+    }
+
     /// Whether a capture lists the fields of the sample window only, for a longer request window.
     fn is_sampled_listing(&self, capture: &Capture) -> bool {
         self.graph == Graph::Current
@@ -3769,11 +3785,22 @@ impl<B: SearchBackend> Run<'_, B> {
     }
 
     fn execute(&mut self, probe: Probe) -> Result<Vec<Value>, Diagnostic> {
-        if self.report.captures.len() >= self.request.max_queries as usize {
+        let mut captures = self.report.captures.iter();
+        if let Some(capture) = captures.find(|c| c.probe.search() == probe.search()) {
+            // Two sources can need the same search: the fields of a type are also the fields of
+            // that rare kind of its repository.
+            let mut capture = capture.clone();
+            capture.probe = probe;
+            let rows = capture.receipt.events.clone();
+            self.report.captures.push(capture);
+            return Ok(rows);
+        }
+        if self.searches >= self.request.max_queries as usize {
             return Err(fail(
                 "Discovery budget exhausted; the working pack must remain unchanged.",
             ));
         }
+        self.searches += 1;
         if let Some(captures) = self.saved_captures {
             let id = probe_id(self.request.repository(), &probe);
             let capture = captures
@@ -4417,9 +4444,11 @@ impl<B: SearchBackend> Run<'_, B> {
             }
         }
         let created_at = if self.saved_captures.is_some() {
+            // The last capture can be an earlier answer that a second source used.
             self.report
                 .captures
-                .last()
+                .iter()
+                .max_by_key(|c| environment::parse_time(&c.retrieved_at).ok())
                 .ok_or_else(|| fail("Native replay has no captures."))?
                 .retrieved_at
                 .clone()
@@ -4565,6 +4594,7 @@ fn execute_graph_with_captures<'a>(
         sparse_fieldset_fallback,
         graph,
         rehearsal: false,
+        searches: 0,
         report: empty_report(request),
     };
     if graph == Graph::Previous
@@ -4593,11 +4623,11 @@ fn execute_graph_with_captures<'a>(
     match result {
         Ok(pack) => {
             run.report.status = "complete".into();
-            (Some(pack), run.report)
+            (Some(pack), run.into_report())
         }
         Err(d) => {
             run.report.diagnostics.push(d);
-            (None, run.report)
+            (None, run.into_report())
         }
     }
 }
@@ -4634,10 +4664,11 @@ pub(crate) fn rehearse(
         sparse_fieldset_fallback,
         graph: Graph::Current,
         rehearsal: true,
+        searches: 0,
         report: empty_report(request),
     };
     let pack = run.measure()?;
-    Ok((pack, run.report))
+    Ok((pack, run.into_report()))
 }
 
 fn rehearsed_rows(probe: &Probe) -> Vec<Value> {

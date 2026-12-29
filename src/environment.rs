@@ -3017,6 +3017,7 @@ pub fn import_update(
     let incoming = &candidate.data;
     let mut ids = import_ids(retained, incoming)?;
     let (old_index, new_index) = (PackIndex::new(old), PackIndex::new(candidate));
+    let (old_names, new_names) = (fields_by_name(old), fields_by_name(candidate));
     let old_clock = parse_time(&old.created_at)?;
     let input_clock = parse_time(&candidate.created_at)?;
     let post_clock_incoming: BTreeSet<_> = incoming
@@ -3050,6 +3051,7 @@ pub fn import_update(
             .map(|id| ids.sources[id].as_str()),
     );
     let mut restricted = BTreeSet::new();
+    let mut joined = BTreeSet::new();
 
     for record in &incoming.sources {
         let original = id(record);
@@ -3125,7 +3127,36 @@ pub fn import_update(
         let measurement = update_observation(&new_index, kind, record, input_clock)?;
         let previous = update_observation(&old_index, kind, prior, old_clock)?;
         let source_boundary = source_evidence_boundary_at(old, prior, old_clock)?.0;
-        if let Some(reason) = keep_observation(kind, &measurement, &previous, source_boundary) {
+        let kept = keep_observation(kind, &measurement, &previous, source_boundary);
+        if kept.is_none() || (measurement.key.is_some() && previous.key.is_some()) {
+            let (datasets, record_kinds) = merge_value_lists(
+                &DatedSource {
+                    record: prior,
+                    key: previous.key,
+                    map: &old_index,
+                    fields: &old_names,
+                },
+                &DatedSource {
+                    record,
+                    key: measurement.key,
+                    map: &new_index,
+                    fields: &new_names,
+                },
+            )?;
+            let newest = if kept.is_none() {
+                &mut fresh
+            } else {
+                &mut *metadata
+            };
+            if !datasets.is_empty() {
+                newest["relationship"]["datasets"] = serde_json::json!(datasets);
+            }
+            if !record_kinds.is_empty() {
+                newest["relationship"]["record_kinds"] = serde_json::json!(record_kinds);
+            }
+            joined.insert(target);
+        }
+        if let Some(reason) = kept {
             not_applied(&mut skipped, "sources", original, reason);
         } else {
             strip_post_clock_incoming_proofs(
@@ -3453,11 +3484,11 @@ pub fn import_update(
         .flat_map(|v| v["provenance_ids"].as_array().unwrap())
         .map(|p| p.as_str().unwrap())
         .collect();
-    // No record names the listing that says which names an updated source has.
+    // No record names the listing that says which names a source has.
     let listings = crate::discovery::Listings::of(&candidate.data.provenance);
     for record in &incoming.sources {
         let target = ids.sources[id(record)].as_str();
-        if applied.contains_key(target)
+        if joined.contains(target)
             || added_source_origins.contains_key(target) && !date_blocked.contains(target)
         {
             let proofs = listings.proofs(&source(record)?).into_iter();
@@ -4254,6 +4285,164 @@ pub fn merge_historical_with_writer(
     merge_fields(old, candidate, FieldMerge::Historical, producer, revision).map(|(pack, _)| pack)
 }
 
+type FieldRecords<'a> = BTreeMap<(&'a str, &'a str, bool), &'a Value>;
+
+fn fields_by_name(pack: &Pack) -> FieldRecords<'_> {
+    let fields = pack.data.fields.iter();
+    fields
+        .map(|record| {
+            let (source, path, is_tag) = record_field_parts(record);
+            (field_identity(source, path, is_tag), record)
+        })
+        .collect()
+}
+
+const DATASET: &str = "#event.dataset";
+
+/// A source as a map has it, with the date of its newest measurement.
+struct DatedSource<'a> {
+    record: &'a Value,
+    key: Option<MeasurementKey>,
+    map: &'a PackIndex<'a>,
+    fields: &'a FieldRecords<'a>,
+}
+
+impl DatedSource<'_> {
+    /// The datasets and the value lists, with one list for each field. `whole` adds the datasets as a
+    /// list.
+    fn lists(&self, whole: bool) -> Result<(Vec<String>, Vec<RecordKind>), Diagnostic> {
+        let mut lists: Vec<RecordKind> = Vec::new();
+        let Some(relationship) = source(self.record)?.relationship else {
+            return Ok((Vec::new(), lists));
+        };
+        for entry in relationship.record_kinds {
+            match lists.iter_mut().find(|list| list.field == entry.field) {
+                Some(list) => add_values(list, entry),
+                None => lists.push(entry),
+            }
+        }
+        let datasets = relationship.datasets;
+        if whole && !datasets.is_empty() && !lists.iter().any(|list| list.field == DATASET) {
+            lists.push(RecordKind {
+                field: DATASET.into(),
+                values: datasets.clone(),
+                truncated: false,
+                values_only: true,
+            });
+        }
+        Ok((datasets, lists))
+    }
+
+    /// When a run last counted a field, and whether that says something about its values. A source
+    /// names the fields that its newest run measured. A field that an earlier run counted has its own
+    /// date. No event with it can also mean that only a sample was counted.
+    fn counted(&self, name: &str) -> Result<Option<(MeasurementKey, bool)>, Diagnostic> {
+        let measured = self.record["evidence"]["measured_fields"].as_array();
+        if measured.is_some_and(|names| names.iter().any(|measured| measured == name)) {
+            return Ok(self.key.map(|key| (key, true)));
+        }
+        let (path, is_tag) = measured_field_identity(name);
+        let Some(record) = self.fields.get(&(id(self.record), path, is_tag)) else {
+            return Ok(None);
+        };
+        let field = field(record)?;
+        let Some(observed) = field.coverage.and_then(|c| c.observed) else {
+            return Ok(None);
+        };
+        let (map, ids) = (self.map, &field.provenance_ids);
+        let window = field.observation_window.unwrap_or_default();
+        let key = measurement_key_in(
+            map.linked(ids),
+            parse_time(&map.pack.created_at)?,
+            ids,
+            &window,
+        );
+        Ok(key.map(|key| (key, observed)))
+    }
+}
+
+fn add_values(list: &mut RecordKind, more: RecordKind) {
+    for value in more.values {
+        if !list.values.contains(&value) {
+            list.values.push(value);
+        }
+    }
+    list.truncated |= more.truncated;
+    list.values_only &= more.values_only;
+}
+
+/// The values of a field after a newer run looked at it. Its own list decides whether some are
+/// missing. Without one, the older list can lack values.
+fn renewed_list(newer: Option<RecordKind>, older: Option<RecordKind>) -> Option<RecordKind> {
+    let Some(mut older) = older else {
+        return newer;
+    };
+    // One value does not tell kinds apart, so an old list of one asks for no other filter.
+    older.values_only |= older.values.len() < 2;
+    older.truncated = newer.is_none();
+    let Some(mut list) = newer else {
+        return (!older.values.is_empty()).then_some(older);
+    };
+    add_values(&mut list, older);
+    Some(list)
+}
+
+/// The datasets and the value lists of a source that is in two maps. A run decides about the fields
+/// that it looked at. Every other list stays as it is.
+fn merge_value_lists(
+    one: &DatedSource<'_>,
+    other: &DatedSource<'_>,
+) -> Result<(Vec<String>, Vec<RecordKind>), Diagnostic> {
+    let (newest, older) = if one.key < other.key {
+        (other, one)
+    } else {
+        (one, other)
+    };
+    let dated = newest.key.is_some();
+    let (mut datasets, lists) = newest.lists(dated)?;
+    let (old_datasets, mut old_lists) = older.lists(dated)?;
+    for value in old_datasets {
+        if !datasets.contains(&value) {
+            datasets.push(value);
+        }
+    }
+    let mut pairs = Vec::new();
+    for new in lists {
+        let old = old_lists.iter().position(|old| old.field == new.field);
+        let old = old.map(|index| old_lists.remove(index));
+        pairs.push((new.field.clone(), Some(new), old));
+    }
+    pairs.extend(
+        old_lists
+            .into_iter()
+            .map(|old| (old.field.clone(), None, Some(old))),
+    );
+    let mut merged = Vec::new();
+    for (field, new, old) in pairs {
+        let (last, before) = (newest.counted(&field)?, older.counted(&field)?);
+        let list = match (new, old) {
+            (Some(mut new), Some(old)) if newest.key == older.key => {
+                add_values(&mut new, old);
+                Some(new)
+            }
+            (new, old) if newest.key == older.key => new.or(old),
+            // The newest run did not look at the field, and the other map has a newer count of it.
+            (new, old)
+                if let (Some((last, _)), Some((key, true))) = (last, before)
+                    && key.0 > last.0 =>
+            {
+                renewed_list(old, new)
+            }
+            (None, old) if last.is_none_or(|(key, seen)| !seen || Some(key) <= older.key) => old,
+            (new, old) => renewed_list(new, old),
+        };
+        // `datasets` holds this list too, but cannot say that it lacks some.
+        let twice = |l: &RecordKind| l.field == DATASET && l.values_only && !l.truncated;
+        merged.extend(list.filter(|l| !(dated && twice(l))));
+    }
+    Ok((datasets, merged))
+}
+
 fn merge_fields(
     old: &Pack,
     candidate: &Pack,
@@ -4334,6 +4523,8 @@ fn merge_fields(
             source_ids.insert(fresh.id.as_str(), final_id);
         }
     }
+    let (old_index, new_index) = (PackIndex::new(old), PackIndex::new(candidate));
+    let (old_names, new_names) = (fields_by_name(old), fields_by_name(candidate));
     let mut field_batches = BTreeMap::new();
     let mut omission_measurements = BTreeMap::new();
     let mut added_source_origins = BTreeMap::new();
@@ -4546,52 +4737,41 @@ fn merge_fields(
                 {
                     merged["relationship"]["parent_repo_id"] = parent.clone();
                 }
-                for key in ["datasets", "parsers"] {
-                    let mut items = merged["relationship"][key]
-                        .as_array()
-                        .cloned()
-                        .unwrap_or_default();
-                    for item in relationship
-                        .get(key)
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                    {
-                        if !items.contains(item) {
-                            items.push(item.clone());
-                        }
-                    }
-                    merged["relationship"][key] = Value::Array(items);
-                }
-                // Fold current and prior entries through one per-field union so duplicate entries for
-                // the same field (on either side) can never keep values or truncation evidence apart.
-                let current = f
-                    .relationship
-                    .as_ref()
-                    .map(|r| r.record_kinds.clone())
+                let mut parsers = merged["relationship"]["parsers"]
+                    .as_array()
+                    .cloned()
                     .unwrap_or_default();
-                let previous = source(&prior)?
-                    .relationship
+                for item in relationship
+                    .get("parsers")
+                    .and_then(Value::as_array)
                     .into_iter()
-                    .flat_map(|r| r.record_kinds);
-                let mut record_kinds: Vec<_> = Vec::new();
-                for entry in current.into_iter().chain(previous) {
-                    if let Some(existing) = record_kinds
-                        .iter_mut()
-                        .find(|existing: &&mut RecordKind| existing.field == entry.field)
-                    {
-                        for value in entry.values {
-                            if !existing.values.contains(&value) {
-                                existing.values.push(value);
-                            }
-                        }
-                        existing.truncated |= entry.truncated;
-                        existing.values_only &= entry.values_only;
-                    } else {
-                        record_kinds.push(entry);
+                    .flatten()
+                {
+                    if !parsers.contains(item) {
+                        parsers.push(item.clone());
                     }
                 }
-                if !record_kinds.is_empty() {
+                merged["relationship"]["parsers"] = Value::Array(parsers);
+                // The historical merge joins all lists, as for two records of one run.
+                let dated = |key: Option<MeasurementKey>| {
+                    key.filter(|_| field_merge == FieldMerge::Canonical)
+                };
+                let (datasets, record_kinds) = merge_value_lists(
+                    &DatedSource {
+                        record: fresh,
+                        key: dated(incoming_source),
+                        map: &new_index,
+                        fields: &new_names,
+                    },
+                    &DatedSource {
+                        record: &prior,
+                        key: dated(retained_measurement),
+                        map: &old_index,
+                        fields: &old_names,
+                    },
+                )?;
+                merged["relationship"]["datasets"] = serde_json::json!(datasets);
+                if !record_kinds.is_empty() || !merged["relationship"]["record_kinds"].is_null() {
                     merged["relationship"]["record_kinds"] = serde_json::json!(record_kinds);
                 }
             }
@@ -4661,7 +4841,6 @@ fn merge_fields(
             .or_default()
             .push(prior);
     }
-    let (old_index, new_index) = (PackIndex::new(old), PackIndex::new(candidate));
     let old_fields = record_indices(&old.data.fields);
     for record in &candidate.data.fields {
         let fresh = field(record)?;

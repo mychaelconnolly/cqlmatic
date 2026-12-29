@@ -674,7 +674,7 @@ fn only_the_missing_arm_is_named() {
         let result = check(&map(None), query, false);
         let advice = warning(&result, "CQL_INCOMPLETE_MAP");
         assert!(
-            advice.contains("No mapped source matches #Vendor=rowan in"),
+            advice.contains("No mapped source matches #Vendor=rowan."),
             "{query} {advice}"
         );
         assert!(!advice.contains("#Vendor=birch"), "{query} {advice}");
