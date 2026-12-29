@@ -1332,6 +1332,26 @@ fn a_bucket_that_should_round_the_time_is_replaced() {
             "To keep host, write field=[host] and limit=500 in bucket().",
             "kind=ship | bucket(field=[host], limit=500, span=1d, timezone=\"Europe/Oslo\") | groupBy([_bucket, host], limit=max) | sort(_bucket, limit=max)",
         ),
+        // `unit` converts the sum, which the next step reads.
+        (
+            "kind=ship | bucket(span=1h, function=sum(size, as=part), unit=\"bytes/bucket to Mbytes/day\") | groupBy([_bucket, host], function=sum(part), limit=max)",
+            DROPPED,
+            "To keep host, write field=[host] and limit=500 in bucket().",
+            "kind=ship | bucket(field=[host], limit=500, span=1h, function=sum(size, as=part), unit=\"bytes/bucket to Mbytes/day\") | groupBy([_bucket, host], function=sum(part), limit=max)",
+        ),
+        (
+            "kind=ship | bucket(span=1h, function=sum(size), unit=\"bytes/bucket to Mbytes/day\") | groupBy([_bucket, host], limit=max)",
+            DROPPED,
+            "| groupBy([hour, host], limit=max) in place of both steps.",
+            r#"kind=ship | hour := formatTime("%F %H:00", field=@timestamp) | groupBy([hour, host], limit=max)"#,
+        ),
+        // `minSpan` makes the buckets two hours wide.
+        (
+            "kind=ship | bucket(span=1h, minSpan=2h) | groupBy([_bucket, host], limit=max)",
+            DROPPED,
+            "To keep host, write field=[host] and limit=500 in bucket().",
+            "kind=ship | bucket(field=[host], limit=500, span=2h) | groupBy([_bucket, host], limit=max)",
+        ),
         // At the end of summer time, two hours have the same text.
         (
             "kind=ship | bucket(span=1h, timezone=\"Europe/Oslo\") | groupBy([_bucket, host], limit=max)",
@@ -2130,6 +2150,13 @@ fn a_result_name_goes_where_the_platform_reads_it() {
             "Put the functions in one list: write function=[sum(paid, as=p), sum(due, as=d)] in groupBy().",
             "kind=ship | groupBy(user, function=[sum(paid, as=p), sum(due, as=d)], limit=max) | d > 5",
         ),
+        // The functions are too long for the message.
+        (
+            "kind=ship | groupBy(user, function=sum(bytes_that_the_server_sent_to_the_client, as=sent_to_the_client), function=sum(bytes_that_the_client_sent_to_the_server, as=sent_to_the_server), limit=max) | sent_to_the_server > 5",
+            DROPPED,
+            "Put the functions of groupBy() in one list.",
+            "kind=ship | groupBy(user, function=[sum(bytes_that_the_server_sent_to_the_client, as=sent_to_the_client), sum(bytes_that_the_client_sent_to_the_server, as=sent_to_the_server)], limit=max) | sent_to_the_server > 5",
+        ),
         (
             "kind=ship | groupBy(user, function=[count(), selectLast([program.name], as=program)], limit=max) | program=ssh",
             DROPPED,
@@ -2432,6 +2459,66 @@ fn advice_about_a_step_with_a_parameter_leaves_the_parameter_alone() {
             "kind=ship | sort(size) | table([port, size], limit=max) | head(?{rows=500})",
             "CQL_DEFAULT_ROW_LIMIT",
             "Set limit=max (or an explicit limit), or move aggregation before sort().",
+        ),
+        (
+            "kind=ship | groupBy(user, limit=max) | select([user, ?{metric=_count}]) | table([user, size], limit=max)",
+            DROPPED,
+            "To keep it, name it in each earlier select([...]) or table([...]), and add collect(size) to the functions of each earlier groupBy() or bucket(). A further key changes the groups.",
+        ),
+        (
+            "kind=ship | select([user, ?{metric=size}]) | groupBy(user, limit=max) | avg(port)",
+            DROPPED,
+            "To keep it, name it in each earlier select([...]) or table([...]). groupBy() and bucket() do not pass on each value of it, so put avg(port) in their functions.",
+        ),
+        (
+            "kind=ship | groupBy(user, function=avg(?{metric=size}), limit=max) | avg_size > 5",
+            DROPPED,
+            "avg(size) writes its result to _avg, so write _avg.",
+        ),
+        (
+            "kind=ship | groupBy(?{key=user}, function=avg(size), limit=max) | avg_size > 5",
+            DROPPED,
+            "To read it as avg_size, write avg(size, as=avg_size).",
+        ),
+        (
+            "kind=ship | groupBy(user, function=avg(?{metric=size}), as=mean, limit=max) | mean > 5",
+            DROPPED,
+            "To name the result, move as=mean into the function in groupBy().",
+        ),
+        (
+            "kind=ship | groupBy(user, function=sum(?{metric=size}, as=total), function=max(port, as=top), limit=max) | top > 5",
+            DROPPED,
+            "Put the functions of groupBy() in one list.",
+        ),
+        (
+            "kind=ship | sum(?{metric=size}) | sum(port)",
+            DROPPED,
+            "An aggregate passes on only its result. Put both in one step, and give each result its own name with as=.",
+        ),
+        (
+            "kind=ship | groupBy(user, function=sum(?{metric=size}), limit=max) | _count > 5",
+            DROPPED,
+            "No earlier count() writes _count. Add count() to the aggregate functions before this step.",
+        ),
+        (
+            "kind=ship | table([user], limit=max) | match(file=\"sites.csv\", field=user, include=[?{column=dept}], strict=false) | site=*",
+            DROPPED,
+            "If site is a column of sites.csv, add site to include in match(). Otherwise, to keep site, write [user, site] in table().",
+        ),
+        (
+            "kind=ship | table([user], limit=max) | join({kind=?{sort=dock}}, field=user) | site=*",
+            DROPPED,
+            "If the query in join() has site, write include=[site] in join(). Otherwise, to keep site, write [user, site] in table().",
+        ),
+        (
+            "kind=ship | sort(-size, limit=?{rows=500})",
+            "CQL_UNSUPPORTED_ARGUMENT_EXPRESSION",
+            "Write a form such as sort(_count, order=desc).",
+        ),
+        (
+            "kind=ship | table([@timestamp, user], limit=max, sortby=@timestamp) | neighbor([?{key=user}], prefix=prev) | prev.port=*",
+            DROPPED,
+            "To get prev.port, write [@timestamp, user, port] in table() and add port to the fields of neighbor().",
         ),
         (
             "kind=ship | groupBy(?{key=user}, limit=max) | avg(size)",

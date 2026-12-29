@@ -4069,7 +4069,7 @@ pub(super) fn bare_aggregate(name: &str, value: &Value) -> Option<String> {
 }
 
 /// `sort(-_count)`, `sort(desc(_count))`
-pub(super) fn sort_order(value: &Value) -> Option<String> {
+pub(super) fn sort_order(query: &str, call: &Call, value: &Value) -> Option<String> {
     let (key, order) = match value {
         Value::Unary { value, .. } => (value.as_ref(), "desc"),
         Value::Call(call) => (&call.args.first()?.value, call.name.as_str()),
@@ -4078,7 +4078,19 @@ pub(super) fn sort_order(value: &Value) -> Option<String> {
     let order = ["asc", "desc"]
         .into_iter()
         .find(|known| order.eq_ignore_ascii_case(known))?;
-    let own = format!("sort({}, order={order})", key.render());
+    let at = (call.args.iter()).position(|arg| std::ptr::eq(&arg.value, value))?;
+    let mut own = call.clone();
+    own.args[at].value = key.clone();
+    let order = Arg {
+        name: Some("order".into()),
+        value: Value::Word(order.into()),
+    };
+    own.args.insert(at + 1, order);
+    let own = if row_order::takes_parameters(query, [call]) {
+        String::new()
+    } else {
+        own.render()
+    };
     let cql = passing(own, "sort(_count, order=desc)");
     Some(format!(
         "sort() takes the names of fields, and the order as an argument of its own. Write {cql}."

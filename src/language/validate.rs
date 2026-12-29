@@ -6677,7 +6677,7 @@ impl Checker<'_> {
                     .then(|| advice::names::known(&self.function_site(c, scalar), c, spec))
                     .flatten()
                     .or_else(|| (self.advises && spec.name == "sort" && name == "field")
-                    .then(|| advice::sort_order(value))
+                    .then(|| advice::sort_order(self.query, c, value))
                     .flatten())
                     .or_else(|| (self.advises && kind == "g")
                         .then(|| advice::bare_aggregate(name, value))

@@ -183,9 +183,9 @@ impl MissingRead<'_> {
                 if list {
                     return Some(format!("No earlier {}() writes {shown}.", spec.name));
                 }
-                let add = (spec.name == "count")
-                    .then(|| function_form(call, &["count()".into()], &format!("{}()", call.name)))
-                    .flatten();
+                let add = (self.written(at).filter(|_| spec.name == "count")).and_then(|call| {
+                    function_form(call, &["count()".into()], &format!("{}()", call.name))
+                });
                 Some(match add {
                     Some(form) => format!("No earlier count() writes {shown}. To add one, {form}."),
                     None => format!(
@@ -215,7 +215,11 @@ impl MissingRead<'_> {
             .strip_prefix(resolved.arguments.get("prefix")?.text()?)?
             .strip_prefix('.')?;
         let include = extended(resolved.arguments.get("include")?, &[source])?;
-        let mut form = format!("write {include} in neighbor()");
+        let mut form = if self.written(at).is_some() {
+            format!("write {include} in neighbor()")
+        } else {
+            format!("add {} to the fields of neighbor()", field(source))
+        };
         if (step.before.as_ref()).is_some_and(|before| !before.contains(source)) {
             let earlier = left_out(&self.passed[..at], source)?;
             // Each row passes on its own value.
@@ -224,8 +228,9 @@ impl MissingRead<'_> {
                 _ => Use::One { number: true },
             };
             form = format!(
-                "{} and {include} in neighbor()",
-                self.keeps(earlier, &[(source, usage)])?.0
+                "{} and {}",
+                self.keeps(earlier, &[(source, usage)])?.0,
+                form.strip_prefix("write ").unwrap_or(&form)
             );
         }
         Some(format!("To get {}, {form}.", field(missing)))
@@ -241,12 +246,17 @@ impl MissingRead<'_> {
         let args = &resolved.arguments;
         let name = resolved.function.name;
         let shown = field(missing);
-        let include = match args.get("include") {
-            Some(include) => extended(include, &[missing])?,
-            None if name == "join" => format!("[{shown}]"),
+        let form = match args.get("include") {
+            Some(include) => {
+                let include = extended(include, &[missing])?;
+                match self.written(at) {
+                    Some(_) => format!("write include={include} in {name}()"),
+                    None => format!("add {shown} to include in {name}()"),
+                }
+            }
+            None if name == "join" => format!("write include=[{shown}] in join()"),
             None => return None,
         };
-        let form = format!("write include={include} in {name}()");
         let certain = Some((format!("To get {shown}, {form}."), true));
         if name == "join" {
             return match catalog::aggregate_value_outputs(args.get("query")?) {
@@ -315,6 +325,12 @@ impl MissingRead<'_> {
             .unwrap_or_else(|| "this calculation".into())
     }
 
+    /// The call of the step at `at` for a form that writes it anew. The parser puts the default in
+    /// place of a parameter, so a form would lose the parameter.
+    fn written(&self, at: usize) -> Option<&Call> {
+        (self.passed[at].call.as_ref()).filter(|call| !takes_parameters(self.query, [*call]))
+    }
+
     /// Whether this step comes directly after the step at `at`. Only then it is certain that no
     /// other step works with the rows of that step.
     fn follows(&self, at: usize) -> bool {
@@ -349,16 +365,8 @@ impl MissingRead<'_> {
         if !self.follows(at) {
             earlier += " The steps in between then read the results of only those events.";
         }
-        if takes_parameters(self.query, [call]) {
-            // A form would have the default in place of the parameter.
-            return match usage {
-                _ if moves => Some(earlier),
-                Use::Each(functions) => self.too_late(at, missing, &functions),
-                _ => None,
-            };
-        }
         if let Some(text) = (self.rounded_time(at, missing))
-            .or_else(|| misplaced_name(call, missing, &shown))
+            .or_else(|| misplaced_name(self.query, call, missing, &shown))
             .or_else(|| self.input_of_result(at, missing, moves))
         {
             return Some(text);
@@ -401,7 +409,7 @@ impl MissingRead<'_> {
                     *other == missing
                         || *other != "@timestamp"
                             && !self.filters_earlier(other, at)
-                            && misplaced_name(call, other, &shown).is_none()
+                            && misplaced_name(self.query, call, other, &shown).is_none()
                 })
                 .map(|other| (other, self.usage(other)))
                 .filter(|(_, usage)| matches!(usage, Use::One { .. }))
@@ -437,7 +445,7 @@ impl MissingRead<'_> {
                     || (*other_usage == Use::Key) == (usage == Use::Key)
                         && (group.is_none()
                             || matches!(other_usage, Use::Key | Use::Shown | Use::Total(_)))
-                        && misplaced_name(call, other, &shown).is_none()
+                        && misplaced_name(self.query, call, other, &shown).is_none()
             })
             .collect();
         let (form, note) = self.keeps_through(at, &together)?;
@@ -589,7 +597,10 @@ impl MissingRead<'_> {
             value: element(name)?,
         });
         let later = self.query.get(self.passed[at].range.end..)?;
-        if whole(later, &output).next().is_some() || result_name(&named).as_deref() != Some(name) {
+        if whole(later, &output).next().is_some()
+            || result_name(&named).as_deref() != Some(name)
+            || takes_parameters(self.query, [function])
+        {
             return Some(format!("{result}, so write {output}."));
         }
         Some(format!(
@@ -706,7 +717,7 @@ impl MissingRead<'_> {
 
     /// The change that carries `names` through the step at `at`.
     fn keeps(&self, at: usize, names: &[(&str, Use)]) -> Option<(String, &'static str)> {
-        let call = self.passed[at].call.as_ref()?;
+        let call = self.written(at)?;
         let resolved = catalog::resolve(call)?;
         let args = &resolved.arguments;
         let shown = self.shown(at)?;
@@ -959,7 +970,9 @@ impl MissingRead<'_> {
         if results.is_disjoint(self.reads) {
             return Some(None);
         }
+        // `unit` converts the results, and the events have the values as they are.
         if results.iter().any(|name| self.groups_by(name))
+            || catalog::resolve(bucket)?.arguments.contains_key("unit")
             || takes_parameters(self.query, self.call)
         {
             return None;
@@ -1085,8 +1098,11 @@ fn left_out(passed: &[Rc<Passed>], name: &str) -> Option<usize> {
     })
 }
 
-/// The fixed width of a `bucket()`.
+/// The fixed width of a `bucket()`. `minSpan` can raise it.
 fn bucket_millis(call: &Call) -> Option<u64> {
+    if (call.args.iter()).any(|arg| arg.name.as_deref() == Some("minSpan")) {
+        return None;
+    }
     (call.args.iter())
         .filter(|arg| arg.name.as_deref().is_none_or(|name| name == "span"))
         .find_map(|arg| super::super::plan::duration_millis(arg.value.text()?))
@@ -1233,7 +1249,7 @@ fn output_name(call: &Call) -> Option<&str> {
 
 /// The step gives a result this name, but in a place where the platform does not read it. The
 /// text is empty where no form is certain.
-fn misplaced_name(call: &Call, missing: &str, shown: &str) -> Option<String> {
+fn misplaced_name(query: &str, call: &Call, missing: &str, shown: &str) -> Option<String> {
     let spec = catalog::function(&call.name)?;
     if spec.name == "bucket" && is_bucket_time(call, missing) {
         return Some("bucket() writes the time to _bucket, so write _bucket.".into());
@@ -1261,20 +1277,25 @@ fn misplaced_name(call: &Call, missing: &str, shown: &str) -> Option<String> {
             name: Some("as".into()),
             value: element(missing)?,
         });
-        let form = render_within(&Value::Call(function))?;
-        return Some(format!(
-            "To name the result, write function={form} in {shown}."
-        ));
+        return Some(match render_own(query, &Value::Call(function)) {
+            Some(form) => format!("To name the result, write function={form} in {shown}."),
+            None => format!(
+                "To name the result, move as={} into the function in {shown}.",
+                field(missing)
+            ),
+        });
     }
     let function = functions.iter().find_map(|function| match function {
         Value::Call(function) if named(function) => Some(function),
         _ => None,
     })?;
     if lists.len() > 1 {
-        let form = render_within(&Value::Array(functions.clone()))?;
-        return Some(format!(
-            "Put the functions in one list: write function={form} in {shown}."
-        ));
+        return Some(match render_own(query, &Value::Array(functions)) {
+            Some(form) => {
+                format!("Put the functions in one list: write function={form} in {shown}.")
+            }
+            None => format!("Put the functions of {shown} in one list."),
+        });
     }
     if takes_name(function) {
         return None;
@@ -1471,6 +1492,15 @@ fn plain_output_name(call: &mut Call) {
 
 fn render_within(value: &Value) -> Option<String> {
     Some(render(value)).filter(|text| text.len() <= MAX_FORM && !text.contains('\n'))
+}
+
+/// The same for functions that take no parameter. The parser puts its default in its place.
+fn render_own(query: &str, functions: &Value) -> Option<String> {
+    let calls = functions.items().iter().filter_map(|value| match value {
+        Value::Call(call) => Some(call),
+        _ => None,
+    });
+    render_within(functions).filter(|_| !takes_parameters(query, calls))
 }
 
 pub(super) fn listed(names: &[String]) -> String {

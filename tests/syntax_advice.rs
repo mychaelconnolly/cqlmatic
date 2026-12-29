@@ -399,9 +399,9 @@ const CHECKED: &[Row] = &[
     ),
     // The order of sort().
     (
-        "sort(-_count)",
+        "sort(-_count, limit=5)",
         "the names of fields",
-        "sort(_count, order=desc)",
+        "sort(_count, order=desc, limit=5)",
     ),
     (
         "sort(desc(_count))",
