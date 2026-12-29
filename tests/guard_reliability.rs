@@ -1115,3 +1115,29 @@ fn search_guard_accepts_correlation_link_after_a_filter() {
     let answer = parse_hook_output(&dir.run_guard("codex", SERVER, None, payload.as_bytes()));
     assert_eq!(answer, None);
 }
+
+#[test]
+fn guard_advises_on_unused_accepts_and_still_blocks_unanswered_warnings() {
+    let dir = Temp::new("unused-accept");
+    let state = dir.state();
+    for code in ["CQL_UNLISTED_VALUE", "CQL_EXAMPLE_MISSING"] {
+        let comment = format!("// cqlmatic accept {code}: expected during sampling");
+        let run = |query: &str| {
+            let query = format!("{query}\n{comment}");
+            parse_hook_output(
+                &dir.run_guard(
+                    "claude-code",
+                    SERVER,
+                    Some(&state),
+                    pre_search("claude-code", SERVER, false, VIEW, &query)
+                        .to_string()
+                        .as_bytes(),
+                ),
+            )
+        };
+        let notice = assert_additional_context_only(run("kind=sample | count()"));
+        assert!(notice.contains("CQL_UNUSED_ACCEPT"), "{notice}");
+        let reason = assert_denied(run(SORT_HEAD));
+        assert!(reason.contains("CQL_SORT_HEAD"), "{reason}");
+    }
+}

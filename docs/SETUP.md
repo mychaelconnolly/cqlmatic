@@ -331,7 +331,7 @@ Each diagnostic is one line, `- CODE at line L, column C: MESSAGE`, or `- CODE: 
 
 The guard uses the inventory's map only when the call's `repository` is the map's confirmed view, with `search-all` for a call that names none. When no state file exists, no map is built yet, or the call targets another view, it runs static checks without a map and stays quiet on clean queries. When a configured inventory cannot be read, or its bound active map for that view cannot be loaded, it still runs static checks—including blocking static `needs-fix` warnings—and adds a redacted notice to the denial, diagnostic note, or clean-query `additionalContext` stating that only static checks ran and source/field grounding was skipped, with the `cqlmatic status` command that gives the reason (matched discovery probes stay exempt and quiet). It saves no query leads and writes no file.
 
-A redundant valid accept is advisory. A malformed or duplicate directive blocks the search. Explain the choice in at least eight non-space characters.
+An accept for a warning that does not block, an unknown code, or a blocking warning absent from the query yields an advisory. A malformed or duplicate directive blocks the search. Explain the choice in at least eight non-space characters.
 
 When a captured search of the selected target returns rows despite a static refusal, `cqlmatic status` counts the first checker error by diagnostic code. It includes the function name only for cataloged functions and recognized legacy names. The counts are stored separately from the capture outcomes and leave later checker verdicts unchanged.
 

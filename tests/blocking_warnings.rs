@@ -1040,7 +1040,7 @@ fn unused_accepts(result: &Analysis) -> Vec<&str> {
 }
 
 #[test]
-fn an_accept_needs_a_blocking_code_and_a_real_reason_and_separates_invalid_from_redundant() {
+fn an_accept_needs_well_formed_syntax_and_a_real_reason() {
     // Exactly eight non-space characters is enough; a different case still names the directive.
     for comment in [
         "// cqlmatic accept CQL_SORT_HEAD: abcd efgh",
@@ -1081,22 +1081,6 @@ fn an_accept_needs_a_blocking_code_and_a_real_reason_and_separates_invalid_from_
         (
             "// cqlmatic accept CQL_SORT_HEAD:",
             "The reason for accepting CQL_SORT_HEAD is too short",
-        ),
-        (
-            "// cqlmatic accept CQL_ARRAY_OUTPUT_REUSE: any three will do",
-            "CQL_ARRAY_OUTPUT_REUSE is not a blocking warning code",
-        ),
-        (
-            "// cqlmatic accept CQL_MADE_UP: any three will do",
-            "CQL_MADE_UP is not a blocking warning code",
-        ),
-        (
-            "// cqlmatic accept CQL_INVALID_ACCEPT: any three will do",
-            "CQL_INVALID_ACCEPT is not a blocking warning code",
-        ),
-        (
-            "// cqlmatic accept CQL_UNUSED_ACCEPT: any three will do",
-            "CQL_UNUSED_ACCEPT is not a blocking warning code",
         ),
     ] {
         let result = commented(comment);
@@ -2529,4 +2513,41 @@ fn facts_reach_the_rows_of_an_aggregate() {
         "groupBy(label, function=count(as=n)) | test(n > 1)",
         "groupBy([label, enabled]) | test(enabled)",
     ]);
+}
+
+#[test]
+fn accepts_for_advisory_and_unknown_codes_are_unused() {
+    for (code, explanation) in [
+        ("CQL_UNLISTED_VALUE", "is not a blocking warning"),
+        ("CQL_ARRAY_OUTPUT_REUSE", "is not a blocking warning"),
+        ("CQL_UNUSED_ACCEPT", "is not a blocking warning"),
+        ("CQL_INVALID_ACCEPT", "cannot answer CQL_INVALID_ACCEPT"),
+        ("CQL_EXAMPLE_MISSING", "has no query diagnostic code named"),
+    ] {
+        let comment = format!("// cqlmatic accept {code}: expected during sampling");
+        let result = check(&format!("kind=sample | count()\n{comment}"));
+        assert_eq!(result.outcome, Outcome::Ready, "{comment}: {result:?}");
+        assert!(invalid_accepts(&result).is_empty(), "{comment}: {result:?}");
+        assert_eq!(unused_accepts(&result).len(), 1, "{comment}: {result:?}");
+        assert!(
+            unused_accepts(&result)[0].contains(explanation),
+            "{result:?}"
+        );
+        assert_eq!(result.exit_code(false), 0, "{result:?}");
+        assert_eq!(result.exit_code(true), 1, "{result:?}");
+        let blocked = commented(&comment);
+        assert_eq!(blocked.outcome, Outcome::NeedsFix, "{blocked:?}");
+        assert_eq!(
+            warning_codes(&blocked),
+            ["CQL_SORT_HEAD", "CQL_UNUSED_ACCEPT"],
+            "{blocked:?}"
+        );
+
+        let too_short = check(&format!("kind=sample // cqlmatic accept {code}: brief"));
+        assert_eq!(too_short.outcome, Outcome::NeedsFix, "{too_short:?}");
+        assert!(invalid_accepts(&too_short)[0].contains("too short"));
+        let repeated = check(&format!("kind=sample\n{comment}\n{comment}"));
+        assert_eq!(repeated.outcome, Outcome::NeedsFix, "{repeated:?}");
+        assert!(invalid_accepts(&repeated)[0].contains("repeats an earlier accept"));
+    }
 }
