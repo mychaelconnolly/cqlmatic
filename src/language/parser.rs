@@ -232,7 +232,7 @@ pub(super) fn percent_form(tested: &str, text: &str) -> String {
 
 /// Whether a percent sign in `text` belongs to an encoded byte such as `%2e` or to a variable
 /// such as `%APPDATA%`.
-fn literal_percent(text: &str) -> bool {
+pub(super) fn literal_percent(text: &str) -> bool {
     text.match_indices('%').any(|(at, _)| {
         let rest = &text[at + 1..];
         if let [a, b, tail @ ..] = rest.as_bytes()

@@ -1801,6 +1801,11 @@ impl Checker<'_> {
             self.passed.clear();
             return;
         };
+        for passed in &mut self.passed {
+            if passed.keys.iter().any(|key| !leaves_value(step, key)) {
+                (Rc::make_mut(passed).keys).retain(|key| leaves_value(step, key));
+            }
+        }
         let call = match step {
             Step::Call(call) => Some(call),
             Step::Assign { value, .. } => catalog::assigned_aggregate(value),
@@ -1827,6 +1832,13 @@ impl Checker<'_> {
                 range: self.stage_range.map_or(0..0, |(start, end)| start..end),
                 before: self.projected_input.clone(),
                 closes,
+                keys: (call.and_then(catalog::resolve))
+                    .and_then(|step| {
+                        step.arguments
+                            .get("field")
+                            .map(|keys| catalog::fields(keys))
+                    })
+                    .unwrap_or_default(),
             }));
         }
     }
@@ -4972,10 +4984,14 @@ impl Checker<'_> {
             let (message, later) = if name == "bucket" && by_event_time(call) {
                 let mut by_span = call.clone();
                 (by_span.args).retain(|arg| arg.name.as_deref() != Some("field"));
+                let form = if advice::row_order::takes_parameters(self.query, [call]) {
+                    String::new()
+                } else {
+                    format!(" Write {}.", by_span.render())
+                };
                 (
                     format!(
-                        "{TIME_SERIES} bucket() already groups by time, so leave out field. Write {}.",
-                        by_span.render()
+                        "{TIME_SERIES} bucket() already groups by time, so leave out field.{form}"
                     ),
                     "",
                 )

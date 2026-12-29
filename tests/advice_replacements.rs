@@ -494,6 +494,19 @@ fn a_borrowed_filter_step_is_replaced_as_a_whole() {
             "where dock like \"a%\"",
             "dock=\"a*\"",
         ),
+        // These percent signs are a part of the text.
+        (
+            r#"kind=ship | filter path like "%APPDATA%""#,
+            "CQL_BARE_COMMAND_WORD",
+            r#"filter path like "%APPDATA%""#,
+            r#"path like "%APPDATA%""#,
+        ),
+        (
+            r#"kind=ship | search path like "%2e%2e%2f""#,
+            "CQL_BARE_COMMAND_WORD",
+            r#"search path like "%2e%2e%2f""#,
+            r#"path like "%2e%2e%2f""#,
+        ),
         (
             "kind=ship | filter dock == \"a\"",
             "CQL_SYNTAX",
@@ -672,6 +685,19 @@ fn a_filter_on_a_lost_field_goes_before_the_aggregate() {
             "kind=ship | test(port > 5) | groupBy(user, limit=max)",
         ),
         (
+            "kind=ship | user := lower(user) | groupBy(user, limit=max) | test(owner == user)",
+            DROPPED,
+            "Put the filter on owner before groupBy().",
+            "kind=ship | user := lower(user) | test(owner == user) | groupBy(user, limit=max)",
+        ),
+        // The other key keeps its values.
+        (
+            "kind=ship | groupBy([user, host], limit=max) | user := lower(user) | test(owner == host)",
+            DROPPED,
+            "Put the filter on owner before groupBy().",
+            "kind=ship | test(owner == host) | groupBy([user, host], limit=max) | user := lower(user)",
+        ),
+        (
             "kind=ship | timeChart(span=1h) | port=443",
             DROPPED,
             "Put the filter on port before timeChart().",
@@ -709,6 +735,18 @@ fn a_condition_that_cannot_move_only_keeps_its_field() {
             query,
             DROPPED,
             "Available fields are _count, user. To keep port, write function=[count(), collect(port)] in groupBy(). A further key changes the groups.",
+        );
+    }
+    // The group key has another value before the aggregate.
+    for change in [
+        "user := lower(user)",
+        "case { user=/x/ | user := \"x\"; * }",
+        "match(file=\"names.csv\", field=_count, column=n, include=[user], strict=false)",
+    ] {
+        advises(
+            &format!("kind=ship | groupBy(user, limit=max) | {change} | test(owner == user)"),
+            DROPPED,
+            "o keep owner, write function=[count(), collect(owner)] in groupBy().",
         );
     }
     // Here the filter belongs to one count, not to the whole query.
@@ -1075,6 +1113,13 @@ fn a_bucket_that_should_round_the_time_is_replaced() {
             "in its place and use hour for _bucket. In the next step, use function=count().",
             r#"kind=ship | hour := formatTime("%F %H:00", field=@timestamp) | groupBy([hour, host], function=count(), limit=max)"#,
         ),
+        // This bucket is a field of the events, not a time.
+        (
+            "kind=ship | bucket(span=1h) | groupBy([s3_bucket, host], limit=max)",
+            DROPPED,
+            "To keep host and s3_bucket, write field=[host, s3_bucket] and limit=500 in bucket().",
+            "kind=ship | bucket(field=[host, s3_bucket], span=1h, limit=500) | groupBy([s3_bucket, host], limit=max)",
+        ),
         // The usual name is a field of the events.
         (
             "kind=ship hour=9 | bucket(span=1h) | groupBy([_bucket, host], limit=max)",
@@ -1090,6 +1135,20 @@ fn a_bucket_that_should_round_the_time_is_replaced() {
             "kind=ship | bucket(span=1h) | sort(_bucket, limit=max)",
         ),
     ]);
+    // Usual names for this time.
+    for time in [
+        "bucket",
+        "time_bucket",
+        "hourBucket",
+        "minute_bucket",
+        "day_bucket",
+    ] {
+        advises(
+            &format!("kind=ship | bucket(span=1h) | groupBy([{time}, host], limit=max)"),
+            DROPPED,
+            r#"To keep host, write hour := formatTime("%F %H:00", field=@timestamp) | groupBy([hour, host], limit=max) in place of both steps."#,
+        );
+    }
 }
 
 #[test]
@@ -1534,6 +1593,66 @@ fn a_sort_and_the_row_cap_after_it_are_one_step() {
         DEFAULT_LIMIT,
         "Set limit=500 in sort() and leave head() out.",
     );
+}
+
+/// A form with the default in place of the parameter would take the parameter out of the query.
+#[test]
+fn advice_about_a_step_with_a_parameter_leaves_the_parameter_alone() {
+    const SORT: &str = "Set limit=max (or an explicit limit), or move aggregation before sort().";
+    const KEYS: &str = "To keep it, name it in the earlier select([...]) or table([...]), or add it to the keys of groupBy() or bucket(). A further key changes the groups.";
+    for (query, code, advice) in [
+        (
+            "kind=ship | sort(size) | head(?{rows=500})",
+            DEFAULT_LIMIT,
+            "Set limit=max or an explicit limit in sort().",
+        ),
+        (
+            "kind=ship | sort(size) | sort(user, limit=?{rows=500}) | head(10)",
+            DEFAULT_LIMIT,
+            SORT,
+        ),
+        (
+            "kind=ship | sort(size) | sort(user, limit=?{rows=500}) | head(10)",
+            "CQL_SORT_HEAD",
+            "Use sort(..., limit=N) to select the first N rows in that order.",
+        ),
+        (
+            "kind=ship | bucket(span=?{width=1h}) | groupBy([_bucket, host], limit=max)",
+            DROPPED,
+            KEYS,
+        ),
+        (
+            "kind=ship | bucket(field=@timestamp, span=?{width=1h}) | groupBy([_bucket, host], limit=max)",
+            "CQL_TIME_BUCKET_SERIES_LIMIT",
+            "bucket() already groups by time, so leave out field.",
+        ),
+        (
+            "kind=ship | table([user, ?{column=host}], limit=max) | sum(size)",
+            DROPPED,
+            "To keep it, name it in the earlier select([...]) or table([...]), or add collect(size) to the functions of groupBy() or bucket(). A further key changes the groups.",
+        ),
+        (
+            "kind=ship | groupBy(?{key=user}, limit=max) | avg(size)",
+            DROPPED,
+            "To calculate avg(size) from all events, leave groupBy() out.",
+        ),
+        (
+            "kind=ship | groupBy(?{key=user}, limit=max) | size>5",
+            DROPPED,
+            "Available fields are _count, user. Put the filter on size before groupBy().",
+        ),
+        (
+            "kind=ship | count(as=?{name=total}) | count(as=errors) | share := errors / total",
+            DROPPED,
+            "Put both in one step, and give each result its own name with as=.",
+        ),
+    ] {
+        let found = check(query).diagnostics;
+        assert!(
+            (found.iter()).any(|found| found.code == code && found.message.ends_with(advice)),
+            "{query}: {advice}: {found:?}"
+        );
+    }
 }
 
 #[test]

@@ -117,7 +117,11 @@ impl<'a> RowOrder<'a> {
         }
         let limit = row_cap(consumer, default_row_cap(kind))?.min(own_limit);
         let merged = self.merged()?;
-        if takes_parameters(query, self.calls().chain([consumer])) {
+        // The value of a parameter can change, so a limit from one has no form.
+        if takes_parameters(query, [consumer]) {
+            return None;
+        }
+        if takes_parameters(query, self.calls()) {
             return self.limit_only(kind, limit, keeps_rows);
         }
         if keeps_rows && kind != "table" {
@@ -213,9 +217,9 @@ fn last_rows(kind: &str) -> &'static str {
 /// The parser can substitute a parameter's default into a parsed call.
 pub(in crate::language) fn takes_parameters<'c>(
     query: &str,
-    mut calls: impl Iterator<Item = &'c Call>,
+    calls: impl IntoIterator<Item = &'c Call>,
 ) -> bool {
-    calls.any(|call| {
+    calls.into_iter().any(|call| {
         query
             .get(call.start..call.end)
             .is_none_or(crate::app::takes_parameters)

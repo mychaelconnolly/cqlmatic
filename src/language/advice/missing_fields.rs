@@ -2,6 +2,7 @@
 
 use super::super::ast::{Arg, Call, Value, field};
 use super::super::validate;
+use super::row_order::takes_parameters;
 use crate::{
     assess,
     catalog::{self, Effect},
@@ -12,6 +13,7 @@ use std::{collections::BTreeSet, ops::Range, rc::Rc};
 const MAX_FORM: usize = 120;
 
 /// A step that names the fields it returns, or the fields it adds.
+#[derive(Clone)]
 pub(in crate::language) struct Passed {
     /// `None` for a step with branches.
     pub call: Option<Call>,
@@ -20,6 +22,8 @@ pub(in crate::language) struct Passed {
     pub before: Option<BTreeSet<String>>,
     /// Whether the step leaves fields out.
     pub closes: bool,
+    /// Its group keys that no later step has changed.
+    pub keys: BTreeSet<String>,
 }
 
 /// A step that reads fields which its events do not have.
@@ -55,7 +59,7 @@ impl MissingRead<'_> {
         }
         let kept = left_out
             .and_then(|at| self.kept(at, missing))
-            .unwrap_or_else(|| general(missing));
+            .unwrap_or_else(|| self.general(missing));
         match self.imported(missing) {
             Some((text, true)) => text,
             Some((text, false)) => {
@@ -80,7 +84,6 @@ impl MissingRead<'_> {
             _ => None,
         };
         let percentiles = self.query.contains("percentile(");
-        let letters = |name: &str| name.to_ascii_lowercase().replace(['@', '_', '.', '#'], "");
         let mut meant = self.available.into_iter().flatten().filter(|output| {
             letters(output) == letters(missing)
                 || missing == "@timestamp" && *output == "_bucket"
@@ -207,6 +210,9 @@ impl MissingRead<'_> {
     pub fn rounding_bucket(&self, missing: &str) -> Option<Range<usize>> {
         let step = &self.passed[left_out(self.passed, missing)?];
         let call = step.call.as_ref()?;
+        if takes_parameters(self.query, [call]) {
+            return None;
+        }
         let mut times = (self.reads.iter()).filter(|name| is_bucket_time(call, name));
         let rounds = if catalog::resolve(call)?.arguments.contains_key("field") {
             by_event_time(call) && times.next().is_some()
@@ -216,7 +222,7 @@ impl MissingRead<'_> {
         (is_named(step, "bucket")
             && rounds
             && bucket_millis(call).is_some()
-            && !self.filters_earlier(missing, call))
+            && !self.filters_earlier(missing, step))
         .then(|| step.range.clone())
     }
 
@@ -237,7 +243,15 @@ impl MissingRead<'_> {
         let call = step.call.as_ref()?;
         let shown = self.shown(at)?;
         let name = field(missing);
-        let moves = self.filters_earlier(missing, call);
+        let moves = self.filters_earlier(missing, step);
+        if takes_parameters(self.query, [call]) {
+            // A form would have the default in place of the parameter.
+            return if moves {
+                Some(format!("Put the filter on {name} before {shown}."))
+            } else {
+                self.calculated_too_late(call, missing, &shown)
+            };
+        }
         let rounds = self.rounding_bucket(missing).is_some();
         if !rounds && let Some(text) = misplaced_name(call, missing, &shown) {
             return Some(text);
@@ -308,13 +322,14 @@ impl MissingRead<'_> {
             None => (at, Some(self.call.filter(|_| !moves)?)),
         };
         let steps = self.passed[from..].iter().filter(|step| step.closes);
+        let calls = steps.map(|step| step.call.as_ref()).chain(reader.map(Some));
+        let calls: Vec<&Call> =
+            (calls.map(|call| call.filter(|call| single(call)))).collect::<Option<_>>()?;
         let mut list: Vec<String> = vec![];
-        for call in steps.map(|step| step.call.as_ref()).chain(reader.map(Some)) {
-            for function in functions(call.filter(|call| single(call))?) {
-                let form = conditional_count(&function).unwrap_or_else(|| render(&function));
-                if !list.contains(&form) {
-                    list.push(form);
-                }
+        for function in calls.iter().flat_map(|call| functions(call)) {
+            let form = conditional_count(&function).unwrap_or_else(|| render(&function));
+            if !list.contains(&form) {
+                list.push(form);
             }
         }
         let all = match list.len() {
@@ -323,7 +338,8 @@ impl MissingRead<'_> {
             _ => "all",
         };
         let form = format!("[{}]", list.join(", "));
-        let step = if form.len() <= MAX_FORM && super::ready(&form) {
+        let shows = !takes_parameters(self.query, calls);
+        let step = if shows && form.len() <= MAX_FORM && super::ready(&form) {
             format!("in one step: write {form}.")
         } else {
             "in one step, and give each result its own name with as=.".into()
@@ -387,19 +403,30 @@ impl MissingRead<'_> {
     }
 
     /// Whether the conditions on `missing` read nothing else than fields of the events in front
-    /// of `call`.
-    fn filters_earlier(&self, missing: &str, call: &Call) -> bool {
-        let keys = catalog::resolve(call)
-            .and_then(|resolved| resolved.arguments.get("field").map(|v| catalog::fields(v)))
-            .unwrap_or_default();
+    /// of `step`.
+    fn filters_earlier(&self, missing: &str, step: &Passed) -> bool {
         let mut conditions = (self.conditions.iter())
             .filter(|reads| reads.contains(missing))
             .peekable();
         conditions.peek().is_some()
             && conditions.all(|reads| {
                 (reads.iter())
-                    .all(|name| self.missing.contains(&name.as_str()) || keys.contains(name))
+                    .all(|name| self.missing.contains(&name.as_str()) || step.keys.contains(name))
             })
+    }
+
+    /// How to keep `missing` where the step that left it out cannot be shown.
+    fn general(&self, missing: &str) -> String {
+        let kept = if self.groups_by(missing) {
+            "it to the keys".into()
+        } else if missing == "@timestamp" {
+            "max(@timestamp, as=last_time) to the functions".into()
+        } else {
+            format!("collect({}) to the functions", field(missing))
+        };
+        format!(
+            "To keep it, name it in the earlier select([...]) or table([...]), or add {kept} of groupBy() or bucket(). A further key changes the groups."
+        )
     }
 
     /// The changes that carry `names` through the step at `at` and the later ones that leave
@@ -699,9 +726,19 @@ fn bucket_millis(call: &Call) -> Option<u64> {
         .filter(|millis| *millis > 0)
 }
 
-/// Whether a name stands for the time that a `bucket()` writes to `_bucket`.
+/// A name without its signs and in small letters.
+fn letters(name: &str) -> String {
+    name.to_ascii_lowercase().replace(['@', '_', '.', '#'], "")
+}
+
+/// Whether a name stands for the time that a `bucket()` writes to `_bucket`. Others, such as
+/// `s3_bucket`, are fields of the events.
 fn is_bucket_time(call: &Call, name: &str) -> bool {
-    name.to_ascii_lowercase().ends_with("bucket") || output_name(call) == Some(name)
+    let named_so = |kind: &str| {
+        let times = ["time", "hour", "minute", "day"];
+        kind.is_empty() || times.iter().any(|time| kind.contains(time))
+    };
+    letters(name).strip_suffix("bucket").is_some_and(named_so) || output_name(call) == Some(name)
 }
 
 /// The name that the call itself has in `as`.
@@ -950,16 +987,4 @@ pub(super) fn listed(names: &[String]) -> String {
         [only] => only.clone(),
         [names @ .., last] => format!("{} and {last}", names.join(", ")),
     }
-}
-
-/// The advice where the step that left the field out is not known.
-fn general(missing: &str) -> String {
-    let kept = if missing == "@timestamp" {
-        "max(@timestamp, as=last_time)".into()
-    } else {
-        format!("collect({})", field(missing))
-    };
-    format!(
-        "To keep it, name it in the earlier select([...]) or table([...]), or add {kept} to the functions of groupBy() or bucket(). A further key changes the groups."
-    )
 }

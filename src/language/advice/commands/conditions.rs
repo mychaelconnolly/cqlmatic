@@ -505,7 +505,11 @@ pub(super) fn percent_like(body: &str) -> Option<String> {
                 value: Pattern::Text(text),
                 ..
             }),
-        ] if op == "like" && text.contains('%') && !text.contains(['*', '_']) => {
+        ] if op == "like"
+            && text.contains('%')
+            && !text.contains(['*', '_'])
+            && !parser::literal_percent(text) =>
+        {
             Some(parser::percent_form(&field(name), text))
         }
         _ => None,
