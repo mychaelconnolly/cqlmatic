@@ -212,15 +212,17 @@ fn expression_order_compares_numbers_only() {
 }
 
 #[test]
-fn parser_only_copy_event_is_identified_in_a_search() {
-    let result = check("copyEvent()");
+fn copy_event_reports_doubled_counts_in_a_search() {
+    let result = check(r#"copyEvent("example-parser")"#);
     assert_eq!(result.outcome, Outcome::Unsupported);
     assert!(
         result
             .diagnostics
             .iter()
             .any(|d| d.code == "CQL_UNSUPPORTED_FUNCTION"
-                && d.message == "copyEvent() works only in a parser, not in a search."),
+                && d.message.contains("returns every event twice")
+                && d.message.contains("counts double")
+                && d.message.contains("meant for a parser")),
         "{result:?}"
     );
 }
@@ -818,4 +820,91 @@ fn timestamp_seconds_advice_stops_after_the_timestamp_is_written() {
     ] {
         expect(query, Outcome::NeedsFix, "CQL_TIMESTAMP_SECONDS");
     }
+}
+
+#[test]
+fn calls_without_a_calculation_value_point_to_a_separate_step() {
+    for (query, code, name, output) in [
+        (
+            r#"out := array:append("items[]", values=[1]) + 1"#,
+            "CQL_UNSUPPORTED_SCALAR_FUNCTION",
+            "array:append()",
+            "items[]",
+        ),
+        (
+            r#"test(parseJson(field=payload) > 1)"#,
+            "CQL_UNSUPPORTED_SCALAR_FUNCTION",
+            "parseJson()",
+            "output field",
+        ),
+        (
+            r#"out := parseCsv(field=payload, columns=["label", "size"]) + 1"#,
+            "CQL_UNSUPPORTED_SCALAR_FUNCTION",
+            "parseCsv()",
+            "label",
+        ),
+        (
+            r#"out := parseTimestamp("yyyy-MM-dd", field=day, as=stamp) + 1"#,
+            "CQL_UNSUPPORTED_SCALAR_FUNCTION",
+            "parseTimestamp()",
+            "stamp",
+        ),
+        (
+            r#"out := asn(field=address, as=network) + 1"#,
+            "CQL_UNSUPPORTED_SCALAR_FUNCTION",
+            "asn()",
+            "network.asn",
+        ),
+        (
+            r#"test(regex("(?<initial>[A-Z])", field=label) > 1)"#,
+            "CQL_UNSUPPORTED_SCALAR_EFFECT",
+            "regex()",
+            "initial",
+        ),
+        (
+            r#"out := splitString(field=label, by=",", as=parts) + 1"#,
+            "CQL_UNSUPPORTED_SCALAR_EFFECT",
+            "splitString()",
+            "parts",
+        ),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Unsupported, "{query}: {result:?}");
+        let message = &result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == code)
+            .unwrap()
+            .message;
+        for text in [name, output, "gives no value", "its own earlier step"] {
+            assert!(message.contains(text), "{query}: {message}");
+        }
+    }
+}
+
+#[test]
+fn eval_as_an_assignment_value_explains_what_it_writes() {
+    let result = check("out := eval(result=size+1)");
+    assert_eq!(result.outcome, Outcome::Unsupported);
+    let message = &result
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CQL_UNSUPPORTED_SCALAR_FUNCTION")
+        .unwrap()
+        .message;
+    assert!(message.contains("writes result"), "{message}");
+    assert!(message.contains("out := (size + 1)"), "{message}");
+    assert_eq!(check("out := size+1").outcome, Outcome::Ready);
+}
+
+#[test]
+fn bare_parse_xml_condition_reports_a_constant_test() {
+    for query in [
+        "test(parseXml())",
+        "out := if(parseXml(field=payload), then=1, else=2)",
+    ] {
+        let message = expect(query, Outcome::NeedsFix, "CQL_CONSTANT_TEST");
+        assert!(message.contains("every event"), "{message}");
+    }
+    assert_eq!(check("test(parseXml() > 1)").outcome, Outcome::Unsupported);
 }

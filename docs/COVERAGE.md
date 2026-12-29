@@ -47,7 +47,7 @@ Ordinary mixed or incompletely sampled kinds produce informational `CQL_RECORD_K
 
 ## Supported surface
 
-The [official-page ledger](../data/function-scope.json), reviewed on 2026-12-25, contains 201 function names: 198 current Query candidates, deprecated Query use of `lowercase`, parser-only `copyEvent`, and unreleased `math:spherical2cartesian`. The executable catalog has bounded contracts for the 199 Query candidate names. `lowercase` is distinct from `lower`; deprecation is not removal or aliasing. Candidate membership does not confirm every documented argument form or deployment prerequisite.
+The [official-page ledger](../data/function-scope.json), reviewed on 2026-12-25, contains 201 function names: 198 current Query candidates, deprecated Query use of `lowercase`, `copyEvent` for parser use, and unreleased `math:spherical2cartesian`. The executable catalog has bounded contracts for the 199 Query candidate names. `lowercase` is distinct from `lower`; deprecation is not removal or aliasing. Candidate membership does not confirm every documented argument form or deployment prerequisite.
 
 Use the [query authoring reference](QUERY-REFERENCE.md) for typed variants, recipes, bounded-English clauses, raw syntax rules and the complete function-family index. [Runnable synthetic examples](../examples/query-reference/README.md) include expected diagnostics and rendered CQL.
 

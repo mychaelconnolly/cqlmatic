@@ -154,3 +154,51 @@ fn fail_on_warning_ignores_notes_and_still_fails_on_a_warning() {
     }
     std::fs::remove_dir_all(&data).unwrap();
 }
+
+#[test]
+fn explicit_search_targets_need_an_existing_repository_or_view() {
+    for (query, function) in [
+        (
+            r#"join({label=*}, field=label, repo="synthetic_repo")"#,
+            "join()",
+        ),
+        (
+            r#"join({label=*}, field=label, view=synthetic_repo)"#,
+            "join()",
+        ),
+        (
+            r#"defineTable(query={select(label)}, view="synthetic_repo", name=local, include=[label]) | readFile(local)"#,
+            "defineTable()",
+        ),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_TARGET_REQUIREMENT"
+                    && d.severity == Severity::Info
+                    && d.message.contains(function)
+                    && d.message.contains("synthetic_repo")
+                    && d.message.contains("existing repository or view")),
+            "{query}: {result:?}"
+        );
+    }
+    for query in [
+        "join({label=*}, field=label)",
+        "join({label=*}, field=label, view=?place)",
+        r#"join({label=*}, field=label, repo=?{place="synthetic_repo"})"#,
+        "defineTable(query={select(label)}, name=local, include=[label]) | readFile(local)",
+    ] {
+        let result = check(query);
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_TARGET_REQUIREMENT"
+                    && d.message.contains("existing repository or view")),
+            "{query}: {result:?}"
+        );
+    }
+}

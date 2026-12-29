@@ -959,7 +959,7 @@ impl Checker<'_> {
 
     fn unknown_function(&self, call: &Call, scalar: bool) -> String {
         if call.name.eq_ignore_ascii_case("copyEvent") {
-            "copyEvent() works only in a parser, not in a search.".into()
+            "copyEvent() returns every event twice in a search, so counts double. It is meant for a parser.".into()
         } else if self.advises {
             advice::names::unknown(&self.function_site(call, scalar), call)
         } else {
@@ -3082,6 +3082,19 @@ impl Checker<'_> {
                             removed.clear();
                             present.clear();
                         }
+                        "lowercase"
+                            if args
+                                .get("field")
+                                .is_some_and(|value| catalog::sole_star(value)) =>
+                        {
+                            if catalog::lowercase_writes_names(&args) {
+                                projected = None;
+                                projected_origin = ProjectionOrigin::Projected;
+                                removed.clear();
+                                present.clear();
+                                self.written.clear();
+                            }
+                        }
                         "regex" => {
                             if let Some(pattern) = args.get("regex").and_then(|v| v.text()) {
                                 let captures = regex_outputs(pattern);
@@ -4394,7 +4407,7 @@ impl Checker<'_> {
         );
     }
     fn scalar_value(&mut self, v: &Value, tables: &mut BTreeSet<String>) {
-        self.scalar_operand(v, tables, false, None);
+        self.scalar_operand(v, tables, false, None, false);
     }
     fn scalar_operand(
         &mut self,
@@ -4402,6 +4415,7 @@ impl Checker<'_> {
         tables: &mut BTreeSet<String>,
         in_sum: bool,
         test_filter: Option<&Call>,
+        condition: bool,
     ) {
         match v {
             Value::Word(field) => self.field(field),
@@ -4409,22 +4423,49 @@ impl Checker<'_> {
                 if let Some(resolved) = catalog::resolve(c) {
                     let retaining_filter = resolved.function.effect == Effect::Filter
                         && resolved.function.resolved_effect(&resolved.arguments) != Effect::Filter;
-                    let extracting_regex = resolved.function.name == "regex"
-                        && (resolved.arguments.get("repeat").and_then(|v| v.boolean())
-                            == Some(true)
-                            || resolved
-                                .arguments
-                                .get("regex")
-                                .and_then(|v| v.text())
-                                .is_some_and(|pattern| !regex_captures(pattern).is_empty()));
+                    let regex = resolved.function.name == "regex";
+                    let captures = regex
+                        && resolved.arguments.get("regex").and_then(|v| v.text())
+                            .is_some_and(|pattern| !regex_captures(pattern).is_empty());
+                    let extracting_regex = regex
+                        && (captures || resolved.arguments.get("repeat").and_then(|v| v.boolean()) == Some(true));
+                    if regex && condition {
+                        if retaining_filter {
+                            self.emit(
+                                "CQL_CONSTANT_TEST",
+                                "regex() with strict=false returns true for every event. Omit strict=false to test for a match.",
+                                Some(c),
+                                true,
+                            );
+                        }
+                        if captures {
+                            self.emit(
+                                "CQL_REGEX_CONDITION_CAPTURE",
+                                "regex() in this condition writes no named groups. To save the captures, put regex() in its own step before the condition. Set strict=false on that step to keep unmatched events.",
+                                Some(c),
+                                true,
+                            );
+                        }
+                    }
                     let array_result = resolved.function.name == "splitString"
                         && !resolved.arguments.contains_key("index");
-                    if retaining_filter || extracting_regex || array_result {
-                        self.unsupported("CQL_UNSUPPORTED_SCALAR_EFFECT", "This argument form has unqualified extraction, multiplicity or array effects in a scalar expression.", Some(c), false);
+                    if array_result || (retaining_filter || extracting_regex) && !(condition && regex) {
+                        let message = self.no_calculation_value(c, &resolved, condition);
+                        self.unsupported("CQL_UNSUPPORTED_SCALAR_EFFECT", message, Some(c), false);
                     }
-                }
-                if catalog::function(&c.name).is_some_and(|f| !f.scalar_computation()) {
-                    self.unsupported("CQL_UNSUPPORTED_SCALAR_FUNCTION", "This function is not qualified as a scalar computation in the current profile.", Some(c), false);
+                    if condition && resolved.function.name == "parseXml"
+                        && resolved.arguments.get("strict").is_none_or(|v| v.boolean() == Some(false))
+                    {
+                        self.emit(
+                            "CQL_CONSTANT_TEST",
+                            "parseXml() in this condition returns true for every event, even when it cannot read the XML. Run it in its own earlier step and test a field from the XML.",
+                            Some(c),
+                            true,
+                        );
+                    } else if !resolved.function.scalar_computation() {
+                        let message = self.no_calculation_value(c, &resolved, condition);
+                        self.unsupported("CQL_UNSUPPORTED_SCALAR_FUNCTION", message, Some(c), false);
+                    }
                 }
                 self.function(c, tables, true, false, false);
             }
@@ -4577,8 +4618,8 @@ impl Checker<'_> {
                 {
                     self.silent_arithmetic(&[left, right]);
                 }
-                self.scalar_operand(left, tables, sum, None);
-                self.scalar_operand(right, tables, sum, None);
+                self.scalar_operand(left, tables, sum, None, false);
+                self.scalar_operand(right, tables, sum, None, false);
             }
             Value::Unary { op, value } => {
                 if matches!(op.as_str(), "+" | "-")
@@ -4586,7 +4627,7 @@ impl Checker<'_> {
                 {
                     self.silent_arithmetic(&[value]);
                 }
-                self.scalar_value(value, tables);
+                self.scalar_operand(value, tables, false, None, condition && op == "!");
             }
             Value::Array(_) => self.emit(
                 "CQL_ARGUMENT_TYPE",
@@ -4694,6 +4735,65 @@ impl Checker<'_> {
         } else {
             self.info("CQL_TIME_BUCKET_LIMIT", message, Some(call));
         }
+    }
+
+    fn no_calculation_value(
+        &self,
+        call: &Call,
+        resolved: &catalog::ResolvedCall<'_>,
+        condition: bool,
+    ) -> String {
+        let name = resolved.function.name;
+        let args = &resolved.arguments;
+        if name == "eval"
+            && let Some(target) = self.assignment_target(call)
+            && let [(output, value)] = resolved.ordered.as_slice()
+        {
+            return format!(
+                "eval() writes {} directly and gives the assignment no value. Write {target} := {}.",
+                field(output),
+                value.render()
+            );
+        }
+
+        let output = match name {
+            "rename" => catalog::rename_bindings(args)
+                .first()
+                .map(|(_, new)| (*new).into()),
+            "kvParse" => None,
+            "splitString" => resolved
+                .function
+                .default_output(args)
+                .map(|prefix| format!("{prefix}[0]")),
+            "join" | "match" => catalog::imported_fields(name, args, None)
+                .and_then(|fields| fields.into_iter().find(|name| name != "*")),
+            _ => resolved
+                .function
+                .default_output(args)
+                .or_else(|| {
+                    catalog::output_writes(call)?
+                        .fields
+                        .into_iter()
+                        .find(|name| !name.starts_with("@error"))
+                })
+                .or_else(|| {
+                    args.get("as")
+                        .and_then(|value| catalog::static_field_name(value))
+                        .map(str::to_owned)
+                }),
+        };
+        let consequence = if condition {
+            "so it cannot test a field value"
+        } else {
+            "so there is no result to write"
+        };
+        let use_field = output.map_or_else(
+            || "use an output field from that step".into(),
+            |name| format!("use its {} output", field(&name)),
+        );
+        format!(
+            "{name}() gives no value inside a calculation, {consequence}. Run it in its own earlier step and {use_field}."
+        )
     }
 
     fn star_field_arguments(
@@ -5584,22 +5684,14 @@ impl Checker<'_> {
         if spec.name == "lowercase"
             && let Some(value) = args.get("field")
         {
-            let rename = known_args
-                .get("include")
-                .and_then(|v| v.text())
-                .is_some_and(|v| matches!(v, "fields" | "both"));
+            let rename = catalog::lowercase_writes_names(&known_args);
             if rename {
-                self.emit("CQL_LOWERCASE_RETENTION", "The reference examples do not establish consistent old-name retention for finite field-name conversion. Verify target behavior before relying on the original names.", Some(c), true);
+                self.info("CQL_LOWERCASE_RETENTION", "With one name or a list the old field stays beside the new one, and with \"*\" names with capital letters are replaced.", Some(c));
             }
-            for field in catalog::fields(value) {
-                if field.contains(['*', '?']) {
-                    self.unsupported(
-                        "CQL_UNSUPPORTED_DYNAMIC_OUTPUT",
-                        "Wildcard mutation cannot establish a fixed set of mutable data fields.",
-                        Some(c),
-                        false,
-                    );
-                } else {
+            if catalog::sole_star(value) {
+                self.opaque_reads = true;
+            } else {
+                for field in catalog::fields(value) {
                     self.output_field(&if rename { field.to_lowercase() } else { field }, Some(c));
                 }
             }
@@ -5666,6 +5758,26 @@ impl Checker<'_> {
                     false,
                 );
             }
+        }
+        if matches!(spec.name, "join" | "defineTable")
+            && let Some(Value::Word(name) | Value::String(name)) = args.get("view")
+            && self.query.get(c.start..c.end).is_none_or(|text| {
+                !text.contains('?')
+                    || super::parser::call_without_defaults(text).is_ok_and(|call| {
+                        call.args.iter().any(|arg| {
+                            arg.name
+                                .as_deref()
+                                .is_some_and(|arg| spec.canonical_argument(arg) == "view")
+                                && matches!(arg.value, Value::Word(_) | Value::String(_))
+                        })
+                    })
+            })
+        {
+            self.info(
+                "CQL_TARGET_REQUIREMENT",
+                format!("{}() needs an existing repository or view named {}. Verify the name and access before running the search.", spec.name, quote(name)),
+                Some(c),
+            );
         }
         if matches!(spec.name, "join" | "selfJoin" | "selfJoinFilter")
             && (self.enclosed_queries > 0 || !self.aggregate_parents.is_empty())
@@ -6305,6 +6417,7 @@ impl Checker<'_> {
             if matches!(kind, "f" | "F" | "A")
                 && spec.argument_role(name) == catalog::ArgumentRole::InputField
                 && spec.name != "correlate"
+                && !(spec.name == "lowercase" && catalog::sole_star(value))
                 && !(spec.name.starts_with("time:")
                     && name == "timezoneField"
                     && args.contains_key("timezone"))
@@ -6412,7 +6525,13 @@ impl Checker<'_> {
                     .find(|a| a.name.as_deref() == Some("flags"))
                     .and_then(|a| a.value.text())
                     .unwrap_or("m");
-                self.regex(pattern, flags, Some(c), false, !negated);
+                self.regex(
+                    pattern,
+                    flags,
+                    Some(c),
+                    false,
+                    !(negated || scalar && spec.name == "regex"),
+                );
             }
             if kind == "g" {
                 if matches!(spec.name, "appendAggregation" | "sankey" | "worldMap")
@@ -6488,6 +6607,10 @@ impl Checker<'_> {
                     tables,
                     false,
                     (spec.name == "test" && !scalar).then_some(c),
+                    matches!(
+                        (spec.name, name.as_str()),
+                        ("if", "condition") | ("test", "expression")
+                    ),
                 );
             } else if spec.argument_scope(name) == catalog::ArgumentScope::Continuing {
                 if let Value::Query { pipeline, .. } = value {
@@ -10225,18 +10348,15 @@ impl<'a> LiteralScan<'a> {
                             "lowercase" => {
                                 events.clear();
                                 if args
-                                    .get("include")
-                                    .and_then(|v| v.text())
-                                    .is_some_and(|mode| matches!(mode, "fields" | "both"))
-                                    && let Some(fields) = args.get("field")
+                                    .get("field")
+                                    .is_some_and(|value| catalog::sole_star(value))
                                 {
-                                    for old in catalog::fields(fields) {
-                                        if old.to_lowercase() != old {
-                                            live.remove(&old);
-                                        }
+                                    if catalog::lowercase_writes_names(args) {
+                                        live.reset_unknown();
                                     }
+                                } else {
+                                    step_output_writes(call, live);
                                 }
-                                step_output_writes(call, live);
                             }
                             _ if matches!(effect, Effect::Source | Effect::Correlation) => {
                                 events.clear();
@@ -10399,6 +10519,9 @@ impl<'a> LiteralScan<'a> {
         for (name, value) in &resolved.ordered {
             match spec.argument_role(name) {
                 catalog::ArgumentRole::InputField => {
+                    if spec.name == "lowercase" && catalog::sole_star(value) {
+                        continue;
+                    }
                     self.reads_by_query[query].extend(catalog::fields(value).into_iter().filter(
                         |field| !spec.field_pattern_argument(name) || !field.contains(['*', '?']),
                     ));

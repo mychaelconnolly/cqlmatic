@@ -4111,6 +4111,9 @@ fn scan_call(
                 add(state, old, out);
             }
         } else if role == crate::catalog::ArgumentRole::InputField {
+            if function == "lowercase" && crate::catalog::sole_star(value) {
+                continue;
+            }
             let lookup_input = if name == "field" && matches!(function, "match" | "ioc:lookup") {
                 out.lookup_input.clone()
             } else {
@@ -5798,27 +5801,24 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                                 write(&mut state, field.clone(), false);
                             }
                         }
-                        "lowercase" => {
-                            let rename = resolved
-                                .arguments
-                                .get("include")
-                                .and_then(|v| v.text())
-                                .is_some_and(|v| matches!(v, "fields" | "both"));
+                        "lowercase"
+                            if crate::catalog::lowercase_writes_names(&resolved.arguments) =>
+                        {
                             if let Some(value) = resolved.arguments.get("field") {
-                                for old in fields_of(value) {
-                                    let field = if rename {
-                                        old.to_lowercase()
-                                    } else {
-                                        old.clone()
-                                    };
-                                    if field != old {
-                                        state.derived.remove(&old);
-                                        state.definite.remove(&old);
-                                        state.conditional.insert(old.clone());
-                                        state.removed.remove(&Removal::Field(old.clone()));
-                                        state.unverified_fields.insert(old.clone());
+                                if crate::catalog::sole_star(value) {
+                                    mark_unknown_output(&mut state);
+                                    state.removed.clear();
+                                    state.named_inputs.clear();
+                                    state.lookup_arrays.clear();
+                                    state.export = None;
+                                } else {
+                                    for old in fields_of(value) {
+                                        let new = old.to_lowercase();
+                                        if new != old {
+                                            let definite = state.definite.contains(&old);
+                                            write(&mut state, new, definite);
+                                        }
                                     }
-                                    write(&mut state, field, false);
                                 }
                             }
                         }

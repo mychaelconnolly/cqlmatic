@@ -195,27 +195,69 @@ fn composite_dynamic_writes_and_retained_removals_cannot_restore_observations() 
 }
 
 #[test]
-fn deprecated_finite_name_conversion_keeps_old_name_presence_unqualified() {
+fn finite_lowercase_keeps_old_names_with_the_new_names() {
     for query in [
-        "count(as=N)|lowercase(N,include=fields)|select(N)",
-        "stats({count(as=N)|lowercase(N,include=fields)})|select(N)",
-        "stats({count(as=N)|lowercase(N,include=both)})|select(N)",
+        "count(as=N)|lowercase(N,include=fields)|select([N,n])",
+        "stats({count(as=N)|lowercase(N,include=fields)})|select([N,n])",
+        "stats({count(as=N)|lowercase([N],include=both)})|select([N,n])",
     ] {
         let result = check(query, true);
-        assert_eq!(result.outcome, Outcome::NeedsContext, "{result:?}");
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        for name in ["*:*:N", "*:*:n"] {
+            assert_eq!(
+                result.grounding.basis.get(name).map(String::as_str),
+                Some("query-produced"),
+                "{query}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn lowercase_all_values_keeps_names_and_sources() {
+    for query in [
+        r#"count(as=N)|lowercase("*")|select(N)"#,
+        r#"stats({count(as=N)|lowercase("*",include=values)})|select(N)"#,
+        r#"#repo=example|lowercase("*",include=values)|select(user)"#,
+    ] {
+        let result = check(query, true);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            !result.grounding.basis.keys().any(|key| key.ends_with(":*")),
+            "{result:?}"
+        );
+    }
+    let result = check(
+        r#"count(as=N)|lowercase("*",include=values)|select(n)"#,
+        false,
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_DROPPED_FIELD"),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn lowercase_all_names_opens_the_output_schema() {
+    for query in [
+        r#"count(as=N)|lowercase("*",include=fields)|select([N,n,other])"#,
+        r#"stats({count(as=N)|lowercase("*",include=both)})|select([N,n,other])"#,
+        r#"count(as=N)|drop(N)|lowercase("*",include=fields)|select(N)"#,
+        r#"count(as=I)|lowercase(I,include=fields,locale="tr")|select([I,"ı"])"#,
+        r#"stats({count(as=I)|lowercase(I,include=both,locale="tr")})|select([I,"ı"])"#,
+    ] {
+        let result = check(query, false);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
         assert!(
             result
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == "CQL_LOWERCASE_RETENTION")
-        );
-        assert_ne!(
-            result.grounding.basis.get("*:*:N").map(String::as_str),
-            Some("query-produced")
-        );
-        assert_ne!(
-            result.grounding.basis.get("*:*:N").map(String::as_str),
-            Some("not exported by preceding query")
+                .grounding
+                .basis
+                .values()
+                .all(|value| value.contains("unverified")),
+            "{query}: {result:?}"
         );
     }
 }

@@ -2615,7 +2615,7 @@ fn stale_type_only_row_and_unrelated_datasets_do_not_pollute_known_repo_and_noti
     let wildcard_reqs: Vec<_> = repeated_wildcard
         .diagnostics
         .iter()
-        .filter(|d| d.code == "CQL_TARGET_REQUIREMENT")
+        .filter(|d| d.code == "CQL_TARGET_REQUIREMENT" && d.message.contains("wildcard"))
         .collect();
     assert_eq!(
         wildcard_reqs.len(),
