@@ -1,5 +1,6 @@
 use super::{
     advice,
+    advice::row_order::RowOrder,
     advice::{
         missing_fields::{MissingRead, Passed, by_event_time},
         quoted_patterns, silent_arguments,
@@ -1032,25 +1033,33 @@ impl Checker<'_> {
             catalog::unknown_function(&call.name, "", false)
         }
     }
-    fn ordering_advice(&self, before: &[Step], consumer: &Call, kind: &str) -> Option<String> {
+    /// One step with the order of the step at `order` and the rows that the step at `index` asks
+    /// for.
+    fn ordering_advice(
+        &self,
+        steps: &[Step],
+        order: usize,
+        index: usize,
+        kind: &str,
+    ) -> Option<String> {
         if !self.advises {
             return None;
         }
-        let (Step::Call(producer), between) = before.split_first()? else {
+        let (Step::Call(last), Step::Call(consumer)) = (&steps[order], &steps[index]) else {
             return None;
         };
-        // The parser can substitute a parameter's default into the parsed call.
-        if [producer, consumer].into_iter().any(|call| {
-            self.query
-                .get(call.start..call.end)
-                .is_none_or(crate::app::takes_parameters)
-        }) {
+        let between = &steps[order + 1..index];
+        let ordering = RowOrder::until(steps, order)?;
+        if advice::row_order::takes_parameters(self.query, ordering.calls().chain([consumer])) {
             return None;
         }
         let mut limit = row_cap(consumer, default_row_cap(kind))?;
-        if between.is_empty() && kind == "table" && producer.name.eq_ignore_ascii_case("sort") {
-            limit = limit.min(row_cap(producer, Some(DEFAULT_ROW_LIMIT))?);
+        let own_limit = row_cap(last, Some(u64::MAX))?;
+        if between.is_empty() && kind == "table" && last.name.eq_ignore_ascii_case("sort") {
+            limit = limit.min(own_limit);
         }
+        let merged = (kind == "table").then(|| ordering.merged()).flatten();
+        let producer = merged.as_ref().unwrap_or(last);
         advice::ordered_rows(producer, consumer, kind, limit, |key| {
             !self.removed_input.contains(key)
                 && self
@@ -1081,6 +1090,12 @@ impl Checker<'_> {
                     _ => false,
                 })
         })
+    }
+
+    /// One step in place of the step at `index`, which sets an order and no limit, and the later
+    /// step that orders or cuts its rows again.
+    fn one_ordered_step(&self, steps: &[Step], index: usize) -> Option<String> {
+        (self.advises.then(|| RowOrder::around(steps, index))??).one_step(steps, self.query)
     }
 
     fn strict_default(&mut self, c: &Call, function: &str, args: &BTreeMap<String, &Value>) {
@@ -2724,10 +2739,13 @@ impl Checker<'_> {
                             spec.name
                         );
                         let concrete = if matches!(producer, "sort" | "table" | "top") {
-                            self.ordering_advice(&p.steps[order..index], c, spec.name)
+                            self.ordering_advice(&p.steps, order, index, spec.name)
                         } else {
                             None
                         };
+                        let sorts = RowOrder::until(&p.steps, order)
+                            .filter(|sorts| self.advises && sorts.several())
+                            .and_then(|sorts| sorts.one_step(&p.steps, self.query));
                         match (spec.name, producer) {
                             (_, "top") => {
                                 let call = concrete.unwrap_or_else(|| {
@@ -2751,6 +2769,7 @@ impl Checker<'_> {
                                 );
                                 message.push_str(&format!(" Use sort(_bucket, order=asc, limit={limit}) for the first buckets or order=desc for the last buckets. Use the actual bucket field if it has another name."));
                             }
+                            _ if sorts.is_some() => {}
                             ("tail", _) => {
                                 if let Some(call) = concrete {
                                     message.push_str(&format!(" Use {call} in place of tail to select the last rows of the {producer} result."));
@@ -2768,7 +2787,9 @@ impl Checker<'_> {
                                 }
                             }
                         }
-                        if !p.steps[order + 1..index].iter().all(display_only) {
+                        if let Some(advice) = sorts {
+                            message.push_str(&format!(" {advice}"));
+                        } else if !p.steps[order + 1..index].iter().all(display_only) {
                             match producer {
                                 "sort" | "table" | "top" => message.push_str(&format!(
                                     " Move filters and other row-changing stages ahead of {producer} when their inputs are available there. Keep projections that drop its input fields after it."
@@ -2813,7 +2834,7 @@ impl Checker<'_> {
                             );
                         } else {
                             let call = self
-                                .ordering_advice(&p.steps[order..index], c, "table")
+                                .ordering_advice(&p.steps, order, index, "table")
                                 .unwrap_or_else(|| {
                                     format!(
                                         "table([...], sortby=FIELD, order=ORDER, limit={limit})"
@@ -2880,7 +2901,10 @@ impl Checker<'_> {
                             } else {
                                 "limit=max or an explicit limit"
                             };
-                            self.emit("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit keeps at most {cap} {rows}, fewer than the later row limit requests. Set {limit} in {name}()."), Some(c), true);
+                            let advice = self
+                                .one_ordered_step(&p.steps, index)
+                                .unwrap_or_else(|| format!("Set {limit} in {name}()."));
+                            self.emit("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit keeps at most {cap} {rows}, fewer than the later row limit requests. {advice}"), Some(c), true);
                         } else if !top
                             && following.is_none()
                             && let upstream = pipeline_row_effect(&p.steps[..index], None)
@@ -2898,7 +2922,10 @@ impl Checker<'_> {
                             }) {
                                 self.info("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit returns at most 200 rows. Set limit=max (or an explicit limit) if more than 200 rows may be needed."), Some(c));
                             } else {
-                                self.emit("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit keeps at most 200 rows, so later stages only see the first 200. Set limit=max (or an explicit limit), or move aggregation before {name}()."), Some(c), true);
+                                let advice = self.one_ordered_step(&p.steps, index).unwrap_or_else(|| {
+                                    format!("Set limit=max (or an explicit limit), or move aggregation before {name}().")
+                                });
+                                self.emit("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit keeps at most 200 rows, so later stages only see the first 200. {advice}"), Some(c), true);
                             }
                         }
                     }
@@ -2974,7 +3001,7 @@ impl Checker<'_> {
                             .iter()
                             .position(|d| d.code == "CQL_TAIL_WITHOUT_TIMESTAMP")
                     {
-                        let replacement = self.ordering_advice(&p.steps[order..index], c, "tail");
+                        let replacement = self.ordering_advice(&p.steps, order, index, "tail");
                         let message = &mut self.diagnostics[before_reads + diagnostic].message;
                         if let Some(call) = replacement {
                             message.push_str(&format!(" To select the last rows of the ordered result without event time, keep the preceding row cap and use {call} in place of tail()."));
@@ -11263,7 +11290,7 @@ fn reduced_known(state: RowEffect, reducer: RowEffect) -> bool {
         && (reducer.non_expanding || state.bound.is_none() || reducer.bound.is_none())
 }
 
-fn display_only(step: &Step) -> bool {
+pub(super) fn display_only(step: &Step) -> bool {
     match step {
         Step::Call(call) if is_call(step, &["sort", "table"]) => {
             row_cap(call, Some(DEFAULT_ROW_LIMIT)).is_some_and(|rows| rows <= DEFAULT_ROW_LIMIT)
@@ -11562,7 +11589,7 @@ fn passes_rows_through(step: &Step) -> bool {
     }
 }
 
-fn sequence_calculation(step: &Step) -> bool {
+pub(super) fn sequence_calculation(step: &Step) -> bool {
     is_call(
         step,
         &[
@@ -11574,7 +11601,7 @@ fn sequence_calculation(step: &Step) -> bool {
     )
 }
 
-fn passes_order_through(step: &Step) -> bool {
+pub(super) fn passes_order_through(step: &Step) -> bool {
     passes_rows_through(step) || sequence_calculation(step) || is_call(step, &["rdns"])
 }
 
@@ -11692,7 +11719,7 @@ fn chronological_sort(steps: &[Step], sort: usize, cap: usize, direction: &str) 
             })
 }
 
-fn default_row_cap(name: &str) -> Option<u64> {
+pub(super) fn default_row_cap(name: &str) -> Option<u64> {
     catalog::parameter_rules(name)
         .iter()
         .find(|rule| rule.name == "limit")?

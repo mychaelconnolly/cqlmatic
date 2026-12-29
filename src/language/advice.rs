@@ -28,6 +28,7 @@ pub(super) mod missing_fields;
 pub(super) mod names;
 pub(super) mod operands;
 pub(super) mod quoted_patterns;
+pub(super) mod row_order;
 pub(super) mod silent_arguments;
 pub(super) mod slips;
 
@@ -792,6 +793,8 @@ fn short(cql: &str) -> bool {
     !cql.is_empty() && cql.len() <= LONGEST && !cql.contains(['\n', '\r'])
 }
 
+/// One call with the order of `producer` and at most `limit` rows. `kind` is the later step that
+/// asks for them, or `last` for the last rows with the columns of a table() that `producer` is.
 pub(super) fn ordered_rows(
     producer: &Call,
     consumer: &Call,
@@ -819,7 +822,12 @@ pub(super) fn ordered_rows(
             call.args.retain(|arg| arg.name.as_deref() != Some("limit"));
             call
         }
-        "table" | "tail" => {
+        "table" | "tail" | "last" => {
+            let columns = match (kind, name) {
+                ("table", _) => Some(consumer.arguments.get("fields")?),
+                ("last", "table") => Some(args.get("fields")?),
+                _ => None,
+            };
             let key = match name {
                 "sort" => args
                     .get("field")
@@ -840,15 +848,11 @@ pub(super) fn ordered_rows(
             if !catalog::static_field_list(&key)?.into_iter().all(available) {
                 return None;
             }
-            let mut arguments = if kind == "table" {
-                vec![
-                    unnamed((*consumer.arguments.get("fields")?).clone()),
-                    named("sortby", key),
-                ]
-            } else {
-                vec![unnamed(key)]
+            let mut arguments = match columns {
+                Some(columns) => vec![unnamed((**columns).clone()), named("sortby", key)],
+                None => vec![unnamed(key)],
             };
-            let reverse = kind == "tail";
+            let reverse = kind != "table";
             if let Some(value) = args.get("reverse") {
                 if args.contains_key("order") {
                     return None;
@@ -870,7 +874,7 @@ pub(super) fn ordered_rows(
             if let Some(value) = args.get("type") {
                 arguments.push(named("type", (*value).clone()));
             }
-            Call::new(if kind == "table" { "table" } else { "sort" }, arguments)
+            Call::new(if columns.is_some() { "table" } else { "sort" }, arguments)
         }
         _ => return None,
     };

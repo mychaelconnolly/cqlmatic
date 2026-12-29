@@ -1070,3 +1070,179 @@ fn a_tag_with_two_signs_is_a_filter() {
         advises(query, COMMENT, "CQL line comments begin with //.");
     }
 }
+
+const DEFAULT_LIMIT: &str = "CQL_DEFAULT_ROW_LIMIT";
+const SORT_HEAD: &str = "CQL_SORT_HEAD";
+
+#[test]
+fn a_sort_and_the_row_cap_after_it_are_one_step() {
+    follows(&[
+        (
+            "kind=ship | sort(size, order=desc) | head(500)",
+            DEFAULT_LIMIT,
+            "Write sort(size, order=desc, limit=500) in place of sort() and head().",
+            "kind=ship | sort(size, order=desc, limit=500)",
+        ),
+        (
+            "kind=ship | sort(@timestamp, order=asc) | head(max)",
+            DEFAULT_LIMIT,
+            "Write sort(@timestamp, order=asc, limit=max) in place of sort() and head().",
+            "kind=ship | sort(@timestamp, order=asc, limit=max)",
+        ),
+        (
+            "kind=ship | sort(size) | tail(500)",
+            DEFAULT_LIMIT,
+            "Write sort(size, order=asc, limit=500) in place of sort() and tail(), for the last rows of that order.",
+            "kind=ship | sort(size, order=asc, limit=500)",
+        ),
+        (
+            "kind=ship | sort(size) | drop(size) | head(500)",
+            DEFAULT_LIMIT,
+            "Write sort(size, limit=500) in place of sort() and leave head() out.",
+            "kind=ship | sort(size, limit=500) | drop(size)",
+        ),
+        (
+            "kind=ship | sort(size) | port=west | head(500)",
+            DEFAULT_LIMIT,
+            "Write sort(size, limit=500) in place of head() and leave sort() out.",
+            "kind=ship | port=west | sort(size, limit=500)",
+        ),
+        (
+            "kind=ship | sort(size) | port=west | tail(500)",
+            DEFAULT_LIMIT,
+            "Write sort(size, order=asc, limit=500) in place of tail() and leave sort() out, for the last rows of that order.",
+            "kind=ship | port=west | sort(size, order=asc, limit=500)",
+        ),
+        (
+            "kind=ship | table([port, size], sortby=size) | head(500)",
+            DEFAULT_LIMIT,
+            "Write table([port, size], sortby=size, limit=500) in place of table() and head().",
+            "kind=ship | table([port, size], sortby=size, limit=500)",
+        ),
+        (
+            "kind=ship | table([@timestamp, port]) | tail(500)",
+            DEFAULT_LIMIT,
+            "Write table([@timestamp, port], sortby=@timestamp, order=asc, limit=500) in place of table() and tail()",
+            "kind=ship | table([@timestamp, port], sortby=@timestamp, order=asc, limit=500)",
+        ),
+        (
+            "kind=ship | top(port) | head(50)",
+            DEFAULT_LIMIT,
+            "Write top(port, limit=50) in place of top() and head().",
+            "kind=ship | top(port, limit=50)",
+        ),
+    ]);
+    // The rows change between the two steps in a way that needs both, or the key is gone.
+    for query in [
+        "kind=ship | sort(size) | accumulate(count()) | head(500)",
+        "kind=ship | sort(size) | size := 1 | port=west | head(500)",
+        "kind=ship | table([port, size]) | port=west | head(500)",
+    ] {
+        advises(
+            query,
+            DEFAULT_LIMIT,
+            "Set limit=max or an explicit limit in",
+        );
+    }
+    advises(
+        "kind=ship | sort(size, order=?{way=desc}) | head(500)",
+        DEFAULT_LIMIT,
+        "Set limit=500 in sort() and leave head() out.",
+    );
+}
+
+#[test]
+fn a_sort_and_the_table_after_it_are_one_step() {
+    follows(&[
+        (
+            "kind=ship | sort(@timestamp, order=asc) | table([port, size], limit=1000)",
+            DEFAULT_LIMIT,
+            "table() has its own order, so write table([port, size], sortby=@timestamp, order=asc, limit=1000) in place of sort() and table().",
+            "kind=ship | table([port, size], sortby=@timestamp, order=asc, limit=1000)",
+        ),
+        (
+            "kind=ship | sort(@timestamp, order=asc) | table([port, size], limit=1000)",
+            SORT_HEAD,
+            "Use table([port, size], sortby=@timestamp, order=asc, limit=1000)",
+            "kind=ship | table([port, size], sortby=@timestamp, order=asc, limit=1000)",
+        ),
+        (
+            "kind=ship | sort(size) | port=west | table([port, size], limit=1000)",
+            DEFAULT_LIMIT,
+            "Write table([port, size], sortby=size, order=desc, limit=1000) in place of table() and leave sort() out.",
+            "kind=ship | port=west | table([port, size], sortby=size, order=desc, limit=1000)",
+        ),
+        (
+            "kind=ship | sort(size) | drop(size) | table([port], limit=1000)",
+            DEFAULT_LIMIT,
+            "Write sort(size, limit=1000) in place of sort() and select([port]) in place of table().",
+            "kind=ship | sort(size, limit=1000) | drop(size) | select([port])",
+        ),
+    ]);
+    advises(
+        "kind=ship | sort(size) | table([port, size], sortby=port, limit=1000)",
+        DEFAULT_LIMIT,
+        "Set limit=max (or an explicit limit)",
+    );
+}
+
+#[test]
+fn sorts_in_a_row_are_one_sort_with_several_keys() {
+    const KEEPS: &str = "The second sort keeps the order of the first among equal values, so write";
+    for code in [DEFAULT_LIMIT, SORT_HEAD] {
+        for (query, call, place, repaired) in [
+            (
+                "kind=ship | sort(size, order=asc) | sort(port) | head(3)",
+                "sort([port, size], order=[desc, asc], limit=3)",
+                "in place of both sorts and head().",
+                "kind=ship | sort([port, size], order=[desc, asc], limit=3)",
+            ),
+            (
+                "kind=ship | sort(size) | sort(port) | tail(3)",
+                "sort([port, size], order=asc, limit=3)",
+                "in place of both sorts and tail(), for the last rows of that order.",
+                "kind=ship | sort([port, size], order=asc, limit=3)",
+            ),
+            (
+                "kind=ship | sort([size, flag], order=[asc, desc], type=[number, string]) | sort([port, size]) | drop(flag) | head(3)",
+                "sort([port, size, flag], order=desc, type=[number, number, string], limit=3)",
+                "in place of both sorts and leave head() out.",
+                "kind=ship | sort([port, size, flag], order=desc, type=[number, number, string], limit=3) | drop(flag)",
+            ),
+            (
+                "kind=ship | sort(size) | sort(port, order=asc) | flag=red | head(3)",
+                "sort([port, size], order=[asc, desc], limit=3)",
+                "in place of head() and leave both sorts out.",
+                "kind=ship | flag=red | sort([port, size], order=[asc, desc], limit=3)",
+            ),
+        ] {
+            follows(&[(query, code, &format!("{KEEPS} {call} {place}"), repaired)]);
+        }
+        follows(&[(
+            "kind=ship | sort(flag) | sort(size, order=asc) | sort(port) | head(3)",
+            code,
+            "Each sort keeps the order of the one before it among equal values, so write sort([port, size, flag], order=[desc, asc, desc], limit=3) in place of the sorts and head().",
+            "kind=ship | sort([port, size, flag], order=[desc, asc, desc], limit=3)",
+        )]);
+    }
+    follows(&[
+        (
+            "kind=ship | sort(size, order=asc) | sort(port, limit=500)",
+            DEFAULT_LIMIT,
+            "so write sort([port, size], order=[desc, asc], limit=500) in place of both sorts.",
+            "kind=ship | sort([port, size], order=[desc, asc], limit=500)",
+        ),
+        (
+            "kind=ship | sort(size, order=asc) | sort(port) | table([port, size], limit=500)",
+            DEFAULT_LIMIT,
+            "so write table([port, size], sortby=[port, size], order=[desc, asc], limit=500) in place of both sorts and table().",
+            "kind=ship | table([port, size], sortby=[port, size], order=[desc, asc], limit=500)",
+        ),
+    ]);
+    // The first sort cuts the rows, so the second one orders fewer of them.
+    advises(
+        "kind=ship | sort(size, limit=10) | sort(port) | head(3)",
+        SORT_HEAD,
+        "Use sort(port, limit=3)",
+    );
+}
