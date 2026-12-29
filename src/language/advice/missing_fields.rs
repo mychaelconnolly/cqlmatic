@@ -36,7 +36,7 @@ enum Use {
     /// It adds up the values with this function, which can add up the results of groups as well.
     Total(&'static str),
     /// These functions need each single value.
-    Each(String),
+    Each(Vec<Value>),
     /// A sort, a calculation or a condition needs one value in each row. Only some of these take
     /// a number.
     One { number: bool },
@@ -60,6 +60,10 @@ pub(in crate::language) struct MissingRead<'a> {
 impl MissingRead<'_> {
     /// The name that `missing` stands for, or how to get the field through the earlier steps.
     pub fn advice(&self, missing: &str) -> String {
+        let imported = match self.imported(missing) {
+            Some((text, true)) => return text,
+            uncertain => uncertain.map(|(text, _)| text),
+        };
         let left_out = left_out(self.passed, missing);
         let known = left_out.is_some_and(|at| self.passed[at].before.is_some());
         if !known {
@@ -77,16 +81,17 @@ impl MissingRead<'_> {
             // Only single elements such as `a[0]` go into a list of fields.
             let shown = left_out.and_then(|at| self.shown(at));
             let step = shown.unwrap_or_else(|| "the step that left it out".into());
-            return format!(
-                "No list of fields keeps a whole array, so put this step before {step}."
-            );
+            return format!("No list of fields keeps a whole array, so read it before {step}.");
         }
         let kept = left_out
             .and_then(|at| self.kept(at, missing))
             .unwrap_or_else(|| self.general(missing));
-        match self.imported(missing) {
-            Some((text, true)) => text,
-            Some((text, false)) => {
+        let guess = imported.or_else(|| {
+            let name = field(self.nearly(missing).filter(|_| !known)?);
+            Some(format!("If this is a misspelling of {name}, write {name}."))
+        });
+        match guess {
+            Some(text) => {
                 let mut rest = kept.chars();
                 let first = rest.next().map(|c| c.to_ascii_lowercase());
                 format!(
@@ -99,8 +104,14 @@ impl MissingRead<'_> {
         }
     }
 
-    /// The one available field whose name differs only in `@`, `_`, `.`, `#` or letter case, or by
-    /// a slip in a name that the query has nowhere else.
+    /// The one available field that passes, unless this step reads it as well.
+    fn only(&self, passes: impl Fn(&str) -> bool) -> Option<&str> {
+        let mut found = (self.available.into_iter().flatten()).filter(|output| passes(output));
+        let only = found.next().filter(|_| found.next().is_none())?;
+        (!self.reads.contains(only)).then_some(only)
+    }
+
+    /// The one available field whose name differs only in `@`, `_`, `.`, `#` or letter case.
     fn meant(&self, missing: &str) -> Option<&str> {
         let plain = missing.trim_start_matches('_').to_ascii_lowercase();
         let digits = plain.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '_');
@@ -109,23 +120,23 @@ impl MissingRead<'_> {
             _ => None,
         };
         let percentiles = self.query.contains("percentile(");
-        let earlier = (self.passed.iter().rfind(|step| step.closes))
-            .and_then(|step| self.query.get(..step.range.end));
-        let new = earlier.is_some_and(|earlier| whole(earlier, missing).next().is_none());
-        let mut meant = self.available.into_iter().flatten().filter(|output| {
+        self.only(|output| {
             letters(output) == letters(missing)
-                || missing == "@timestamp" && *output == "_bucket"
-                || new && !self.reads.contains(*output) && misspelled(missing, output)
+                || missing == "@timestamp" && output == "_bucket"
                 || percentiles
                     && output.rsplit_once('_').is_some_and(|(name, number)| {
                         number.parse::<u8>().is_ok()
                             && (name == missing || percentile == Some(number))
                     })
-        });
-        meant
-            .next()
-            .filter(|_| meant.next().is_none())
-            .map(String::as_str)
+        })
+    }
+
+    /// The one available field that `missing` can be a misspelling of: no earlier step has the name.
+    fn nearly(&self, missing: &str) -> Option<&str> {
+        let step = self.passed.iter().rfind(|step| step.closes)?;
+        let earlier = self.query.get(..step.range.end)?;
+        let new = whole(earlier, missing).next().is_none();
+        self.only(|output| new && misspelled(missing, output))
     }
 
     /// Where the result of an aggregate is, for a name such as `_count` or `avg_size` that it does
@@ -153,14 +164,16 @@ impl MissingRead<'_> {
         match (same.next(), same.next()) {
             (Some(function), None) => {
                 let (outputs, _) = catalog::aggregate_value_outputs(function)?;
-                if !(outputs.iter()).all(|name| self.available.is_some_and(|a| a.contains(name))) {
-                    return None;
-                }
+                let available = self.available?;
+                let there = outputs.iter().all(|name| available.contains(name));
                 let names: Vec<_> = outputs.iter().map(|name| field(name)).collect();
                 let shown = render_within(function).unwrap_or_else(|| format!("{}()", spec.name));
                 Some(match names.as_slice() {
                     [] => return None,
-                    [name] => format!("{shown} writes its result to {name}, so write {name}."),
+                    [name] if there => {
+                        format!("{shown} writes its result to {name}, so write {name}.")
+                    }
+                    [name] => lost_result(&shown, name),
                     names => format!("{shown} writes its results to {}.", listed(names)),
                 })
             }
@@ -205,9 +218,14 @@ impl MissingRead<'_> {
         let mut form = format!("write {include} in neighbor()");
         if (step.before.as_ref()).is_some_and(|before| !before.contains(source)) {
             let earlier = left_out(&self.passed[..at], source)?;
+            // Each row passes on its own value.
+            let usage = match self.usage(missing) {
+                Use::Shown => Use::Shown,
+                _ => Use::One { number: true },
+            };
             form = format!(
                 "{} and {include} in neighbor()",
-                self.keeps(earlier, &[(source, Use::Shown)])?.0
+                self.keeps(earlier, &[(source, usage)])?.0
             );
         }
         Some(format!("To get {}, {form}.", field(missing)))
@@ -282,12 +300,41 @@ impl MissingRead<'_> {
             [] => Use::One { number: true },
             [(Use::Total(function), _)] => Use::Total(function),
             uses if uses.iter().all(|(usage, _)| *usage == Use::Shown) => Use::Shown,
-            [(_, only)] => Use::Each(render(only)),
-            uses => {
-                let functions = uses.iter().map(|(_, function)| function.clone()).collect();
-                Use::Each(render(&Value::Array(functions)))
-            }
+            uses => Use::Each(uses.iter().map(|(_, function)| function.clone()).collect()),
         }
+    }
+
+    /// These functions of this step, or words where a form would be long or would have the default
+    /// in place of a parameter.
+    fn calculation(&self, functions: &[Value]) -> String {
+        let form = match functions {
+            [only] => render_within(only),
+            _ => render_within(&Value::Array(functions.to_vec())),
+        };
+        form.filter(|_| !takes_parameters(self.query, self.call))
+            .unwrap_or_else(|| "this calculation".into())
+    }
+
+    /// Whether this step comes directly after the step at `at`. Only then it is certain that no
+    /// other step works with the rows of that step.
+    fn follows(&self, at: usize) -> bool {
+        self.adjacent(at, self.range.start)
+    }
+
+    /// Whether only a pipe and comments are between the step at `at` and the place `next`.
+    fn adjacent(&self, at: usize, next: usize) -> bool {
+        let between = self.query.get(self.passed[at].range.end..next);
+        let mut rest = between.unwrap_or_default().trim_start();
+        let mut pipes = 0;
+        while !rest.is_empty() {
+            let comment = super::comment(rest);
+            match comment.or_else(|| rest.starts_with('|').then_some(1)) {
+                Some(length) => rest = rest[length..].trim_start(),
+                None => return false,
+            }
+            pipes += usize::from(comment.is_none());
+        }
+        pipes == 1
     }
 
     /// How to use the field although the step at `at` left it out.
@@ -299,6 +346,9 @@ impl MissingRead<'_> {
         let usage = self.usage(missing);
         let moves = self.filters_earlier(missing, at);
         let mut earlier = format!("Put the filter on {name} before {shown}.");
+        if !self.follows(at) {
+            earlier += " The steps in between then read the results of only those events.";
+        }
         if takes_parameters(self.query, [call]) {
             // A form would have the default in place of the parameter.
             return match usage {
@@ -315,8 +365,7 @@ impl MissingRead<'_> {
         }
         let one_row = single(call) && selector(call).is_none();
         if (one_row || is_named(step, "session"))
-            && let Some(text) =
-                (self.one_step(at, moves)).or_else(|| self.without_row(&shown).filter(|_| !moves))
+            && let Some(text) = (self.one_step(at)).or_else(|| self.without_row(at, &shown))
         {
             return Some(text);
         }
@@ -330,17 +379,23 @@ impl MissingRead<'_> {
             }
             return Some(earlier);
         }
-        if let Use::Each(functions) = &usage
+        // These two join the values of a field into one text.
+        let group = self.group_from(at);
+        let joins = group.is_some_and(|at| {
+            let step = &self.passed[at];
+            is_named(step, "series") || is_named(step, "selfJoin")
+        });
+        let calculates = match &usage {
+            Use::Each(functions) => Some(functions.as_slice()),
+            Use::Total(_) | Use::One { .. } if joins => Some(&[][..]),
+            _ => None,
+        };
+        if let Some(functions) = calculates
             && let Some(text) = self.too_late(at, missing, functions)
         {
             return Some(text);
         }
-        if matches!(usage, Use::One { .. })
-            && missing != "@timestamp"
-            && let Some(group) = self.group_from(at)
-            && list_argument(catalog::function(&self.passed[group].call.as_ref()?.name)?.name)
-                .is_none()
-        {
+        if matches!(usage, Use::One { .. }) && missing != "@timestamp" && group.is_some() {
             let together: Vec<_> = (self.left_out_together(at, missing).into_iter())
                 .filter(|other| {
                     *other == missing
@@ -356,10 +411,16 @@ impl MissingRead<'_> {
             let groups = if one_row { "" } else { " for each group" };
             let mut text = format!("To keep one value of {}{groups}, {form}.", listed(&names));
             if (together.iter()).all(|(_, usage)| *usage == Use::One { number: true }) {
-                text += &format!(
-                    " For a number, sum({0}, as={0}) or max({0}, as={0}) can take the place of selectLast().",
-                    names[0]
-                );
+                let only = &names[0];
+                text += &if names.len() == 1 {
+                    format!(
+                        " For a number, sum({only}, as={only}) or max({only}, as={only}) can take the place of selectLast()."
+                    )
+                } else {
+                    format!(
+                        " For numbers, a sum() or max() of each field, such as sum({only}, as={only}), can take the place of selectLast()."
+                    )
+                };
             }
             let keys: Vec<_> = (together.iter())
                 .map(|(name, _)| (*name, Use::Key))
@@ -374,14 +435,22 @@ impl MissingRead<'_> {
             .filter(|(other, other_usage)| {
                 *other == missing
                     || (*other_usage == Use::Key) == (usage == Use::Key)
-                        && (self.group_from(at).is_none()
+                        && (group.is_none()
                             || matches!(other_usage, Use::Key | Use::Shown | Use::Total(_)))
                         && misplaced_name(call, other, &shown).is_none()
             })
             .collect();
         let (form, note) = self.keeps_through(at, &together)?;
         let names: Vec<_> = together.iter().map(|(name, _)| field(name)).collect();
-        Some(format!("To keep {}, {form}.{note}", listed(&names)))
+        let mut text = format!("To keep {}, {form}.{note}", listed(&names));
+        let rest = self.query.get(self.range.end..)?;
+        let read_later = |(name, usage): &(&str, Use)| {
+            *usage == Use::Shown && *name != "@timestamp" && whole(rest, name).next().is_some()
+        };
+        if form.contains("collect(") && together.iter().any(read_later) {
+            text += " collect() writes all values into one text, so for a calculation in a later step use selectLast(), sum() or max().";
+        }
+        Some(text)
     }
 
     /// `missing` and the other fields of this step that the step at `at` left out.
@@ -403,7 +472,6 @@ impl MissingRead<'_> {
         (at..self.passed.len()).find(|&at| {
             let step = &self.passed[at];
             step.closes
-                && !is_named(step, "select")
                 && !is_named(step, "table")
                 && step
                     .call
@@ -413,7 +481,7 @@ impl MissingRead<'_> {
     }
 
     /// Steps that each return one row, as one list of functions.
-    fn one_step(&self, at: usize, moves: bool) -> Option<String> {
+    fn one_step(&self, at: usize) -> Option<String> {
         let gives_missing = |at: &usize| {
             (self.passed[*at].call.as_ref()).is_some_and(|call| {
                 let outputs = catalog::aggregate_value_outputs(&Value::Call(call.clone()));
@@ -425,9 +493,11 @@ impl MissingRead<'_> {
         };
         let (from, reader) = match (0..at).rev().take_while(gives_missing).last() {
             Some(from) => (from, None),
-            None => (at, Some(self.call.filter(|_| !moves)?)),
+            None => (at, Some(self.call?)),
         };
         let steps = self.passed[from..].iter().filter(|step| step.closes);
+        let mut starts = steps.clone().skip(1).map(|step| step.range.start);
+        let next = starts.next().unwrap_or(self.range.start);
         let calls = steps.map(|step| step.call.as_ref()).chain(reader.map(Some));
         let calls: Vec<&Call> =
             (calls.map(|call| call.filter(|call| single(call)))).collect::<Option<_>>()?;
@@ -454,7 +524,13 @@ impl MissingRead<'_> {
         let form = format!("[{}]", list.join(", "));
         let shows = !takes_parameters(self.query, calls);
         let step = if shows && form.len() <= MAX_FORM && super::ready(&form) {
-            format!("in one step: write {form}.")
+            // A step in between reads the result of the first one.
+            let place = if self.adjacent(from, next) {
+                String::new()
+            } else {
+                format!(" in place of {}", self.shown(from)?)
+            };
+            format!("in one step: write {form}{place}.")
         } else {
             "in one step, and give each result its own name with as=.".into()
         };
@@ -464,8 +540,8 @@ impl MissingRead<'_> {
     }
 
     /// This step groups, and reads nothing of the one row that it gets.
-    fn without_row(&self, shown: &str) -> Option<String> {
-        let reader = catalog::function(&self.call?.name)?;
+    fn without_row(&self, at: usize, shown: &str) -> Option<String> {
+        let reader = catalog::function(&self.call?.name).filter(|_| self.follows(at))?;
         let unread = (self.reads.iter()).all(|name| self.missing.contains(&name.as_str()));
         let start = format!("{} returns only its result. Leave it out", capital(shown));
         match reader.name {
@@ -484,10 +560,12 @@ impl MissingRead<'_> {
         let function = unnamed_result(&functions, |name, input| {
             input == missing && !name.eq_ignore_ascii_case("count")
         })?;
-        if !filter {
-            return self.renamed(at, function, missing);
-        }
         let output = result_name(function)?;
+        let read = self.available.is_some_and(|names| names.contains(&output))
+            && !self.reads.contains(&output);
+        if !filter || !read {
+            return self.renamed(at, function, missing).filter(|_| !filter);
+        }
         Some(format!(
             "{} writes its result to {output}. To test the result, write {output}. To test {} of each event, put the filter before {}.",
             render_within(&Value::Call(function.clone()))?,
@@ -498,18 +576,22 @@ impl MissingRead<'_> {
 
     /// How to read the result of `function`, one of the step at `at`, that this step reads as `name`.
     fn renamed(&self, at: usize, function: &Call, name: &str) -> Option<String> {
-        let output = result_name(function)?;
+        // A step that reads the result as well means something else by the name.
+        let output = result_name(function).filter(|output| !self.reads.contains(output))?;
         let shown = render_within(&Value::Call(function.clone()))?;
-        let result = format!("{shown} writes its result to {output}");
-        let later = self.query.get(self.passed[at].range.end..)?;
-        if whole(later, &output).next().is_some() {
-            return Some(format!("{result}, so write {output}."));
+        if !(self.available).is_some_and(|names| names.contains(&output)) {
+            return Some(lost_result(&shown, &output));
         }
+        let result = format!("{shown} writes its result to {output}");
         let mut named = function.clone();
         named.args.push(Arg {
             name: Some("as".into()),
             value: element(name)?,
         });
+        let later = self.query.get(self.passed[at].range.end..)?;
+        if whole(later, &output).next().is_some() || result_name(&named).as_deref() != Some(name) {
+            return Some(format!("{result}, so write {output}."));
+        }
         Some(format!(
             "{result}. To read it as {}, write {}.",
             field(name),
@@ -518,50 +600,60 @@ impl MissingRead<'_> {
     }
 
     /// Whether the conditions on `missing` read nothing else than fields that the events have in
-    /// front of the step at `at`, and that step lets a filter pass in front of it.
+    /// front of the step at `at`, and the filter can go there.
     fn filters_earlier(&self, missing: &str, at: usize) -> bool {
         let step = &self.passed[at];
-        // The rows of a table() with a limit are chosen before this filter.
-        let chosen = self.passed[at..].iter().any(|step| {
-            is_named(step, "table")
-                && (step.call.as_ref()).is_some_and(|call| {
-                    validate::row_cap(call, Some(u64::MAX)).is_none_or(|limit| limit != u64::MAX)
-                })
-        });
         let mut conditions = (self.conditions.iter())
             .filter(|reads| reads.contains(missing))
             .peekable();
-        !chosen
-            && conditions.peek().is_some()
-            && conditions.all(|reads| {
-                (reads.iter()).all(|name| {
-                    step.keys.contains(name)
-                        || self.missing.contains(&name.as_str())
-                            && left_out(self.passed, name) == Some(at)
-                })
-            })
+        if conditions.peek().is_none() {
+            return false;
+        }
+        // A step that chooses rows would choose others behind the filter.
+        let chooses = (step.call.as_ref()).is_some_and(|call| {
+            if is_named(step, "table") {
+                validate::row_cap(call, Some(u64::MAX)).is_none_or(|limit| limit != u64::MAX)
+            } else {
+                !is_named(step, "select") && selector(call).is_some()
+            }
+        });
+        // Behind a list of fields, the filter can also stay where it is.
+        if chooses || !self.follows(at) && self.group_from(at).is_none() {
+            return false;
+        }
+        let together = self.left_out_together(at, missing);
+        conditions.all(|reads| {
+            (reads.iter()).all(|name| step.keys.contains(name) || together.contains(&name.as_str()))
+        })
     }
 
     /// How to keep `missing` where the step that left it out cannot be shown.
     fn general(&self, missing: &str) -> String {
         let name = field(missing);
-        let kept = match self.usage(missing) {
+        let lists = "To keep it, name it in each earlier select([...]) or table([...])";
+        let groups = "of each earlier groupBy() or bucket()";
+        let added = match self.usage(missing) {
             Use::Key => "it to the keys".into(),
             Use::Shown if missing != "@timestamp" => format!("collect({name}) to the functions"),
             Use::Each(functions) => {
                 return format!(
-                    "To keep it, name it in the earlier select([...]) or table([...]). groupBy() and bucket() do not pass on each value of it, so put {functions} in their functions."
+                    "{lists}. groupBy() and bucket() do not pass on each value of it, so put {} in their functions.",
+                    self.calculation(&functions)
                 );
             }
-            usage => {
-                let value = self.one_value(missing, &usage);
-                let function = value.map_or(format!("collect({name})"), |(value, _)| value);
-                format!("{function} to the functions")
-            }
+            usage => match self.one_value(missing, &usage) {
+                Some((function, Some(time))) => {
+                    return format!(
+                        "{lists}. groupBy() and bucket() do not pass it on, so add {function} to the functions {groups} and use {time} in the steps after it."
+                    );
+                }
+                value => {
+                    let function = value.map_or(format!("collect({name})"), |(value, _)| value);
+                    format!("{function} to the functions")
+                }
+            },
         };
-        format!(
-            "To keep it, name it in the earlier select([...]) or table([...]), or add {kept} of groupBy() or bucket(). A further key changes the groups."
-        )
+        format!("{lists}, and add {added} {groups}. A further key changes the groups.")
     }
 
     /// The function that gives one value of the field in each group, and the new name of a time.
@@ -590,11 +682,13 @@ impl MissingRead<'_> {
     /// fields out, with a note about them.
     fn keeps_through(&self, at: usize, names: &[(&str, Use)]) -> Option<(String, &'static str)> {
         let mut steps = (at..self.passed.len()).filter(|&at| self.passed[at].closes);
-        let (mut form, note) = self.keeps(steps.next()?, names)?;
+        let first = steps.next()?;
+        let (mut form, note) = self.keeps(first, names)?;
         if let Some(later) = steps.next() {
             let second = self.keeps(later, names)?.0;
             // The rows of a group have no last event any more.
             let last = (names.iter()).any(|(_, usage)| matches!(usage, Use::One { .. }))
+                && self.group_from(first) == Some(first)
                 && self.group_from(later).is_some();
             if last
                 || steps.next().is_some()
@@ -630,13 +724,17 @@ impl MissingRead<'_> {
         if let Some(argument) = list_argument(name) {
             return in_list(argument, args.get(argument).copied(), &shown);
         }
-        if let Some((selector, argument)) = selector(call) {
+        // collect() writes one text, which is no key for a second grouping.
+        let keys = names.iter().all(|(_, usage)| *usage == Use::Key);
+        // The other functions beside a selector read more than its one event.
+        if let Some((selector, argument)) =
+            selector(call).filter(|_| !keys || functions(call).len() == 1)
+        {
             let resolved = catalog::resolve(selector)?;
             let shown = format!("{}()", resolved.function.name);
             return in_list(argument, resolved.arguments.get(argument).copied(), &shown);
         }
-        // collect() writes one text, which is no key for a second grouping.
-        let keys = names.iter().all(|(_, usage)| *usage == Use::Key);
+        let follows = self.follows(at);
         if keys && let Some(argument) = key_argument(name) {
             let old = (args.get(argument).copied()).filter(|_| !by_event_time(call));
             let mut list = format!("field={}", extended(old.unwrap_or(&none), &fields)?);
@@ -649,7 +747,12 @@ impl MissingRead<'_> {
             } else {
                 format!("write {list} in {shown}")
             };
-            return Some((form, " A further key changes the groups."));
+            let note = if follows {
+                " A further key changes the groups."
+            } else {
+                " A further key changes the groups, also for the steps in between."
+            };
+            return Some((form, note));
         }
         let one_row = validate::single_aggregate(&Value::Call(call.clone()));
         if keys && !one_row {
@@ -694,10 +797,14 @@ impl MissingRead<'_> {
                 Some((format!("{form}{read}"), note))
             }
             "top" | "timeChart" => {
-                let other = if name == "top" { "groupBy" } else { "bucket" };
+                // The limit of groupBy() does not choose the largest groups.
+                let (other, order) = match name {
+                    "top" => ("groupBy", ", and sort() after it,"),
+                    _ => ("bucket", ""),
+                };
                 Some((
                     format!(
-                        "use {other}() with {} among its functions in place of {shown}{read}",
+                        "use {other}() with {} among its functions{order} in place of {shown}{read}",
                         listed(&added)
                     ),
                     "",
@@ -712,7 +819,7 @@ impl MissingRead<'_> {
                 let mut reads = BTreeSet::new();
                 assess::call_filter_fields(call, &mut reads);
                 let read_again = fields.iter().any(|name| reads.contains(*name));
-                let form = if calculates || read_again {
+                let form = if calculates || read_again || !follows && !keys {
                     function_form(call, &added, &shown).filter(|_| !keys)?
                 } else {
                     let keys: Vec<_> = (fields.iter())
@@ -723,19 +830,24 @@ impl MissingRead<'_> {
                         Value::Array(keys).render()
                     )
                 };
-                (form.len() <= MAX_FORM + 40).then(|| (format!("{form}{read}"), ""))
+                let note = if keys && !follows {
+                    " The steps in between then work on each group."
+                } else {
+                    ""
+                };
+                (form.len() <= MAX_FORM + 40).then(|| (format!("{form}{read}"), note))
             }
             _ => None,
         }
     }
 
-    /// This step needs each value of `size`, and no result of an earlier aggregate stands for them.
-    fn too_late(&self, at: usize, name: &str, functions: &str) -> Option<String> {
+    /// This step needs each value of a field, and no result of an earlier aggregate stands for them.
+    fn too_late(&self, at: usize, name: &str, calculation: &[Value]) -> Option<String> {
         let group = self.group_from(at)?;
-        let earlier = catalog::function(&self.passed[group].call.as_ref()?.name)?.name;
+        let call = self.passed[group].call.as_ref()?;
         let shown = self.shown(group)?;
         let mut text = String::new();
-        if group != at {
+        if group != at && !calculation.is_empty() {
             // A list in front of the aggregate has to pass the field on as well.
             let (form, _) = self.keeps(at, &[(name, Use::Shown)])?;
             text = format!("{}. ", capital(&form));
@@ -745,21 +857,43 @@ impl MissingRead<'_> {
             capital(&shown),
             field(name)
         );
-        if functions.len() > MAX_FORM {
+        if calculation.is_empty() {
             return Some(text);
         }
+        let results = |functions: &[Value]| -> BTreeSet<String> {
+            (functions
+                .iter()
+                .filter_map(catalog::aggregate_value_outputs))
+            .flat_map(|(outputs, _)| outputs)
+            .collect()
+        };
+        let own = results(&functions(call));
+        let earlier = catalog::function(&call.name)?.name;
         if matches!(earlier, "groupBy" | "bucket" | "timeChart" | "session") {
-            text += &format!(" For a result in each group, put {functions} in its functions.");
+            let named = if own.is_disjoint(&results(calculation)) {
+                ""
+            } else {
+                " under a name of its own"
+            };
+            text += &format!(
+                " For a result in each group, put {} in its functions{named}.",
+                self.calculation(calculation)
+            );
         }
-        Some(format!(
-            "{text} To calculate {functions} from all events, leave {shown} out."
-        ))
+        // Another function of this step can work on the groups.
+        let missing = self.missing.iter().map(|name| (*name).to_owned());
+        let missing = missing.collect();
+        let events = |call| functions(call).iter().all(|own| reads_any(own, &missing));
+        if self.follows(group) && own.is_disjoint(self.reads) && self.call.is_some_and(events) {
+            text += &format!(" For a result over all events, leave {shown} out.");
+        }
+        Some(text)
     }
 
     /// `bucket()` followed by a step that wants the events with a rounded time.
     fn rounded_time(&self, at: usize, missing: &str) -> Option<String> {
         let step = &self.passed[at];
-        let call = (step.call.as_ref()).filter(|_| is_named(step, "bucket"))?;
+        let call = (step.call.as_ref()).filter(|_| is_named(step, "bucket") && self.follows(at))?;
         let mut times: Vec<_> = (self.reads.iter().map(String::as_str))
             .filter(|name| is_bucket_time(call, name))
             .collect();
@@ -776,10 +910,6 @@ impl MissingRead<'_> {
             .into_iter()
             .filter(|name| name != "@timestamp" && !is_bucket_time(call, name))
             .collect();
-        let between = self.query.get(step.range.end..self.range.start)?;
-        if (results.iter()).any(|name| whole(between, name).next().is_some()) {
-            return None;
-        }
         let functions = self.on_events(call, &results)?;
         let own = output_name(call);
         let rest = self.query.get(self.range.end..)?;
@@ -796,7 +926,6 @@ impl MissingRead<'_> {
         };
         let reader = self.query.get(self.range.clone())?.trim();
         if functions.is_none()
-            && between.trim() == "|"
             && reader.len() <= MAX_FORM
             && let [time] = times[..]
             && (!later || time == name)
@@ -830,7 +959,9 @@ impl MissingRead<'_> {
         if results.is_disjoint(self.reads) {
             return Some(None);
         }
-        if results.iter().any(|name| self.groups_by(name)) {
+        if results.iter().any(|name| self.groups_by(name))
+            || takes_parameters(self.query, self.call)
+        {
             return None;
         }
         let own = match functions_value(bucket) {
@@ -864,13 +995,16 @@ impl MissingRead<'_> {
                 ("sum", "sum") | ("min", "min") | ("max", "max") => {}
                 _ => return None,
             }
+            // Another function can write the name that the changed one has on its own.
             let output = match output_name(outer) {
                 Some(name) => Some(name.to_owned()),
-                None => result_name(outer).filter(|name| whole(rest, name).next().is_some()),
+                None => result_name(outer).filter(|name| {
+                    functions.items().len() > 1 || whole(rest, name).next().is_some()
+                }),
             };
             let mut call = inner;
             call.args.retain(|arg| arg.name.as_deref() != Some("as"));
-            if let Some(name) = output {
+            if let Some(name) = output.filter(|name| result_name(&call).as_ref() != Some(name)) {
                 call.args.push(Arg {
                     name: Some("as".into()),
                     value: element(&name)?,
@@ -896,7 +1030,8 @@ impl MissingRead<'_> {
         let zone = (catalog::resolve(bucket)?.arguments.get("timezone").copied())
             .map(|zone| format!(", timezone={}", zone.render()));
         let (usual, format) = match millis {
-            3_600_000 if !number => ("hour", Some("%F %H:00")),
+            // In a time zone, one hour can have the same text as the next.
+            3_600_000 if !number && zone.is_none() => ("hour", Some("%F %H:00")),
             86_400_000 if !number => ("day", Some("%F")),
             // From six hours on, the groups begin at hours of the time zone.
             21_600_000.. if zone.is_some() => return None,
@@ -1019,9 +1154,7 @@ fn function_use(function: &Value, name: &str) -> Option<Use> {
         own @ ("sum" | "min" | "max") if takes("field") => Use::Total(own),
         "top" if takes("sum") => Use::Total("sum"),
         "top" if takes("max") => Use::Total("max"),
-        "avg" | "count" | "percentile" | "range" | "stdDev" if takes("field") => {
-            Use::Each(String::new())
-        }
+        "avg" | "count" | "percentile" | "range" | "stdDev" if takes("field") => Use::Each(vec![]),
         "select" | "table" | "collect" | "selectLast" if takes("fields") && !takes("sortby") => {
             Use::Shown
         }
@@ -1078,6 +1211,10 @@ fn unnamed_result(functions: &[Value], passes: impl Fn(&str, &str) -> bool) -> O
         .then_some(call)
     });
     found.next().filter(|_| found.next().is_none())
+}
+
+fn lost_result(shown: &str, output: &str) -> String {
+    format!("{shown} writes its result to {output}, but a later step leaves it out or renames it.")
 }
 
 /// The name that a function gives its one result.

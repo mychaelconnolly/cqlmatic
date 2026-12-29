@@ -184,21 +184,32 @@ fn borrowed_where_reads_every_line_of_the_filter() {
 
 #[test]
 fn borrowed_where_names_the_field_reading_only_where_a_step_can_take_it() {
-    let step = "For a field of that name, write test(user == bob) as a step of its own.";
-    for (condition, separate) in [
-        ("status=403 and user=bob", true),
-        ("user=bob and host=web1", true),
-        ("user=bob or host=web1", false),
-        ("status=403 and (user=bob or host=web1)", false),
+    for (condition, expected) in [
+        (
+            "status=403 and user=bob",
+            "This compares with the text bob. For a field of that name, write test(user == bob) as a step of its own.",
+        ),
+        (
+            "user=bob and host=web1",
+            "This compares with the texts bob and web1. For fields of those names, write test(user == bob) | test(host == web1) as steps of their own.",
+        ),
+        (
+            "user=bob or host=web1",
+            "This compares with the texts bob and web1.",
+        ),
+        (
+            "status=403 and (user=bob or host=web1)",
+            "This compares with the texts bob and web1.",
+        ),
     ] {
-        let query = format!("#type=sample | where {condition}");
-        let message = check(&query)
-            .diagnostics
-            .into_iter()
-            .map(|d| d.message)
-            .find(|m| m.contains("This compares with the text bob."))
-            .unwrap_or_else(|| panic!("{query}"));
-        assert_eq!(message.contains(step), separate, "{query}: {message}");
+        let result = check(&format!("#type=sample | where {condition}"));
+        assert!(
+            result.diagnostics.iter().any(|d| d
+                .message
+                .contains(&format!("{expected} To search for the words"))),
+            "{condition}: {:?}",
+            result.diagnostics
+        );
     }
 }
 

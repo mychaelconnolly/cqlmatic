@@ -13361,7 +13361,7 @@ pub(crate) fn removed_field(field: &str, one_field: bool) -> String {
     let Some(name) = field.strip_suffix("[]").filter(|_| one_field) else {
         if field.contains("[]") {
             return format!(
-                "{shown} is not available here; an earlier step removed it. No list of fields keeps a whole array, so put this step before that one."
+                "{shown} is not available here; an earlier step removed it. No list of fields keeps a whole array, so read it before that step."
             );
         }
         return format!(

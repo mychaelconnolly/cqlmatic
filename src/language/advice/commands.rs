@@ -159,23 +159,41 @@ fn field_comparison(bare: &parser::BareComparison) -> String {
     )
 }
 
-/// What the first step of `form` compares with, where that is a word that can also be a field.
+/// The words on the right side of the comparisons in `form`, where each of them can also be a field.
 fn compared_word(form: &str) -> Option<String> {
     let pipeline = parser::read_query(form)?;
     let compared = parser::bare_comparisons(&pipeline, form);
-    let (node, bare) = compared.first()?;
     let terms = match pipeline.steps.first()? {
         // Every term of an `and` can move into a step of its own, a term of an `or` cannot.
         Step::Filter(Filter::And(terms)) => terms.as_slice(),
         Step::Filter(term) => std::slice::from_ref(term),
         _ => &[],
     };
-    let mut note = format!(" This compares with the text {}.", bare.word);
-    if terms.iter().any(|term| std::ptr::eq(term, *node)) {
-        note.push_str(&format!(
-            " For a field of that name, write {} as a step of its own.",
-            field_comparison(bare)
-        ));
+    let tests: Vec<_> = (compared.iter())
+        .filter(|(node, _)| terms.iter().any(|term| std::ptr::eq(term, *node)))
+        .map(|(_, bare)| field_comparison(bare))
+        .collect();
+    let mut words: Vec<_> = compared
+        .iter()
+        .map(|(_, bare)| bare.word.to_string())
+        .collect();
+    words.sort();
+    words.dedup();
+    let (text, name) = match words.as_slice() {
+        [] => return None,
+        [_] => ("the text", "a field of that name"),
+        _ => ("the texts", "fields of those names"),
+    };
+    let mut note = format!(
+        " This compares with {text} {}.",
+        super::missing_fields::listed(&words)
+    );
+    if tests.len() == compared.len() {
+        let step = match tests.len() {
+            1 => "a step of its own",
+            _ => "steps of their own",
+        };
+        note += &format!(" For {name}, write {} as {step}.", tests.join(" | "));
     }
     Some(note)
 }
