@@ -2818,3 +2818,143 @@ fn direct_merge_resolves_array_shape_contradictions_conservatively_with_notices(
         "{notices:?}"
     );
 }
+
+/// Two windows end together. A search that saw nothing over one of them does not hide what the
+/// search over the other one saw, whichever came first.
+#[test]
+fn a_zero_does_not_hide_what_a_search_with_the_same_end_saw() {
+    let (day, quarter) = ("2026-01-02T00:00:00Z", "2026-01-02T23:45:00Z");
+    let measured = |start: &str, retrieved: &str, observed| {
+        let (id, end) = ("env:repo:events", "2026-01-03T00:00:00Z");
+        dated_source_pack(
+            id, "events", start, end, retrieved, retrieved, observed, true,
+        )
+    };
+    for (zero, seen) in [(quarter, day), (day, quarter)] {
+        for zero_first in [true, false] {
+            let (earlier, later) = ("2026-01-03T01:00:00Z", "2026-01-04T00:00:00Z");
+            let dates = if zero_first {
+                (earlier, later)
+            } else {
+                (later, earlier)
+            };
+            let (zero, seen) = (
+                measured(zero, dates.0, false),
+                measured(seen, dates.1, true),
+            );
+            let (old, new) = if zero_first {
+                (&zero, &seen)
+            } else {
+                (&seen, &zero)
+            };
+            let (merged, notices) = environment::merge_with_notices(old, new).unwrap();
+            let import = |one, other| {
+                let import = environment::import_update(one, other, &BTreeSet::new()).unwrap();
+                (import.not_applied.len(), import.pack)
+            };
+            let (applied, kept) = (import(&zero, &seen), import(&seen, &zero));
+            assert_eq!((applied.0, kept.0), (0, 2));
+            for map in [&merged, &applied.1, &kept.1] {
+                let (source, field) = (&map.data.sources[0], &map.data.fields[0]);
+                assert_eq!(source["evidence"], seen.data.sources[0]["evidence"]);
+                assert_eq!(field["coverage"]["observed"], true);
+                let window = &seen.data.fields[0]["observation_window"];
+                assert_eq!(field["observation_window"], *window);
+            }
+            let codes: Vec<_> = notices.iter().map(|notice| &*notice.code).collect();
+            if zero_first {
+                assert!(codes.is_empty(), "{notices:?}");
+                continue;
+            }
+            let expected = [
+                "SOURCE_MEASUREMENT_NOT_APPLIED",
+                "FIELD_MEASUREMENT_NOT_APPLIED",
+            ];
+            assert_eq!(codes, expected);
+            for notice in notices {
+                let reason = "the map holds a positive result over a window with the same end";
+                assert!(notice.message.contains(reason), "{}", notice.message);
+            }
+        }
+    }
+}
+
+/// A snapshot of an earlier release has to come out again byte for byte. That release kept the empty
+/// list of a field next to a count that saw the field.
+#[test]
+fn a_rebuilt_snapshot_keeps_an_empty_list_of_values() {
+    let end = "2026-01-03T00:00:00Z";
+    let measured = |start: &str, retrieved: &str, observed| {
+        let id = "env:repo:events";
+        let mut pack =
+            dated_source_pack(id, "events", start, end, retrieved, retrieved, true, true);
+        pack.data.sources[0]["evidence"]
+            .as_object_mut()
+            .unwrap()
+            .remove("measured_fields");
+        pack.data.fields[0]["coverage"]["observed"] = json!(observed);
+        pack
+    };
+    let mut zero = measured("2026-01-02T00:00:00Z", "2026-01-03T01:00:00Z", false);
+    let list = json!([{"field":"key","values":[],"truncated":false,"values_only":true}]);
+    zero.data.sources[0]["relationship"] = json!({"record_kinds":list});
+    let mut seen = measured("2026-01-02T23:45:00Z", "2026-01-04T00:00:00Z", true);
+    for pack in [&mut zero, &mut seen] {
+        pack.content_digest = pack.digest().unwrap();
+        pack.validate().unwrap();
+    }
+    let lists = |pack: &Pack| pack.data.sources[0]["relationship"]["record_kinds"].clone();
+    let rebuilt = environment::merge_historical(&zero, &seen).unwrap();
+    assert_eq!(rebuilt.data.fields[0]["coverage"]["observed"], true);
+    assert_eq!(lists(&rebuilt), list);
+    let (merged, _) = environment::merge_with_notices(&zero, &seen).unwrap();
+    assert_eq!(lists(&merged), Value::Null);
+}
+
+/// A source with events and one field. A search that did not see the field lists no values for it.
+fn counted_field(start: &str, retrieved: &str, observed: bool) -> Pack {
+    let (id, end) = ("env:repo:events", "2026-01-03T00:00:00Z");
+    let mut pack = dated_source_pack(id, "events", start, end, retrieved, retrieved, true, true);
+    pack.data.fields[0]["coverage"]["observed"] = json!(observed);
+    if !observed {
+        let list = json!({"field":"key","values":[],"truncated":false,"values_only":true});
+        pack.data.sources[0]["relationship"] = json!({"record_kinds":[list]});
+    }
+    pack.content_digest = pack.digest().unwrap();
+    pack.validate().unwrap();
+    pack
+}
+
+/// The empty list of a field goes with its zero, also when the source has no other list and the
+/// import leaves the count of the source as it is.
+#[test]
+fn an_import_takes_the_only_empty_list_away() {
+    let (day, quarter) = ("2026-01-02T00:00:00Z", "2026-01-02T23:45:00Z");
+    for (zero, seen) in [(quarter, day), (day, quarter)] {
+        let zero = counted_field(zero, "2026-01-03T01:00:00Z", false);
+        let seen = counted_field(seen, "2026-01-04T00:00:00Z", true);
+        let map = environment::import_update(&zero, &seen, &BTreeSet::new()).unwrap();
+        assert_eq!(map.pack.data.fields[0]["coverage"]["observed"], true);
+        let lists = &map.pack.data.sources[0]["relationship"]["record_kinds"];
+        assert!(lists.as_array().is_none_or(Vec::is_empty), "{lists}");
+    }
+}
+
+/// Over one and the same window the later search counts. Where it did not see the field, its empty
+/// list stays with its zero.
+#[test]
+fn a_later_zero_over_the_same_window_keeps_its_empty_list() {
+    let day = "2026-01-02T00:00:00Z";
+    let seen = counted_field(day, "2026-01-03T01:00:00Z", true);
+    let zero = counted_field(day, "2026-01-04T00:00:00Z", false);
+    let import = |one, other| {
+        let import = environment::import_update(one, other, &BTreeSet::new());
+        import.unwrap().pack
+    };
+    let (merged, _) = environment::merge_with_notices(&seen, &zero).unwrap();
+    for map in [merged, import(&seen, &zero), import(&zero, &seen)] {
+        assert_eq!(map.data.fields[0]["coverage"]["observed"], false);
+        let lists = |pack: &Pack| pack.data.sources[0]["relationship"]["record_kinds"].clone();
+        assert_eq!(lists(&map), lists(&zero));
+    }
+}
