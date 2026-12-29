@@ -3165,7 +3165,7 @@ pub fn import_update(
             if !datasets.is_empty() {
                 newest["relationship"]["datasets"] = serde_json::json!(datasets);
             }
-            if !record_kinds.is_empty() {
+            if !record_kinds.is_empty() || !newest["relationship"]["record_kinds"].is_null() {
                 newest["relationship"]["record_kinds"] = serde_json::json!(record_kinds);
             }
             joined.insert(target);

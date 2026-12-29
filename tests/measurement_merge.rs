@@ -2910,3 +2910,31 @@ fn a_rebuilt_snapshot_keeps_an_empty_list_of_values() {
     let (merged, _) = environment::merge_with_notices(&zero, &seen).unwrap();
     assert_eq!(lists(&merged), Value::Null);
 }
+
+/// The empty list of a field goes with its zero, also when the source has no other list and the
+/// import leaves the count of the source as it is.
+#[test]
+fn an_import_takes_the_only_empty_list_away() {
+    let (day, quarter) = ("2026-01-02T00:00:00Z", "2026-01-02T23:45:00Z");
+    let measured = |start: &str, retrieved: &str, observed: bool| {
+        let (id, end) = ("env:repo:events", "2026-01-03T00:00:00Z");
+        let mut pack =
+            dated_source_pack(id, "events", start, end, retrieved, retrieved, true, true);
+        pack.data.fields[0]["coverage"]["observed"] = json!(observed);
+        if !observed {
+            let list = json!({"field":"key","values":[],"truncated":false,"values_only":true});
+            pack.data.sources[0]["relationship"] = json!({"record_kinds":[list]});
+        }
+        pack.content_digest = pack.digest().unwrap();
+        pack.validate().unwrap();
+        pack
+    };
+    for (zero, seen) in [(quarter, day), (day, quarter)] {
+        let zero = measured(zero, "2026-01-03T01:00:00Z", false);
+        let seen = measured(seen, "2026-01-04T00:00:00Z", true);
+        let map = environment::import_update(&zero, &seen, &BTreeSet::new()).unwrap();
+        assert_eq!(map.pack.data.fields[0]["coverage"]["observed"], true);
+        let lists = &map.pack.data.sources[0]["relationship"]["record_kinds"];
+        assert!(lists.as_array().is_none_or(Vec::is_empty), "{lists}");
+    }
+}
