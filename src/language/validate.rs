@@ -4449,7 +4449,7 @@ impl Checker<'_> {
                     }
                     let array_result = resolved.function.name == "splitString"
                         && !resolved.arguments.contains_key("index");
-                    if (!(condition && regex) && (retaining_filter || extracting_regex)) || array_result {
+                    if array_result || (retaining_filter || extracting_regex) && !(condition && regex) {
                         let message = self.no_calculation_value(c, &resolved, condition);
                         self.unsupported("CQL_UNSUPPORTED_SCALAR_EFFECT", message, Some(c), false);
                     }
@@ -4767,15 +4767,19 @@ impl Checker<'_> {
                 .map(|prefix| format!("{prefix}[0]")),
             "join" | "match" => catalog::imported_fields(name, args, None)
                 .and_then(|fields| fields.into_iter().find(|name| name != "*")),
-            _ => args
-                .get("as")
-                .and_then(|value| catalog::static_field_name(value))
-                .map(str::to_owned)
+            _ => resolved
+                .function
+                .default_output(args)
                 .or_else(|| {
                     catalog::output_writes(call)?
                         .fields
                         .into_iter()
                         .find(|name| !name.starts_with("@error"))
+                })
+                .or_else(|| {
+                    args.get("as")
+                        .and_then(|value| catalog::static_field_name(value))
+                        .map(str::to_owned)
                 }),
         };
         let consequence = if condition {

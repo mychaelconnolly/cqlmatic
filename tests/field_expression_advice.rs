@@ -850,6 +850,12 @@ fn calls_without_a_calculation_value_point_to_a_separate_step() {
             "stamp",
         ),
         (
+            r#"out := asn(field=address, as=network) + 1"#,
+            "CQL_UNSUPPORTED_SCALAR_FUNCTION",
+            "asn()",
+            "network.asn",
+        ),
+        (
             r#"test(regex("(?<initial>[A-Z])", field=label) > 1)"#,
             "CQL_UNSUPPORTED_SCALAR_EFFECT",
             "regex()",
