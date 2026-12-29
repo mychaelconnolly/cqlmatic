@@ -1416,7 +1416,7 @@ fn star_in_a_field_name_argument_is_not_an_all_fields_selector() {
 }
 
 #[test]
-fn a_list_returns_every_combination_of_rows() {
+fn a_list_with_two_multirow_functions_warns() {
     for query in [
         "[top(route), top(dock)]",
         "groupBy(route, function=[top(dock), top(tide, limit=3)], limit=max)",
@@ -2091,5 +2091,68 @@ fn equal_constant_outputs_do_not_collide() {
         r#"[{count(as=rows) | label := "west"}, {sum(size, as=total) | label := "east"}]"#,
         "CQL_ALIAS_COLLISION",
         Outcome::NeedsFix,
+    );
+}
+
+#[test]
+fn paired_row_advice_distinguishes_shared_and_disjoint_outputs() {
+    for (query, text) in [
+        (
+            "[head(4), tail(5)]",
+            "different values in shared event fields",
+        ),
+        (
+            "[sort(color, limit=4), sort(zone, limit=5)]",
+            "different values in shared event fields",
+        ),
+        (
+            "[sort(depth, limit=4), table([depth], limit=5)]",
+            "different values for 'depth'",
+        ),
+        (
+            "[groupBy(color, function=count(as=n)), groupBy(color, function=max(depth, as=m))]",
+            "different values for 'color'",
+        ),
+        (
+            "[top(color, as=colors), top(zone, as=zones)]",
+            "every combination of their rows",
+        ),
+        (
+            "[groupBy(color), groupBy(zone, function=count(as=zones))]",
+            "every combination of their rows",
+        ),
+        (
+            "[groupBy(color), groupBy(zone)]",
+            "every combination of their rows",
+        ),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        let finding = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_PAIRED_ROWS")
+            .unwrap();
+        assert!(finding.message.contains(text), "{query}: {finding:?}");
+        if text.starts_with("different") {
+            assert!(
+                finding.message.contains("those rows are lost"),
+                "{query}: {finding:?}"
+            );
+            assert!(
+                !finding.message.contains("every combination"),
+                "{query}: {finding:?}"
+            );
+        }
+    }
+
+    let result = check("[count(as=total), top(color)]");
+    assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+    assert!(
+        !result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_PAIRED_ROWS"),
+        "{result:?}"
     );
 }

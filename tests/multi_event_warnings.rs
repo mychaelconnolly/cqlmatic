@@ -770,3 +770,69 @@ fn join_field_defaults_and_literal_field_reads_track_their_own_inputs() {
         );
     }
 }
+
+#[test]
+fn process_identity_on_the_lookup_side_makes_default_multiplicity_advisory() {
+    for (left, right, key, expected) in [
+        ("ProcessGuid", "ProcessGuid", "", Severity::Info),
+        ("event_id", "TargetProcessId", "explicit", Severity::Info),
+        ("event_id", "source.pRoCeSsGuId", "explicit", Severity::Info),
+        (
+            "event_id",
+            "endpoint.PROCESS.ENTITY_ID",
+            "explicit",
+            Severity::Info,
+        ),
+        ("ProcessGuid", "client_id", "explicit", Severity::Warning),
+        (
+            "ParentProcessGuid",
+            "ParentProcessGuid",
+            "",
+            Severity::Warning,
+        ),
+        (
+            "event_id",
+            "process.parent.entity_id",
+            "explicit",
+            Severity::Warning,
+        ),
+    ] {
+        let (join_key, match_column) = if key == "explicit" {
+            (
+                format!(", key=[{right}, host]"),
+                format!(", column=[{right}, host]"),
+            )
+        } else {
+            (String::new(), String::new())
+        };
+        for (query, code, cap) in [
+            (
+                format!(
+                    "kind=start | join({{kind=end | ended := @timestamp}}, field=[{left}, host]{join_key}, include=[ended]) | elapsed := ended - @timestamp | elapsed > 100"
+                ),
+                "CQL_JOIN_MAX",
+                "max=N",
+            ),
+            (
+                format!(
+                    "defineTable(name=ended_events, query={{kind=end | ended := @timestamp}}, include=[{right}, host, ended]) | kind=start | match(table=ended_events, field=[{left}, host]{match_column}, include=[ended], strict=true) | ended > 100"
+                ),
+                "CQL_MATCH_NROWS",
+                "nrows=N",
+            ),
+        ] {
+            let result = ready(&query);
+            let messages = messages_with_severity(&result, code, expected.clone());
+            assert_eq!(messages.len(), 1, "{query}: {result:?}");
+            if expected == Severity::Info {
+                assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+                assert!(
+                    messages[0].contains("start or end event") && messages[0].contains(cap),
+                    "{query}: {messages:?}"
+                );
+            } else {
+                assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+            }
+        }
+    }
+}

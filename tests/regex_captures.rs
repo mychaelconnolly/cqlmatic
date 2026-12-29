@@ -1171,6 +1171,6 @@ fn an_accept_comment_cannot_override_negated_capture_errors() {
     );
     assert_eq!(result.outcome, Outcome::Invalid, "{result:?}");
     let codes = codes(&result);
-    assert!(codes.contains(&"CQL_INVALID_ACCEPT"), "{codes:?}");
+    assert!(codes.contains(&"CQL_UNUSED_ACCEPT"), "{codes:?}");
     assert!(codes.contains(&"CQL_NEGATED_CAPTURE"), "{codes:?}");
 }

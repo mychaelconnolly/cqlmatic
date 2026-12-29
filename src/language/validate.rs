@@ -2284,7 +2284,12 @@ impl Checker<'_> {
                     );
                     if fallback.is_none()
                         && !merged.unknown_rows
-                        && !branches.iter().any(retains_every_row)
+                        && !branches.iter().any(|branch| {
+                            matches!(
+                                branch.steps.first(),
+                                Some(Step::Filter(Filter::Text(Pattern::Any)))
+                            ) || retains_every_row(branch)
+                        })
                         && branches.iter().any(sets_fields)
                         && !(self.nesting == 1
                             && own_stages
@@ -2398,7 +2403,7 @@ impl Checker<'_> {
                         },
                     );
                     if !merged.unknown_rows
-                        && !(arms.iter()).any(|arm| catch_all_arm(arm) && retains_every_row(&arm.1))
+                        && !arms.iter().any(catch_all_arm)
                         && arms.iter().any(|(_, p)| sets_fields(p))
                     {
                         self.emit("CQL_CASE_NO_DEFAULT", "match block has no catch-all (*) arm and drops events that match no arm. Add a '*' arm if unmatched events should be kept.", None, true);
@@ -2491,14 +2496,14 @@ impl Checker<'_> {
                         && projected
                             .as_ref()
                             .is_none_or(|fields| fields.contains("@timestamp"));
-                    if matches!(spec.name, "head" | "tail")
-                        && let Some((order, producer)) = order_ignored_by_row_cap(
-                            &p.steps,
-                            index,
-                            c,
-                            spec.name,
-                            has_original_time,
-                        )
+                    let row_cap_order = if matches!(spec.name, "head" | "tail") {
+                        order_ignored_by_row_cap(&p.steps, index, c, spec.name, has_original_time)
+                    } else {
+                        None
+                    };
+                    let tail_lacks_time = spec.name == "tail" && self.known_absent("@timestamp");
+                    if let Some((order, producer)) = row_cap_order
+                        && !tail_lacks_time
                     {
                         let mut message = format!(
                             "{} after {producer} does not keep its order and can return rows from the other end.",
@@ -2584,39 +2589,51 @@ impl Checker<'_> {
                                 }
                             },
                         );
-                        let call = self
-                            .ordering_advice(&p.steps[order..index], c, "table")
-                            .unwrap_or_else(|| {
-                                format!("table([...], sortby=FIELD, order=ORDER, limit={limit})")
-                            });
-                        let after_top = if producer == "top" { " after top" } else { "" };
-                        let advice = format!(
-                            " Use {call}{after_top} to set its order, or set the intended limit in {producer} and use select([...])."
-                        );
-                        if !row_cap_covers(&p.steps[..index], c, "table") {
-                            self.emit("CQL_SORT_HEAD", format!("table after {producer} does not keep its order and can return rows from the other end.{advice}"), Some(c), true);
-                        } else if producer == "sort"
-                            && !state.aggregated
-                            && !replaced
-                            && !removed.contains("@timestamp")
-                            && projected
-                                .as_ref()
-                                .is_none_or(|fields| fields.contains("@timestamp"))
-                            && p.steps[..order].iter().all(|step| {
-                                passes_rows_through(step)
-                                    || is_call(
-                                        step,
-                                        &["head", "tail", "sort", "table", "setTimeInterval"],
-                                    )
-                            })
+                        if producer == "sort"
+                            && p.steps[order + 1..index].iter().any(sequence_calculation)
                         {
                             self.info(
                                 "CQL_SORT_HEAD",
-                                format!(
-                                    "table keeps these rows and orders them by @timestamp.{advice}"
-                                ),
+                                format!("table can change the row order and cap the sequence result. Use table([...], sortby=FIELD, order=ORDER, limit={limit}) to set the table's order and row limit."),
                                 Some(c),
                             );
+                        } else {
+                            let call = self
+                                .ordering_advice(&p.steps[order..index], c, "table")
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "table([...], sortby=FIELD, order=ORDER, limit={limit})"
+                                    )
+                                });
+                            let after_top = if producer == "top" { " after top" } else { "" };
+                            let advice = format!(
+                                " Use {call}{after_top} to set its order, or set the intended limit in {producer} and use select([...])."
+                            );
+                            if !row_cap_covers(&p.steps[..index], c, "table") {
+                                self.emit("CQL_SORT_HEAD", format!("table after {producer} does not keep its order and can return rows from the other end.{advice}"), Some(c), true);
+                            } else if producer == "sort"
+                                && !state.aggregated
+                                && !replaced
+                                && !removed.contains("@timestamp")
+                                && projected
+                                    .as_ref()
+                                    .is_none_or(|fields| fields.contains("@timestamp"))
+                                && p.steps[..order].iter().all(|step| {
+                                    passes_rows_through(step)
+                                        || is_call(
+                                            step,
+                                            &["head", "tail", "sort", "table", "setTimeInterval"],
+                                        )
+                                })
+                            {
+                                self.info(
+                                    "CQL_SORT_HEAD",
+                                    format!(
+                                        "table keeps these rows and orders them by @timestamp.{advice}"
+                                    ),
+                                    Some(c),
+                                );
+                            }
                         }
                     }
                     if own_stages
@@ -2657,7 +2674,14 @@ impl Checker<'_> {
                         {
                             if !upstream.known {
                                 self.info("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit keeps at most 200 rows; CQLmatic cannot tell whether the earlier stages return more. Set limit=max (or an explicit limit) if they can."), Some(c));
-                            } else if later.iter().all(display_only) {
+                            } else if later.iter().all(|step| {
+                                display_only(step)
+                                    || name == "table"
+                                        && matches!(step.semantic().as_ref(), Step::Call(call)
+                                            if call.name.eq_ignore_ascii_case("rdns")
+                                                && row_cap(call, default_row_cap("rdns"))
+                                                    .is_some_and(|limit| limit >= cap))
+                            }) {
                                 self.info("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit returns at most 200 rows. Set limit=max (or an explicit limit) if more than 200 rows may be needed."), Some(c));
                             } else {
                                 self.emit("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit keeps at most 200 rows, so later stages only see the first 200. Set limit=max (or an explicit limit), or move aggregation before {name}()."), Some(c), true);
@@ -2722,6 +2746,7 @@ impl Checker<'_> {
                                 });
                         }
                     }
+                    let before_reads = self.diagnostics.len();
                     self.projected_reads(
                         previous,
                         projected.as_ref(),
@@ -2729,6 +2754,20 @@ impl Checker<'_> {
                         &removed,
                         Some(c),
                     );
+                    if tail_lacks_time
+                        && let Some((order, _)) = row_cap_order
+                        && let Some(diagnostic) = self.diagnostics[before_reads..]
+                            .iter()
+                            .position(|d| d.code == "CQL_TAIL_WITHOUT_TIMESTAMP")
+                    {
+                        let replacement = self.ordering_advice(&p.steps[order..index], c, "tail");
+                        let message = &mut self.diagnostics[before_reads + diagnostic].message;
+                        if let Some(call) = replacement {
+                            message.push_str(&format!(" To select the last rows of the ordered result without event time, keep the preceding row cap and use {call} in place of tail()."));
+                        } else {
+                            message.push_str(" To select the last rows of the ordered result without event time, keep the preceding row cap and use a sort with the opposite order and the intended limit in place of tail().");
+                        }
+                    }
                     let effect = spec.resolved_effect(&args);
                     if spec.name == "correlate" {
                         let resolved = catalog::resolve(c).expect("known function");
@@ -2867,15 +2906,23 @@ impl Checker<'_> {
                                     Some(c),
                                 );
                             }
-                            if let Some(field) = joined_comparison(&args, &p.steps[index + 1..]) {
-                                self.emit(
-                                    "CQL_JOIN_MAX",
-                                    format!(
-                                        "join keeps one matching subquery row per key unless max is set, so the later comparison of {field} may test only one of several matches. Set max=<N> on join(...) to retain multiple matches per key, or, when one summary value per key suffices, aggregate the join subquery to one row per key with groupBy(...)."
-                                    ),
-                                    Some(c),
-                                    true,
-                                );
+                            if let Some((field, process_key)) =
+                                joined_comparison(&args, &p.steps[index + 1..])
+                            {
+                                if process_key {
+                                    self.info(
+                                        "CQL_JOIN_MAX",
+                                        format!("join keeps one matching row per process key before comparing {field}. One row per process is suitable for its start or end event. Set max=N to keep multiple events per process."),
+                                        Some(c),
+                                    );
+                                } else {
+                                    self.emit(
+                                        "CQL_JOIN_MAX",
+                                        format!("join keeps one matching subquery row per key unless max is set, so the later comparison of {field} may test only one of several matches. Set max=<N> on join(...) to retain multiple matches per key, or, when one summary value per key suffices, aggregate the join subquery to one row per key with groupBy(...)."),
+                                        Some(c),
+                                        true,
+                                    );
+                                }
                             }
                             let listed = match args.get("include") {
                                 None => Some(vec![]),
@@ -2947,13 +2994,13 @@ impl Checker<'_> {
                             let includes = catalog::imported_fields(spec.name, &args, columns);
                             let match_warning = table_name.and_then(|table| {
                                 let table_query = self.table_queries.get(table)?;
-                                let field = matched_comparison(
+                                let (field, process_key) = matched_comparison(
                                     &args,
                                     columns,
                                     table_query,
                                     &p.steps[index + 1..],
                                 )?;
-                                match_nrows_warning(table, &field, &args)
+                                match_nrows_warning(table, &field, &args, process_key)
                             });
                             if let Some((msg, warning)) = match_warning {
                                 if warning {
@@ -9124,7 +9171,7 @@ fn missing_default_code(read: &DefaultRead) -> &'static str {
 
 fn missing_default_field(read: &DefaultRead, available: Option<&BTreeSet<String>>) -> String {
     if read.function == "tail" {
-        return "tail requires @timestamp; the preceding steps removed it, so tail returns no events.".into();
+        return "tail requires @timestamp. The preceding steps leave it unavailable, so tail returns no events. Keep or restore @timestamp before tail().".into();
     }
     if read.function == "parseTimestamp" {
         return "The pattern has no time zone, so parseTimestamp() reads @timezone, which is not available here, and writes no time. Add timezone=\"UTC\", or the zone in which the text was written.".into();
@@ -11383,7 +11430,17 @@ fn chronological_sort(steps: &[Step], sort: usize, cap: usize, direction: &str) 
                 is_call(
                     step,
                     &["sort", "table", "head", "tail", "select", "drop", "rename"],
-                ) || !may_aggregate(step) && leaves_value(step, "@timestamp")
+                ) || if direction == "ascending"
+                    && let Step::Call(call) = step
+                    && sequence_calculation(step)
+                {
+                    !call.args.iter().any(|arg| has_parameter(&arg.value))
+                        && catalog::aggregate_outputs(call).is_some_and(|(outputs, retains)| {
+                            retains && !outputs.contains("@timestamp")
+                        })
+                } else {
+                    !may_aggregate(step) && leaves_value(step, "@timestamp")
+                }
             })
 }
 
@@ -13804,7 +13861,20 @@ fn ordered_comparison_after(mut joined: BTreeSet<String>, steps: &[Step]) -> Opt
     follow(steps, &mut joined)
 }
 
-fn joined_comparison(args: &BTreeMap<String, &Value>, steps: &[Step]) -> Option<String> {
+fn has_process_key(keys: &BTreeSet<String>) -> bool {
+    keys.iter().any(|key| {
+        let mut parts = key.rsplit('.');
+        let last = parts.next().unwrap_or_default();
+        last.eq_ignore_ascii_case("ProcessGuid")
+            || last.eq_ignore_ascii_case("TargetProcessId")
+            || last.eq_ignore_ascii_case("entity_id")
+                && parts
+                    .next()
+                    .is_some_and(|part| part.eq_ignore_ascii_case("process"))
+    })
+}
+
+fn joined_comparison(args: &BTreeMap<String, &Value>, steps: &[Step]) -> Option<(String, bool)> {
     let keys = catalog::fields(args.get("key").or(args.get("field"))?);
     if args.contains_key("max") {
         return None;
@@ -13816,7 +13886,7 @@ fn joined_comparison(args: &BTreeMap<String, &Value>, steps: &[Step]) -> Option<
         }
         joined = &joined - &repeated_outputs(pipeline, &keys);
     }
-    ordered_comparison_after(joined, steps)
+    ordered_comparison_after(joined, steps).map(|field| (field, has_process_key(&keys)))
 }
 
 const MAX_MATCH_NROWS: u64 = 500;
@@ -13846,9 +13916,16 @@ fn match_nrows_warning(
     table: &str,
     field: &str,
     args: &BTreeMap<String, &Value>,
+    process_key: bool,
 ) -> Option<(String, bool)> {
     let suffix = "Aggregate the table to one row per key or use correlate() for time-bounded event matching.";
     match match_row_cap(args) {
+        MatchRowCap::Default if process_key => Some((
+            format!(
+                "match keeps one matching row per process key from defineTable '{table}' before comparing {field}. One row per process is suitable for its start or end event. Set nrows=N to keep multiple events per process."
+            ),
+            false,
+        )),
         MatchRowCap::Default => Some((
             format!(
                 "match keeps at most 1 row per key from defineTable '{table}' (default nrows=1; maximum {MAX_MATCH_NROWS} with nrows=max), so the later comparison of {field} may miss matches when a key has multiple rows. Set nrows=max (or nrows=<N>), aggregate the table to one row per key with groupBy(...) when one summary value per key suffices, or use correlate() for time-bounded event matching."
@@ -13957,7 +14034,7 @@ fn matched_comparison(
     table_columns: Option<&BTreeSet<String>>,
     table_query: &Pipeline,
     steps: &[Step],
-) -> Option<String> {
+) -> Option<(String, bool)> {
     let cap = match_row_cap(args);
     let effective_limit = match cap {
         MatchRowCap::Invalid => return None,
@@ -13985,7 +14062,7 @@ fn matched_comparison(
         }
         imported = &imported - &repeated_outputs(table_query, &keys);
     }
-    ordered_comparison_after(imported, steps)
+    ordered_comparison_after(imported, steps).map(|field| (field, has_process_key(&keys)))
 }
 
 fn present_after_assign(value: &Value, present: &BTreeSet<String>) -> bool {

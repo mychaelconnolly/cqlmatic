@@ -882,12 +882,7 @@ fn answer_blocking_warnings(
                         .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') =>
             {
                 let (code, reason) = (code.trim(), reason.trim());
-                if code == INVALID_ACCEPT || !BLOCKING_DEFECT_CODES.contains(&code) {
-                    Some(format!(
-                        "{code} is not a blocking warning code, so it cannot be accepted."
-                    ))
-                } else if reason.chars().filter(|c| !c.is_whitespace()).count() < MIN_ACCEPT_REASON
-                {
+                if reason.chars().filter(|c| !c.is_whitespace()).count() < MIN_ACCEPT_REASON {
                     Some(format!(
                         "The reason for accepting {code} is too short; say why the query is right as written, in at least {MIN_ACCEPT_REASON} non-space characters."
                     ))
@@ -923,7 +918,9 @@ fn answer_blocking_warnings(
     for diagnostic in diagnostics.iter_mut() {
         let optional_pipe =
             diagnostic.code == "CQL_EMPTY_STAGE" && diagnostic.severity == Severity::Info;
-        if !optional_pipe && !is_unanswered_blocking(diagnostic) {
+        if diagnostic.code == INVALID_ACCEPT
+            || !optional_pipe && !is_unanswered_blocking(diagnostic)
+        {
             continue;
         }
         if let Some(accept) = accepts.iter_mut().find(|a| a.code == diagnostic.code) {
@@ -947,12 +944,17 @@ fn answer_blocking_warnings(
         diagnostics.push(diagnostic);
     }
     for accept in accepts.into_iter().filter(|a| !a.used) {
+        let code = accept.code;
+        let problem = if code != INVALID_ACCEPT && BLOCKING_DEFECT_CODES.contains(&code) {
+            format!(
+                "No blocking {code} warning applies to this query, so there is nothing to accept."
+            )
+        } else {
+            format!("{code} is not a warning that an accept comment can answer.")
+        };
         let mut diagnostic = Diagnostic::warning(
             UNUSED_ACCEPT,
-            format!(
-                "No blocking {} warning applies to this query, so there is nothing to accept. This accept comment is redundant and can be removed.",
-                accept.code
-            ),
+            format!("{problem} This accept comment is redundant and can be removed."),
         );
         diagnostic.span = Some(Box::new(accept.span));
         diagnostics.push(diagnostic);

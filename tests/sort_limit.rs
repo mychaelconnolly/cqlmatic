@@ -1036,3 +1036,132 @@ fn sequence_functions_and_dns_keep_the_earlier_order_relevant() {
         );
     }
 }
+
+#[test]
+fn ascending_event_time_agrees_with_head_and_tail_after_a_sequence() {
+    for stage in [
+        "accumulate(sum(amount, as=running), current=include)",
+        "neighbor([amount], prefix=prior)",
+        "slidingWindow(events=3, function=count())",
+        "slidingTimeWindow(span=5m, function=count())",
+    ] {
+        for cap in ["head(2)", "tail(2)"] {
+            for (key, direction, expected) in [
+                ("@timestamp", "asc", Outcome::Ready),
+                ("@timestamp", "desc", Outcome::NeedsFix),
+                ("amount", "asc", Outcome::NeedsFix),
+            ] {
+                let query = format!(
+                    "kind=sample | sort({key}, order={direction}, limit=900) | {stage} | amount > 10 | shown := amount | {cap}"
+                );
+                let result = check(&query);
+                assert_eq!(result.outcome, expected, "{query}: {result:?}");
+                assert_eq!(
+                    result.diagnostics.iter().any(|d| d.code == "CQL_SORT_HEAD"),
+                    expected == Outcome::NeedsFix,
+                    "{query}: {result:?}"
+                );
+            }
+        }
+    }
+
+    let query = "sort(@timestamp, order=asc, limit=900) | neighbor([amount]) | @timestamp := amount | head(2)";
+    assert!(sort_head_message(query).contains("Keep the full input"));
+}
+
+#[test]
+fn table_after_a_sorted_sequence_advises_on_its_own_order_and_limit() {
+    let sort = "kind=sample | sort([account, @timestamp], order=asc, limit=900)";
+    for sequence in [
+        "accumulate(sum(amount, as=running))",
+        "neighbor([device], prefix=prior)",
+        "slidingWindow(events=3, function=count())",
+        "slidingTimeWindow(span=5m, function=count())",
+    ] {
+        let query = format!("{sort} | {sequence} | account=* | table([@timestamp, account])");
+        let result = check(&query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        let note = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_SORT_HEAD")
+            .unwrap();
+        assert_eq!(note.severity, Severity::Info, "{query}: {note:?}");
+        assert!(
+            note.message
+                .contains("sortby=FIELD, order=ORDER, limit=200")
+        );
+        assert!(!note.message.contains("limit in sort"), "{note:?}");
+    }
+
+    let query = format!("{sort} | account=* | table([@timestamp, account])");
+    assert_eq!(check(&query).outcome, Outcome::NeedsFix, "{query}");
+    assert!(
+        sort_head_message(&query).contains("limit in sort"),
+        "{query}"
+    );
+}
+
+#[test]
+fn tail_without_event_time_gets_one_ordering_remedy() {
+    let query = "kind=sample | groupBy(device) | sort(_count, order=desc, limit=30) | tail(6)";
+    let result = check(query);
+    assert_eq!(result.outcome, Outcome::NeedsFix, "{result:?}");
+    let blocking: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| app::is_unanswered_blocking(d))
+        .collect();
+    assert_eq!(blocking.len(), 1, "{result:?}");
+    let warning = blocking[0];
+    assert_eq!(warning.code, "CQL_TAIL_WITHOUT_TIMESTAMP", "{result:?}");
+    assert!(warning.message.contains("returns no events"), "{warning:?}");
+    assert!(
+        warning
+            .message
+            .contains("sort(_count, order=asc, limit=6) in place of tail()"),
+        "{warning:?}"
+    );
+
+    let result = check("groupBy(device) | tail(6)");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_TAIL_WITHOUT_TIMESTAMP"
+                && d.message.contains("Keep or restore @timestamp")),
+        "{result:?}"
+    );
+    assert!(sort_head_message("sort(amount, limit=30) | tail(6)").contains("other end"));
+}
+
+#[test]
+fn table_before_dns_lookup_with_a_sufficient_limit_is_display_only() {
+    let table = "kind=sample | table([address, resource])";
+    for suffix in [
+        "",
+        " | rdns(address)",
+        " | rdns(address, limit=200)",
+        " | rdns(address, limit=800)",
+        " | reverseDns(address)",
+    ] {
+        let query = format!("{table}{suffix}");
+        let result = check(&query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            default_row_limit(&result),
+            Some(&Severity::Info),
+            "{query}: {result:?}"
+        );
+    }
+    for suffix in [" | rdns(address, limit=199)", " | rdns(address) | count()"] {
+        let query = format!("{table}{suffix}");
+        let result = check(&query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        assert_eq!(
+            default_row_limit(&result),
+            Some(&Severity::Warning),
+            "{query}: {result:?}"
+        );
+    }
+}
