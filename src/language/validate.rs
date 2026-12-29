@@ -4437,11 +4437,22 @@ impl Checker<'_> {
                     let array_result = resolved.function.name == "splitString"
                         && !resolved.arguments.contains_key("index");
                     if (!(condition && regex) && (retaining_filter || extracting_regex)) || array_result {
-                        self.unsupported("CQL_UNSUPPORTED_SCALAR_EFFECT", "This argument form has unqualified extraction, multiplicity or array effects in a scalar expression.", Some(c), false);
+                        let message = self.no_calculation_value(c, &resolved, condition);
+                        self.unsupported("CQL_UNSUPPORTED_SCALAR_EFFECT", message, Some(c), false);
                     }
-                }
-                if catalog::function(&c.name).is_some_and(|f| !f.scalar_computation()) {
-                    self.unsupported("CQL_UNSUPPORTED_SCALAR_FUNCTION", "This function is not qualified as a scalar computation in the current profile.", Some(c), false);
+                    if condition && resolved.function.name == "parseXml"
+                        && resolved.arguments.get("strict").is_none_or(|v| v.boolean() == Some(false))
+                    {
+                        self.emit(
+                            "CQL_CONSTANT_TEST",
+                            "parseXml() in this condition matches every event, even when it cannot read the XML. Run it in its own earlier step and test a field from the XML.",
+                            Some(c),
+                            true,
+                        );
+                    } else if !resolved.function.scalar_computation() {
+                        let message = self.no_calculation_value(c, &resolved, condition);
+                        self.unsupported("CQL_UNSUPPORTED_SCALAR_FUNCTION", message, Some(c), false);
+                    }
                 }
                 self.function(c, tables, true, false, false);
             }
@@ -4711,6 +4722,61 @@ impl Checker<'_> {
         } else {
             self.info("CQL_TIME_BUCKET_LIMIT", message, Some(call));
         }
+    }
+
+    fn no_calculation_value(
+        &self,
+        call: &Call,
+        resolved: &catalog::ResolvedCall<'_>,
+        condition: bool,
+    ) -> String {
+        let name = resolved.function.name;
+        let args = &resolved.arguments;
+        if name == "eval"
+            && let Some(target) = self.assignment_target(call)
+            && let [(output, value)] = resolved.ordered.as_slice()
+        {
+            return format!(
+                "eval() writes {} directly and gives the assignment no value. Write {target} := {}.",
+                field(output),
+                value.render()
+            );
+        }
+
+        let output = match name {
+            "rename" => catalog::rename_bindings(args)
+                .first()
+                .map(|(_, new)| (*new).into()),
+            "kvParse" => None,
+            "splitString" => resolved
+                .function
+                .default_output(args)
+                .map(|prefix| format!("{prefix}[0]")),
+            "join" | "match" => catalog::imported_fields(name, args, None)
+                .and_then(|fields| fields.into_iter().find(|name| name != "*")),
+            _ => args
+                .get("as")
+                .and_then(|value| catalog::static_field_name(value))
+                .map(str::to_owned)
+                .or_else(|| {
+                    catalog::output_writes(call)?
+                        .fields
+                        .into_iter()
+                        .find(|name| !name.starts_with("@error"))
+                }),
+        };
+        let consequence = if condition {
+            "so it cannot test a field value"
+        } else {
+            "so there is no result to write"
+        };
+        let use_field = output.map_or_else(
+            || "use an output field from that step".into(),
+            |name| format!("use its {} output", field(&name)),
+        );
+        format!(
+            "{name}() gives no value inside a calculation, {consequence}. Run it in its own earlier step and {use_field}."
+        )
     }
 
     fn star_field_arguments(
