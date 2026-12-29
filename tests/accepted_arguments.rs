@@ -1097,11 +1097,11 @@ fn scalar_booleans_keep_effect_and_assignment_constraints() {
             "CQL_UNSUPPORTED_SCALAR_EFFECT",
         ),
         (
-            r#"if(regex("(?<name>abc)",field=user),then=1,else=0)"#,
+            r#"eval(result=regex("(?<name>abc)",field=user) + 1)"#,
             "CQL_UNSUPPORTED_SCALAR_EFFECT",
         ),
         (
-            r#"if(regex("abc",field=user,repeat=true),then=1,else=0)"#,
+            r#"test(regex("abc",field=user,repeat=true) > 1)"#,
             "CQL_UNSUPPORTED_SCALAR_EFFECT",
         ),
         (
@@ -1493,4 +1493,73 @@ fn negated_calls_explain_whitespace_before_the_opening_parenthesis() {
             && d.message == "A function name must be followed immediately by '('."),
         "{result:?}"
     );
+}
+
+#[test]
+fn regex_conditions_match_without_writing_captures() {
+    for query in [
+        r#"out := if(regex("(?<initial>[A-Z])", field=label), then=1, else=2)"#,
+        r#"out := if(!regex("(?<initial>[A-Z])", field=label, strict=true), then=1, else=2)"#,
+        r#"out := if(not regex("(?<initial>[A-Z])(?<rest>.*)", flags=i, repeat=true), then=1, else=2)"#,
+        r#"eval(out=if(regex("(?<initial>[A-Z])", field=label), then=if(regex("(?<other>a)", field=label), then=1, else=2), else=3))"#,
+        r#"test(regex("(?<initial>[A-Z])", field=label))"#,
+    ] {
+        let result = ready(query);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_REGEX_CONDITION_CAPTURE"
+                    && d.severity == Severity::Warning
+                    && d.message.contains("strict=false")
+                    && d.message.contains("its own step")),
+            "{query}: {result:?}"
+        );
+    }
+    let result = ready(r#"if(regex("abc", field=label, repeat=true), then=1, else=2)"#);
+    assert!(
+        !result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_REGEX_CONDITION_CAPTURE")
+    );
+    let result =
+        ready(r#"case { regex("(?<initial>[A-Z])", field=label) | out := 1; * | out := 2 }"#);
+    assert!(
+        !result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_REGEX_CONDITION_CAPTURE")
+    );
+    let result =
+        check(r#"select(label) | test(regex("(?<initial>[A-Z])", field=label)) | select(initial)"#);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_DROPPED_FIELD"),
+        "{result:?}"
+    );
+    ready(
+        r#"select(label) | regex("(?<initial>[A-Z])", field=label, strict=true) | select(initial)"#,
+    );
+}
+
+#[test]
+fn regex_conditions_with_strict_false_are_constant() {
+    for query in [
+        r#"if(regex("[A-Z]", field=label, strict=false), then=1, else=2)"#,
+        r#"if(!regex("(?<initial>[A-Z])", field=label, strict=false), then=1, else=2)"#,
+        r#"test(regex("[A-Z]", field=label, strict=false))"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_CONSTANT_TEST" && d.message.contains("every event")),
+            "{query}: {result:?}"
+        );
+    }
 }
