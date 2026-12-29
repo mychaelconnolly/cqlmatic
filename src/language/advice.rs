@@ -24,6 +24,7 @@ mod arguments;
 mod brackets;
 mod commands;
 pub(super) mod filter_scope;
+pub(super) mod missing_fields;
 pub(super) mod names;
 pub(super) mod operands;
 pub(super) mod quoted_patterns;

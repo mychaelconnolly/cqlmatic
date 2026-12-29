@@ -725,6 +725,15 @@ impl Function {
                         | "bitfield:extractFlagsAsArray"
                 )
     }
+    /// Whether the result of this aggregate has the name `_function` unless `as` gives another.
+    pub(crate) fn writes_own_name(&self) -> bool {
+        let input = crate::language::ast::Arg {
+            name: None,
+            value: Value::Word("x".into()),
+        };
+        aggregate_outputs(&Call::new(self.name, vec![input]))
+            .is_some_and(|(outputs, _)| outputs.contains(&format!("_{}", self.name.to_lowercase())))
+    }
     pub fn scalar_computation(&self) -> bool {
         self.effect == Effect::Filter && !matches!(self.name, "join" | "selfJoinFilter")
             || self.tracked_scalar_computation()

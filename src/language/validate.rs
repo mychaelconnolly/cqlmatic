@@ -1,6 +1,9 @@
 use super::{
     advice,
-    advice::{quoted_patterns, silent_arguments},
+    advice::{
+        missing_fields::{MissingRead, Passed, by_event_time},
+        quoted_patterns, silent_arguments,
+    },
     ast::*,
     function_list,
 };
@@ -15,6 +18,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     ops::Range,
+    rc::Rc,
 };
 
 mod silent_functions;
@@ -183,11 +187,22 @@ pub(super) fn replacement_preserves_blockers(
                         && span.end == end
                         && old.code == diagnostic.code
                         && old.severity == diagnostic.severity
-                        && old.message == diagnostic.message
+                        && same_finding(old, diagnostic)
                 }
             })
         })
     })
+}
+
+/// Advice about a missing field can show a step that the replacement changed.
+fn same_finding(old: &Diagnostic, new: &Diagnostic) -> bool {
+    let finding = |diagnostic: &Diagnostic| {
+        let advice = (diagnostic.code == "CQL_DROPPED_FIELD")
+            .then(|| diagnostic.message.find(MISSING_OUTPUT))
+            .flatten();
+        diagnostic.message[..advice.unwrap_or(diagnostic.message.len())].to_owned()
+    };
+    finding(old) == finding(new)
 }
 
 pub(super) struct CommandInput<'a> {
@@ -283,6 +298,8 @@ fn check(
         option_reads_by_stage: BTreeMap::new(),
         regex_typos: Vec::new(),
         lookup_input: None,
+        passed: vec![],
+        conditions: vec![],
         opaque_reads: false,
         default_reads: Vec::new(),
         dropped: BTreeSet::new(),
@@ -902,6 +919,10 @@ struct Checker<'a> {
     /// Names that a list of functions does without, so that no function reads them.
     optional_reads: BTreeSet<String>,
     lookup_input: Option<LookupInput>,
+    /// The earlier steps that name the fields they return or add.
+    passed: Vec<Rc<Passed>>,
+    /// The fields that each part of this step reads, where it is a filter for every event.
+    conditions: Vec<BTreeSet<String>>,
     opaque_reads: bool,
     default_reads: Vec<DefaultRead>,
     dropped: BTreeSet<String>,
@@ -1278,6 +1299,7 @@ impl Checker<'_> {
                 if let Some(primary) = self.diagnostics[first_diagnostic..]
                     .iter_mut()
                     .find(|d| d.code == code)
+                    && advice::filter_command(&self.query[start..end]).is_some()
                 {
                     primary.span = Some(Box::new(span(self.query, start, end)));
                 }
@@ -1714,16 +1736,82 @@ impl Checker<'_> {
                     ProjectionOrigin::ReadPersistedAggregation => format!(
                         "'{field}' is absent from the stored fields selected here. Add '{field}' to the include list of readPersistedAggregation."
                     ),
-                    ProjectionOrigin::Projected | ProjectionOrigin::UnverifiedFileTime => format!(
-                        "{shown} is not among the known projected/aggregate outputs.{} {}",
-                        available_fields(available),
-                        missing_output(field, available, self.query.contains("percentile("))
-                    ),
+                    ProjectionOrigin::Projected | ProjectionOrigin::UnverifiedFileTime => {
+                        let missing = MissingRead {
+                            query: self.query,
+                            range: self.stage_range.map_or(0..0, |(start, end)| start..end),
+                            missing: (reads.iter())
+                                .filter(|read| {
+                                    !removed.contains(*read)
+                                        && available.is_some_and(|fields| {
+                                            !projection_has(fields, read)
+                                                && !element_of(fields, read)
+                                        })
+                                })
+                                .map(String::as_str)
+                                .collect(),
+                            reads: &reads,
+                            call,
+                            available,
+                            passed: &self.passed,
+                            conditions: &self.conditions,
+                            table_columns: &|table| self.table_columns.get(table)?.as_ref(),
+                        };
+                        let advice = missing.advice(field);
+                        if let Some(bucket) = missing.rounding_bucket(field)
+                            && let Some(series) = self.diagnostics.iter_mut().find(|diagnostic| {
+                                diagnostic.code == "CQL_TIME_BUCKET_SERIES_LIMIT"
+                                    && (diagnostic.span.as_ref())
+                                        .is_some_and(|span| span.start == bucket.start)
+                            })
+                        {
+                            series.message = format!("{TIME_SERIES} {advice}");
+                        }
+                        format!(
+                            "{shown}{MISSING_OUTPUT}.{} {advice}",
+                            available_fields(available),
+                        )
+                    }
                 }
             };
             self.emit(code, message, call, true);
         }
         self.reads = reads;
+    }
+    /// Notes a step that names the fields it returns or adds, for advice about a missing one.
+    fn remember_passed(&mut self, step: &Step, projected: Option<&BTreeSet<String>>) {
+        let Some(projected) = projected else {
+            self.passed.clear();
+            return;
+        };
+        let call = match step {
+            Step::Call(call) => Some(call),
+            Step::Assign { value, .. } => catalog::assigned_aggregate(value),
+            _ => None,
+        };
+        let name = call
+            .and_then(|call| catalog::function(&call.name))
+            .map(|spec| spec.name);
+        let closes = !matches!(name, Some("rename" | "drop"))
+            && (self.projected_input.as_ref()).is_none_or(|before| !before.is_subset(projected))
+            || name == Some("select")
+            || call
+                .and_then(catalog::aggregate_outputs)
+                .is_some_and(|(_, retains)| !retains);
+        let source = call.and_then(catalog::resolve).is_some_and(|resolved| {
+            resolved.function.resolved_effect(&resolved.arguments) == Effect::Source
+        });
+        if source {
+            self.passed.clear();
+        }
+        if closes || matches!(name, Some("neighbor" | "match" | "join")) {
+            self.passed.push(Rc::new(Passed {
+                call: call.filter(|_| !source).cloned(),
+                range: self.stage_range.map_or(0..0, |(start, end)| start..end),
+                before: self.projected_input.clone(),
+                closes,
+            }));
+        }
     }
     fn pipeline(&mut self, p: &Pipeline, context: QueryContext, tables: &mut BTreeSet<String>) {
         self.pipeline_state(p, context, tables, &mut PipelineState::default());
@@ -1858,6 +1946,16 @@ impl Checker<'_> {
         let enclosing_default_reads = std::mem::take(&mut self.default_reads);
         let enclosing_projection = self.projected_input.take();
         let enclosing_origin = self.projected_origin_input;
+        let enclosing_passed = self.passed.clone();
+        let enclosing_conditions = std::mem::take(&mut self.conditions);
+        if state.projected.is_none() {
+            self.passed.clear();
+        }
+        let every_event = !self.in_branch
+            && !matches!(
+                context,
+                QueryContext::Subaggregate | QueryContext::Continuing
+            );
         let enclosing_removed = std::mem::take(&mut self.removed_input);
         let PipelineState {
             mut has_input,
@@ -2134,6 +2232,11 @@ impl Checker<'_> {
             }
             self.texts_never_written(&p.steps[..index], step, &quoted_comparisons);
             let mut step_reads = BTreeSet::new();
+            self.conditions = if every_event && self.projected_input.is_some() {
+                filter_conditions(step)
+            } else {
+                vec![]
+            };
             match step {
                 Step::Filter(f) => {
                     self.silent_filter_numbers(f, &|name| present.contains(name));
@@ -3437,6 +3540,7 @@ impl Checker<'_> {
                     }
                 }
             }
+            self.remember_passed(step, projected.as_ref());
             self.output_advice.advance(step, &held, &self.reads);
             regex_typos.retain(|(name, diagnostic)| {
                 if self.reads.contains(name) {
@@ -3572,6 +3676,8 @@ impl Checker<'_> {
         self.opaque_reads = true;
         self.projected_input = enclosing_projection;
         self.projected_origin_input = enclosing_origin;
+        self.passed = enclosing_passed;
+        self.conditions = enclosing_conditions;
         self.removed_input = enclosing_removed;
         *state = PipelineState {
             has_input,
@@ -4816,15 +4922,28 @@ impl Checker<'_> {
             && !matches!(value, Value::Array(fields) if fields.is_empty())
             && !series_fit_default(value, before)
         {
-            let message = format!(
-                "{name} with {parameter} defaults to limit=10 series (maximum 500; limit=max is not supported). Set an explicit integer limit up to 500 when more series are possible."
-            );
+            let (message, later) = if name == "bucket" && by_event_time(call) {
+                let mut by_span = call.clone();
+                (by_span.args).retain(|arg| arg.name.as_deref() != Some("field"));
+                (
+                    format!(
+                        "{TIME_SERIES} bucket() already groups by time, so leave out field. Write {}.",
+                        by_span.render()
+                    ),
+                    "",
+                )
+            } else {
+                (
+                    format!(
+                        "{name} with {parameter} defaults to limit=10 series (maximum 500; limit=max is not supported). Set an explicit integer limit up to 500 when more series are possible."
+                    ),
+                    " Later steps can give a different answer when series are omitted.",
+                )
+            };
             if consumed {
                 self.emit(
                     "CQL_TIME_BUCKET_SERIES_LIMIT",
-                    format!(
-                        "{message} Later steps can give a different answer when series are omitted."
-                    ),
+                    format!("{message}{later}"),
                     Some(call),
                     true,
                 );
@@ -9326,40 +9445,40 @@ fn available_fields(available: Option<&BTreeSet<String>>) -> String {
     format!(" Available fields are {}.", names.join(", "))
 }
 
-/// The output that a wrong name stands for, or how to keep a field through the earlier step.
-fn missing_output(
-    missing: &str,
-    available: Option<&BTreeSet<String>>,
-    percentiles: bool,
-) -> String {
-    let plain = missing.trim_start_matches('_').to_ascii_lowercase();
-    let digits = plain.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '_');
-    let percentile = match plain[..plain.len() - digits.len()].trim_end_matches('_') {
-        "p" | "pct" | "perc" | "percentile" if !digits.is_empty() => Some(digits),
-        _ => None,
+const MISSING_OUTPUT: &str = " is not among the known projected/aggregate outputs";
+
+/// `bucket(field=@timestamp)`.
+const TIME_SERIES: &str =
+    "With field=@timestamp, bucket() makes one series for each time value and keeps 10 of them.";
+
+/// The fields that each condition of a filter step reads. A condition that also extracts fields
+/// or looks up a table is left out.
+fn filter_conditions(step: &Step) -> Vec<BTreeSet<String>> {
+    let reads = |filter: &Filter| {
+        let mut reads = BTreeSet::new();
+        if let Filter::Compare { field, .. } = filter {
+            reads.insert(field.clone());
+        }
+        assess::filter_fields(filter, &mut reads);
+        reads
     };
-    let mut meant = available.into_iter().flatten().filter(|output| {
-        output.trim_start_matches('_').eq_ignore_ascii_case(&plain)
-            || missing == "@timestamp" && *output == "_bucket"
-            || percentiles
-                && output.rsplit_once('_').is_some_and(|(name, number)| {
-                    number.parse::<u8>().is_ok() && (name == missing || percentile == Some(number))
-                })
-    });
-    if let (Some(output), None) = (meant.next(), meant.next()) {
-        return format!("Write {}.", super::ast::field(output));
+    match step {
+        Step::Filter(Filter::And(filters)) => filters
+            .iter()
+            .filter(|filter| !filter_sets_fields(filter))
+            .map(reads)
+            .collect(),
+        Step::Filter(filter) if !filter_sets_fields(filter) => vec![reads(filter)],
+        Step::Call(call)
+            if keeps_fields(call)
+                && catalog::function(&call.name)
+                    .is_some_and(catalog::Function::scalar_computation)
+                && !is_call(step, &["match", "matchAsArray", "ioc:lookup"]) =>
+        {
+            vec![reads(&Filter::Call(call.clone()))]
+        }
+        _ => vec![],
     }
-    if catalog::function(&plain).is_some_and(|spec| spec.effect == Effect::Aggregate) {
-        return "An aggregate with as= writes its result to that name only.".into();
-    }
-    let kept = if missing == "@timestamp" {
-        "max(@timestamp, as=last_time)".into()
-    } else {
-        format!("collect({})", super::ast::field(missing))
-    };
-    format!(
-        "To keep it, name it in the earlier select([...]) or table([...]), or add {kept} to the functions of groupBy() or bucket(). A further key changes the groups."
-    )
 }
 
 fn projection_has(fields: &BTreeSet<String>, field: &str) -> bool {
