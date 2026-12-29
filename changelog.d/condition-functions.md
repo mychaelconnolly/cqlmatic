@@ -1,0 +1,1 @@
+- Check accepts named groups in direct `if()` and `test()` regex conditions and explains why they save no fields. A regex condition with `strict=false` now flags a test that matches every event.

@@ -4394,7 +4394,7 @@ impl Checker<'_> {
         );
     }
     fn scalar_value(&mut self, v: &Value, tables: &mut BTreeSet<String>) {
-        self.scalar_operand(v, tables, false, None);
+        self.scalar_operand(v, tables, false, None, false);
     }
     fn scalar_operand(
         &mut self,
@@ -4402,6 +4402,7 @@ impl Checker<'_> {
         tables: &mut BTreeSet<String>,
         in_sum: bool,
         test_filter: Option<&Call>,
+        condition: bool,
     ) {
         match v {
             Value::Word(field) => self.field(field),
@@ -4409,17 +4410,33 @@ impl Checker<'_> {
                 if let Some(resolved) = catalog::resolve(c) {
                     let retaining_filter = resolved.function.effect == Effect::Filter
                         && resolved.function.resolved_effect(&resolved.arguments) != Effect::Filter;
-                    let extracting_regex = resolved.function.name == "regex"
-                        && (resolved.arguments.get("repeat").and_then(|v| v.boolean())
-                            == Some(true)
-                            || resolved
-                                .arguments
-                                .get("regex")
-                                .and_then(|v| v.text())
-                                .is_some_and(|pattern| !regex_captures(pattern).is_empty()));
+                    let regex = resolved.function.name == "regex";
+                    let captures = regex
+                        && resolved.arguments.get("regex").and_then(|v| v.text())
+                            .is_some_and(|pattern| !regex_captures(pattern).is_empty());
+                    let extracting_regex = regex
+                        && (captures || resolved.arguments.get("repeat").and_then(|v| v.boolean()) == Some(true));
+                    if regex && condition {
+                        if retaining_filter {
+                            self.emit(
+                                "CQL_CONSTANT_TEST",
+                                "regex() with strict=false matches every event in this condition. Omit strict=false to test for a match.",
+                                Some(c),
+                                true,
+                            );
+                        }
+                        if captures {
+                            self.emit(
+                                "CQL_REGEX_CONDITION_CAPTURE",
+                                "regex() in this condition writes no named groups. To save the captures, put regex() in its own step before the condition. Set strict=false on that step to keep unmatched events.",
+                                Some(c),
+                                true,
+                            );
+                        }
+                    }
                     let array_result = resolved.function.name == "splitString"
                         && !resolved.arguments.contains_key("index");
-                    if retaining_filter || extracting_regex || array_result {
+                    if (!(condition && regex) && (retaining_filter || extracting_regex)) || array_result {
                         self.unsupported("CQL_UNSUPPORTED_SCALAR_EFFECT", "This argument form has unqualified extraction, multiplicity or array effects in a scalar expression.", Some(c), false);
                     }
                 }
@@ -4577,8 +4594,8 @@ impl Checker<'_> {
                 {
                     self.silent_arithmetic(&[left, right]);
                 }
-                self.scalar_operand(left, tables, sum, None);
-                self.scalar_operand(right, tables, sum, None);
+                self.scalar_operand(left, tables, sum, None, false);
+                self.scalar_operand(right, tables, sum, None, false);
             }
             Value::Unary { op, value } => {
                 if matches!(op.as_str(), "+" | "-")
@@ -4586,7 +4603,7 @@ impl Checker<'_> {
                 {
                     self.silent_arithmetic(&[value]);
                 }
-                self.scalar_value(value, tables);
+                self.scalar_operand(value, tables, false, None, condition && op == "!");
             }
             Value::Array(_) => self.emit(
                 "CQL_ARGUMENT_TYPE",
@@ -6412,7 +6429,13 @@ impl Checker<'_> {
                     .find(|a| a.name.as_deref() == Some("flags"))
                     .and_then(|a| a.value.text())
                     .unwrap_or("m");
-                self.regex(pattern, flags, Some(c), false, !negated);
+                self.regex(
+                    pattern,
+                    flags,
+                    Some(c),
+                    false,
+                    !(negated || scalar && spec.name == "regex"),
+                );
             }
             if kind == "g" {
                 if matches!(spec.name, "appendAggregation" | "sankey" | "worldMap")
@@ -6488,6 +6511,10 @@ impl Checker<'_> {
                     tables,
                     false,
                     (spec.name == "test" && !scalar).then_some(c),
+                    matches!(
+                        (spec.name, name.as_str()),
+                        ("if", "condition") | ("test", "expression")
+                    ),
                 );
             } else if spec.argument_scope(name) == catalog::ArgumentScope::Continuing {
                 if let Value::Query { pipeline, .. } = value {
