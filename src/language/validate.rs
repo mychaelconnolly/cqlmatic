@@ -1354,9 +1354,8 @@ impl Checker<'_> {
     /// Whether an earlier step of this pipeline removed `field` or left it out of a closed projection.
     fn known_absent(&self, field: &str) -> bool {
         self.removed_input.contains(field)
-            || self.projected_input.as_ref().is_some_and(|available| {
-                !available.contains(field) && !available.iter().any(|f| f.contains('*'))
-            })
+            || (self.projected_input.as_ref())
+                .is_some_and(|available| !projection_has(available, field))
     }
     fn known_field(&self, field: &str) -> bool {
         self.written.contains(field)
@@ -2865,23 +2864,26 @@ impl Checker<'_> {
                                     true,
                                 );
                             }
-                            let imports_time = args.get("include").is_some_and(|include| {
-                                has_parameter(include)
-                                    || catalog::fields(include)
-                                        .iter()
-                                        .any(|field| field == time || field == "*")
-                            });
-                            projected = None;
-                            if imports_time
-                                || projected_origin != ProjectionOrigin::UnverifiedFileTime
-                            {
+                            let listed = match args.get("include") {
+                                None => Some(vec![]),
+                                Some(include) => catalog::static_field_list(include)
+                                    .filter(|names| !names.contains(&"*")),
+                            };
+                            if let Some(names) = listed {
+                                for name in names {
+                                    if name == time {
+                                        projected_origin = ProjectionOrigin::Projected;
+                                    }
+                                    record_output(&mut projected, &mut removed, name.into());
+                                }
+                            } else {
+                                projected = None;
                                 projected_origin = ProjectionOrigin::Projected;
-                            }
-                            removed.clear();
-                            if !time_available && !imports_time {
-                                removed.insert(time.into());
+                                removed.clear();
                             }
                         }
+                        "parsejson" | "kvparse"
+                            if record_writes(c, &mut projected, &mut removed) => {}
                         "parsejson" | "kvparse" => {
                             let still_missing_zone = self.known_absent("@timezone")
                                 && args.get("field").is_none_or(|value| {
@@ -3090,7 +3092,9 @@ impl Checker<'_> {
                                 if let Some(xs) = &mut projected {
                                     xs.insert(output);
                                 }
-                            } else if effect == Effect::Transform {
+                            } else if effect == Effect::Transform
+                                && !record_writes(c, &mut projected, &mut removed)
+                            {
                                 projected = None;
                                 projected_origin = ProjectionOrigin::Projected;
                                 removed.clear();
@@ -3122,11 +3126,10 @@ impl Checker<'_> {
                                 }
                                 record_output(&mut projected, &mut removed, array);
                             }
-                        } else if !members.is_empty() {
-                            projected = None;
-                            projected_origin = ProjectionOrigin::Projected;
-                            removed.clear();
                         } else {
+                            for member in members {
+                                record_output(&mut projected, &mut removed, member);
+                            }
                             for o in &outputs {
                                 timestamp_written |= o == "@timestamp";
                                 removed.remove(o);
@@ -7320,7 +7323,12 @@ impl Checker<'_> {
                 .is_none_or(|begin| long_literal(begin) == Some(0))
             // A query that measures this text treats the short ones itself.
             && !self.query.split("length(").skip(1).any(|rest| {
-                rest.split(')').next().is_some_and(|args| args.contains(input.as_str()))
+                let part = |c: char| c.is_alphanumeric() || "_.[]#@".contains(c);
+                rest.split(')').next().is_some_and(|args| {
+                    args.match_indices(input.as_str()).any(|(at, name)| {
+                        !args[..at].ends_with(part) && !args[at + name.len()..].starts_with(part)
+                    })
+                })
             })
         {
             self.emit(
@@ -8869,6 +8877,32 @@ fn record_output(
     }
 }
 
+/// Adds what `call` writes if its names, or the text that they all begin with, are known.
+fn record_writes(
+    call: &Call,
+    projected: &mut Option<BTreeSet<String>>,
+    removed: &mut BTreeSet<String>,
+) -> bool {
+    let Some(writes) = catalog::output_writes(call) else {
+        return false;
+    };
+    match &writes.dynamic_prefix {
+        Some(prefix) if prefix.is_empty() => return false,
+        Some(prefix) => {
+            removed.retain(|field| !field.starts_with(prefix));
+            if let Some(available) = projected {
+                available.insert(format!("{prefix}*"));
+            }
+        }
+        None if writes.fields.is_empty() => return call.name.eq_ignore_ascii_case("array:drop"),
+        None => {}
+    }
+    for output in writes.fields {
+        record_output(projected, removed, output);
+    }
+    true
+}
+
 /// Whether `field` indexes an element of an array output named in `available`, such as
 /// `out[0]` after an aggregate that writes `out[]`.
 fn element_of(available: &BTreeSet<String>, field: &str) -> bool {
@@ -9178,6 +9212,7 @@ fn passed_on(call: &Call) -> BTreeSet<String> {
     let argument = match resolved.function.name {
         "groupBy" => "field",
         "selectLast" | "table" => "fields",
+        "selectFromMax" | "selectFromMin" => "include",
         _ => return BTreeSet::new(),
     };
     let mut fields = resolved
@@ -9200,7 +9235,8 @@ fn passed_on(call: &Call) -> BTreeSet<String> {
 
 /// Whether every event that passes `step` keeps its value of `field`, also inside a branch.
 pub(super) fn leaves_value(step: &Step, field: &str) -> bool {
-    use crate::app::field_change_covers as written;
+    // Names are flat. A write to `user` leaves `user.id` alone.
+    use crate::app::array_covers as written;
     fn pattern_leaves(pattern: &Pattern, field: &str) -> bool {
         match pattern {
             Pattern::Regex { pattern, .. } => !regex_captures(pattern).contains(field),
@@ -9227,6 +9263,9 @@ pub(super) fn leaves_value(step: &Step, field: &str) -> bool {
             return false;
         };
         let args = &resolved.arguments;
+        if matches!(resolved.function.name, "head" | "tail" | "sort") {
+            return true;
+        }
         let effect = resolved.function.resolved_effect(args);
         // A parameter can name a field that the step writes.
         if (effect != Effect::Filter || resolved.function.name == "regex")
@@ -9236,15 +9275,17 @@ pub(super) fn leaves_value(step: &Step, field: &str) -> bool {
         }
         let written = |name: &str| written(name, field);
         match resolved.function.name {
-            "head" | "tail" | "sort" => true,
             "drop" => catalog::Drops::new(args).takes(field) == Some(false),
-            "select" => (args.get("fields"))
-                .and_then(|fields| catalog::static_field_list(fields))
-                .is_some_and(|names| {
-                    names
-                        .iter()
-                        .any(|name| catalog::projection_matches(name, field))
-                }),
+            "select" => {
+                field == catalog::SELECT_IMPLICIT_TIMESTAMP
+                    || (args.get("fields"))
+                        .and_then(|fields| catalog::static_field_list(fields))
+                        .is_some_and(|names| {
+                            names
+                                .iter()
+                                .any(|name| catalog::projection_matches(name, field))
+                        })
+            }
             "rename" => !(catalog::rename_bindings(args).iter())
                 .any(|(old, new)| written(old) || written(new)),
             "join" | "match" => match args.get("include") {
@@ -10695,7 +10736,7 @@ pub(super) fn row_cap(call: &Call, default: Option<u64>) -> Option<u64> {
 const DEFAULT_ROW_LIMIT: u64 = 200;
 pub(super) const DEFAULT_TOP_LIMIT: u32 = 10;
 
-fn is_call(step: &Step, names: &[&str]) -> bool {
+pub(super) fn is_call(step: &Step, names: &[&str]) -> bool {
     let call = match step {
         Step::Call(call) => Some(call.clone()),
         Step::Assign { field, value } => catalog::aliased_call(field, value),
@@ -11174,9 +11215,7 @@ fn chronological_sort(steps: &[Step], sort: usize, cap: usize, direction: &str) 
                 is_call(
                     step,
                     &["sort", "table", "head", "tail", "select", "drop", "rename"],
-                ) || !may_aggregate(step)
-                    && !is_call(step, &["join"])
-                    && leaves_value(step, "@timestamp")
+                ) || !may_aggregate(step) && leaves_value(step, "@timestamp")
             })
 }
 
@@ -11834,7 +11873,7 @@ fn series_fit_default(value: &Value, before: &[Step]) -> bool {
         fields
             .into_iter()
             .try_fold(1usize, |bound, field| {
-                let count = literal_text_outputs(before, field)?.len();
+                let count = literal_text_outputs(before, field, None)?.len();
                 let combinations = bound.checked_mul(count)?;
                 (combinations <= DEFAULT_SERIES_LIMIT).then_some(combinations)
             })
@@ -11842,30 +11881,30 @@ fn series_fit_default(value: &Value, before: &[Step]) -> bool {
     })
 }
 
-fn literal_text_outputs<'a>(steps: &'a [Step], field: &str) -> Option<BTreeSet<&'a str>> {
-    for step in steps.iter().rev() {
-        match step {
+/// The texts that `field` can hold after `steps`, if the query writes out all of them.
+/// `texts` are those it can hold before.
+fn literal_text_outputs<'a>(
+    steps: &'a [Step],
+    field: &str,
+    mut texts: Option<BTreeSet<&'a str>>,
+) -> Option<BTreeSet<&'a str>> {
+    for step in steps {
+        texts = match step {
             Step::Assign {
                 field: output,
-                value,
-            } if output == field => {
-                let Value::String(text) = value else {
-                    return None;
-                };
-                return Some(BTreeSet::from([text.as_str()]));
-            }
-            _ if leaves_value(step, field) => {}
-            Step::Case(branches) => {
-                let mut values = BTreeSet::new();
-                for branch in branches {
-                    values.extend(literal_text_outputs(&branch.steps, field)?);
-                }
-                return Some(values);
-            }
-            _ => return None,
-        }
+                value: Value::String(text),
+            } if output == field => Some(BTreeSet::from([text.as_str()])),
+            _ if leaves_value(step, field) => texts,
+            Step::Case(_) | Step::Match { .. } => step_branches(step)
+                .map(|branch| literal_text_outputs(&branch.steps, field, texts.clone()))
+                .try_fold(BTreeSet::new(), |mut all, branch| {
+                    all.extend(branch?);
+                    Some(all)
+                }),
+            _ => None,
+        };
     }
-    None
+    texts
 }
 
 fn sets_fields(p: &Pipeline) -> bool {
@@ -13241,22 +13280,38 @@ fn compared_fields<'a>(filter: &'a Filter, fields: &mut Vec<&'a str>) -> bool {
 }
 
 /// The last step that can add rows or change one of `keys`, with the names of the keys there. The
-/// steps behind it filter, order, cap or rename, or write other fields.
+/// steps behind it filter, order, cap, rename or copy, or write other fields. A key with a fixed
+/// text separates no rows, so it is left out.
 fn closing_step(pipeline: &Pipeline, keys: &BTreeSet<String>) -> Option<(usize, BTreeSet<String>)> {
+    fn renamed(call: &Call, keys: &mut BTreeSet<String>) -> bool {
+        let Some(resolved) = catalog::resolve(call).filter(|r| r.function.name == "rename") else {
+            return false;
+        };
+        for (old, new) in (catalog::rename_bindings(&resolved.arguments).into_iter()).rev() {
+            if keys.remove(new) {
+                keys.insert(old.into());
+            }
+        }
+        true
+    }
     let mut keys = keys.clone();
     for (index, step) in pipeline.steps.iter().enumerate().rev() {
-        if let Step::Call(call) = step
-            && let Some(resolved) = catalog::resolve(call).filter(|r| r.function.name == "rename")
-        {
-            for (old, new) in catalog::rename_bindings(&resolved.arguments)
-                .into_iter()
-                .rev()
-            {
-                if keys.remove(new) {
-                    keys.insert(old.into());
+        let followed = match step {
+            Step::Assign { field, value } if keys.contains(field) => match value {
+                Value::Word(source) => {
+                    keys.remove(field);
+                    keys.insert(source.clone());
+                    true
                 }
-            }
-        } else if !is_call(step, &["select", "head", "tail", "sort", "table"])
+                Value::String(_) | Value::Number(_) | Value::Bool(_) => keys.remove(field),
+                _ => catalog::aliased_call(field, value)
+                    .is_some_and(|call| renamed(&call, &mut keys)),
+            },
+            Step::Call(call) => renamed(call, &mut keys),
+            _ => false,
+        };
+        if !followed
+            && !is_call(step, &["select", "head", "tail", "sort", "table"])
             && !(passes_rows_through(step)
                 && adds_no_rows(step)
                 && keys.iter().all(|key| leaves_value(step, key)))
@@ -13498,7 +13553,7 @@ fn ordered_comparison_after(mut joined: BTreeSet<String>, steps: &[Step]) -> Opt
                     !writes
                         .fields
                         .iter()
-                        .any(|output| crate::app::field_change_covers(output, field))
+                        .any(|output| crate::app::array_covers(output, field))
                 });
                 joined.extend(copies.into_iter().flatten());
             }
@@ -13536,14 +13591,15 @@ fn ordered_comparison_after(mut joined: BTreeSet<String>, steps: &[Step]) -> Opt
                 }
                 Step::Call(call) => transform(call, joined),
                 Step::Case(_) | Step::Match { .. } => {
-                    let incoming = joined.clone();
+                    let mut after: Option<BTreeSet<String>> = None;
                     for branch in step_branches(step) {
-                        let mut left = incoming.clone();
+                        let mut left = joined.clone();
                         if let Some(field) = follow(&branch.steps, &mut left) {
                             return Some(field);
                         }
-                        joined.retain(|field| left.contains(field));
+                        after = Some(after.map_or_else(|| left.clone(), |kept| &kept & &left));
                     }
+                    *joined = after.unwrap_or_default();
                     Some(())
                 }
                 Step::Link { .. } => None,

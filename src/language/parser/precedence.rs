@@ -379,8 +379,9 @@ pub(super) fn advise(
                     check.filter(filter, false);
                 }
                 // A parameter can name a field that the step writes.
-                let known =
-                    matches!(step, Step::Assign { .. }) || !super::has_position(parameters, range);
+                let known = matches!(step, Step::Assign { .. })
+                    || validate::is_call(step, &["head", "tail", "sort"])
+                    || !super::has_position(parameters, range);
                 (check.facts).retain(|field, _| known && validate::leaves_value(step, field));
             }
         }

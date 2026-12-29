@@ -1025,20 +1025,28 @@ impl Function {
             ));
         }
         if matches!(self.name, "parseTimestamp" | "findTimestamp") {
+            let time = args
+                .get("as")
+                .and_then(|v| v.text())
+                .unwrap_or("@timestamp");
             let mut fields: Vec<String> = vec![
-                args.get("as")
-                    .and_then(|v| v.text())
-                    .unwrap_or("@timestamp")
-                    .into(),
+                time.into(),
+                format!("{time}.nanos"),
                 args.get("timezoneAs")
                     .and_then(|v| v.text())
                     .unwrap_or("@timezone")
                     .into(),
             ];
+            let mut members = vec![];
             if args.get("addErrors").and_then(|v| v.boolean()) != Some(false) {
-                fields.extend(["@error".into(), "@error_msg".into()]);
+                let (errors, texts) = error_outputs();
+                fields.extend(errors);
+                members = texts;
             }
-            return Some((fields, vec![]));
+            return Some((fields, members));
+        }
+        if matches!(self.name, "parseJson" | "parseXml") {
+            return Some(error_outputs());
         }
         if self.name == "array:reduceRow" {
             let prefix = args.get("as").and_then(|v| v.text())?;
@@ -1268,6 +1276,12 @@ impl Function {
                 .into(),
         )
     }
+}
+
+/// The fields and the array in which a parser reports a text that it cannot read.
+fn error_outputs() -> (Vec<String>, Vec<String>) {
+    let fields = vec!["@error".into(), "@error_msg".into()];
+    (fields, vec!["@error_msg[]".into()])
 }
 
 /// Statically named writes, with dynamic output names kept separate from required columns.

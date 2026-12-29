@@ -5760,32 +5760,33 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
 /// only named fields brings back no other field that an earlier step removed.
 fn may_write_unnamed(step: &Step, field: &str) -> bool {
     match step {
-        Step::Filter(filter) => filter_may_write_unnamed(filter),
-        Step::Call(call) => {
-            let Some(resolved) =
-                crate::catalog::resolve(call).filter(|resolved| resolved.diagnostics.is_empty())
-            else {
-                return true;
-            };
-            let effect = resolved.function.resolved_effect(&resolved.arguments);
-            effect == crate::catalog::Effect::Aggregate
-                && crate::catalog::aggregate_outputs(call).is_none()
-                || resolved.function.name == "regex"
-                    && resolved
-                        .arguments
-                        .get("regex")
-                        .and_then(|v| v.text())
-                        .is_none_or(|pattern| language::validate::regex_analysis(pattern).is_err())
-                || crate::catalog::output_writes(call)
-                    .and_then(|writes| writes.dynamic_prefix)
-                    .is_some_and(|prefix| field.starts_with(&prefix))
-        }
+        Step::Filter(filter) => filter_may_write_unnamed(filter, field),
+        Step::Call(call) => call_may_write_unnamed(call, field),
         // The branches of a `case` or `match` are joined with what each of them removed.
         _ => false,
     }
 }
 
-fn filter_may_write_unnamed(filter: &Filter) -> bool {
+fn call_may_write_unnamed(call: &Call, field: &str) -> bool {
+    let Some(resolved) =
+        crate::catalog::resolve(call).filter(|resolved| resolved.diagnostics.is_empty())
+    else {
+        return true;
+    };
+    let effect = resolved.function.resolved_effect(&resolved.arguments);
+    effect == crate::catalog::Effect::Aggregate && crate::catalog::aggregate_outputs(call).is_none()
+        || resolved.function.name == "regex"
+            && resolved
+                .arguments
+                .get("regex")
+                .and_then(|v| v.text())
+                .is_none_or(|pattern| language::validate::regex_analysis(pattern).is_err())
+        || crate::catalog::output_writes(call)
+            .and_then(|writes| writes.dynamic_prefix)
+            .is_some_and(|prefix| field.starts_with(&prefix))
+}
+
+fn filter_may_write_unnamed(filter: &Filter, field: &str) -> bool {
     match filter {
         Filter::Compare {
             value: Pattern::Regex { pattern, .. },
@@ -5795,9 +5796,16 @@ fn filter_may_write_unnamed(filter: &Filter) -> bool {
             language::validate::regex_analysis(pattern).is_err()
         }
         Filter::Compare { .. } | Filter::Text(_) | Filter::Bool(_) => false,
-        Filter::Call(call) => !call_adds_no_fields(call),
-        Filter::And(filters) | Filter::Or(filters) => filters.iter().any(filter_may_write_unnamed),
-        Filter::Not(filter) => filter_may_write_unnamed(filter),
+        // The scan does not follow the fields a negated transform writes.
+        Filter::Call(call) => {
+            crate::catalog::function(&call.name)
+                .is_none_or(|spec| spec.effect != crate::catalog::Effect::Filter)
+                || call_may_write_unnamed(call, field)
+        }
+        Filter::And(filters) | Filter::Or(filters) => filters
+            .iter()
+            .any(|filter| filter_may_write_unnamed(filter, field)),
+        Filter::Not(filter) => filter_may_write_unnamed(filter, field),
     }
 }
 

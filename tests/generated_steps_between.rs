@@ -157,12 +157,21 @@ CQL_DROPPED_FIELD groupBy(owner, function={ kind=a | select([score]) | max(size)
 CQL_SENSOR_TIME_UNITS begun := ProcessStartTime | kind=a | test(begun > start()) >> begun := ProcessStartTime * 1000 | kind=a | test(begun > start())
 CQL_TIME_FORMAT_LITERAL kind=a | select(due) | parseTimestamp("%Y-%m-%d", field=due, as=day, timezone="UTC") >> kind=a | select(due) | parseTimestamp("yyyy-MM-dd", field=due, as=day, timezone="UTC")
 CQL_EMPTY_GROUP_KEYS kind=a | groupBy([], function=count()) | _count > 5 >> kind=a | count() | _count > 5
+CQL_SORT_HEAD join({ kind=b }, field=owner) | sort(@timestamp, limit=100) | head(4) >> join({ kind=b }, field=owner) | sort(@timestamp, order=asc, limit=100) | head(4)
+CQL_JOIN_MAX kind=a | join({ kind=b | groupBy([id, site], limit=max) | owner := rename(id) }, field=owner, include=[_count]) | _count > 5 >> kind=a | join({ kind=b | groupBy(id, limit=max) | owner := rename(id) }, field=owner, include=[_count]) | _count > 5
+CQL_JOIN_MAX kind=a | join({ kind=b | groupBy(id, limit=max) | site := "west" }, field=site, include=[_count]) | _count > 5 >> kind=a | join({ kind=b | groupBy(id, limit=max) | owner := id | site := "west" }, field=[owner, site], include=[_count]) | _count > 5
+CQL_JOIN_MAX join({ kind=b }, field=owner, include=[seen]) | case { host=x | late := seen * 1000; * | late := seen } | late > 5 >> join({ kind=b }, field=owner, include=[seen], max=10) | case { host=x | late := seen * 1000; * | late := seen } | late > 5
+CQL_JOIN_MAX join({ kind=b }, field=owner, include=[seen]) | selectFromMax(@timestamp, include=[seen]) | seen > 5 >> join({ kind=b }, field=owner, include=[seen], max=10) | selectFromMax(@timestamp, include=[seen]) | seen > 5
+CQL_TIME_BUCKET_SERIES_LIMIT case { host=x | curve := "web"; * } | timeChart(series=curve, span=1h) | _count > 4 >> curve := "other" | case { host=x | curve := "web"; * } | timeChart(series=curve, span=1h) | _count > 4
+CQL_TIME_BUCKET_SERIES_LIMIT host match { "x" => curve := "web"; * => curve := note } | timeChart(series=curve, span=1h) | _count > 4 >> host match { "x" => curve := "web"; * => curve := "other" } | timeChart(series=curve, span=1h) | _count > 4
+CQL_UNWRITTEN_MEMBER parseUrl(link) | rename(link.host, as=server) | groupBy(link.domain) >> parseUrl(link) | rename(link.host, as=link.domain) | groupBy(link.domain)
+CQL_OR_NO_EFFECT hue=x | sort(@timestamp, limit=?{rows=10}) | mark=y or hue=z >> hue=x | sort(@timestamp, limit=?{rows=10}) | mark=y or tint=z
+CQL_SUBSTRING_LENGTH length(username) | part := text:substring(name, end=4) >> length(name) | part := text:substring(name, end=4)
 "#;
 
 /// These have to come first, so nothing is added in front of them.
 const FIRST: Text = "createEvents( defineTable( setTimeInterval( correlate(";
-/// Steps that write only `zz` and `yy`. No query above has these fields. A parser with a prefix is
-/// left out: it still ends what is known about some of the fields that it does not write.
+/// Steps that write only `zz`, `yy` and the members of `zz`. No query above has these fields.
 const PLAIN: &[Text] = &[
     "zz := 1",
     "zz := lower(\"yy\")",
@@ -178,6 +187,17 @@ const PLAIN: &[Text] = &[
     "length(yy, as=zz)",
     "rename(field=yy, as=zz)",
     "match(file=\"zz.csv\", field=yy, include=[zz], strict=false)",
+    "array:drop(\"zz[]\")",
+    "parseJson(yy, prefix=\"zz.\")",
+    "kvParse(yy, prefix=\"zz.\")",
+];
+/// Steps that write no field but drop events, so they are not neutral everywhere. The join cannot
+/// stand beside `defineTable()`.
+const JOIN: Text = "join({ kind=zz }, field=yy)";
+const FILTERS: &[Text] = &[
+    "!array:contains(\"zz[]\", value=\"yy\")",
+    "!regex(\"yy(?<zz>.)\", field=yy)",
+    "in(yy, values=[a, b])",
 ];
 const COMMENTS: [Text; 2] = ["// note\n", "/* note */ "];
 /// Each `@` is one more added step.
@@ -190,19 +210,23 @@ const BRANCHES: &[Text] = &[
 const FIELDS: &[[Text; 3]] = &[
     [
         "CQL_FILTER_CONTRADICTION",
-        "tint",
-        "tint=red | @ | tint=blue",
+        "coat.tint",
+        "coat.tint=red | @ | coat.tint=blue",
     ],
-    ["CQL_OR_NO_EFFECT", "hue", "hue=x | @ | mark=y or hue=x"],
+    [
+        "CQL_OR_NO_EFFECT",
+        "coat.hue",
+        "coat.hue=x | @ | mark=y or coat.hue=x",
+    ],
     [
         "CQL_TEXT_NEVER_WRITTEN",
-        "name",
-        "name := lower(owner) | @ | name=\"BOB\"",
+        "user.name",
+        "user.name := lower(owner) | @ | user.name=\"BOB\"",
     ],
     [
         "CQL_WEEKDAY_NAME",
-        "day",
-        "time:dayOfWeek(as=day) | @ | day=\"Monday\"",
+        "event.day",
+        "time:dayOfWeek(as=event.day) | @ | event.day=\"Monday\"",
     ],
     [
         "CQL_SPLIT_ARRAY_READ",
@@ -216,8 +240,8 @@ const FIELDS: &[[Text; 3]] = &[
     ],
     [
         "CQL_JOIN_MAX",
-        "seen",
-        "join({ kind=b }, field=port, include=[seen]) | @ | seen > 1023",
+        "event.seen",
+        "join({ kind=b }, field=port, include=[event.seen]) | @ | event.seen > 1023",
     ],
     [
         "CQL_MATCH_NROWS",
@@ -226,8 +250,8 @@ const FIELDS: &[[Text; 3]] = &[
     ],
     [
         "CQL_TRUTH_OPERAND",
-        "flag",
-        "flag := score > 3 | @ | sum(flag)",
+        "test.flag",
+        "test.flag := score > 3 | @ | sum(test.flag)",
     ],
     [
         "CQL_DROPPED_FIELD",
@@ -432,12 +456,17 @@ fn an_added_step_brings_no_warning() {
     holds(true, prop_oneof![2 => plain(), 1 => branch()]);
 }
 
-/// A step that writes the field of a mistake ends the finding, also when only one branch does.
+/// A step that writes the field of a mistake ends the finding, also when only one branch does. One
+/// that writes `user` leaves `user.name` as it was.
 #[test]
 fn a_step_that_writes_the_field_ends_the_finding() {
     let reports = |code: &str, query: &str| codes(&findings(query, &[], &pack())).contains(code);
     for [code, field, query] in FIELDS {
-        for step in PLAIN {
+        let parent = field.split_once('.').map(|(parent, _)| parent);
+        let parent = parent.map(|parent| format!("{parent} := yy | {field}.zz := yy"));
+        let join = (!query.contains("defineTable(")).then_some(JOIN);
+        let steps = PLAIN.iter().chain(FILTERS).copied();
+        for step in steps.chain(parent.as_deref()).chain(join) {
             let query = query.replace('@', step);
             assert!(
                 reports(code, &query),

@@ -95,6 +95,8 @@ pub(super) struct Outputs {
     facts: BTreeMap<String, Output>,
     written: BTreeSet<String>,
     read_inputs: BTreeSet<String>,
+    /// Starts of the names that a parser may have written.
+    prefixes: BTreeSet<String>,
     unknown: bool,
     unknown_writes: usize,
     default: Option<(&'static str, String)>,
@@ -219,6 +221,7 @@ impl Outputs {
         self.written.extend(other.written.iter().cloned());
         self.read_inputs.extend(other.read_inputs.iter().cloned());
         self.pipes.extend(other.pipes.iter().cloned());
+        self.prefixes.extend(other.prefixes.iter().cloned());
         self.unknown |= other.unknown;
         self.unknown_writes = self.unknown_writes.max(other.unknown_writes);
         if self.default != other.default {
@@ -293,7 +296,7 @@ impl Outputs {
     fn invalidate(&mut self, written: &str) {
         // A write to one element invalidates facts shared by the entire array.
         self.facts.retain(|field, _| {
-            !crate::app::field_change_covers(written, field)
+            !crate::app::array_covers(written, field)
                 && !field.split_once("[]").is_some_and(|(root, _)| {
                     crate::app::array_covers(&field[..root.len() + 2], written)
                 })
@@ -306,8 +309,12 @@ impl Outputs {
 
     pub(super) fn opaque(&mut self, prefix: &str) {
         self.facts.retain(|field, _| !field.starts_with(prefix));
-        self.unknown = true;
-        self.unknown_writes += 1;
+        if prefix.is_empty() {
+            self.unknown = true;
+            self.unknown_writes += 1;
+        } else {
+            self.prefixes.insert(prefix.into());
+        }
         self.raw_json = None;
         self.literal_kv_keys = None;
     }
@@ -887,7 +894,7 @@ impl Outputs {
                 || name
                     .strip_prefix(written)
                     .is_some_and(|part| part.starts_with(['.', '[']))
-        })
+        }) || self.prefixes.iter().any(|prefix| name.starts_with(prefix))
     }
 }
 
