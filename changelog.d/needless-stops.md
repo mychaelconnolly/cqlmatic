@@ -1,8 +1,5 @@
-- `check` no longer stops `head()` or `tail()` after an ascending sort by `@timestamp` when `accumulate()`, `neighbor()`, `slidingWindow()` or `slidingTimeWindow()` stands between them. These functions keep the order of the events.
-- `check` no longer stops a `table()` after a sort and one of these functions. A note shows how to set the order and the limit of the table. Previously, the advice was to lower the limit of the sort, which changes the calculation.
+- `CQL_SORT_HEAD` also looks behind `accumulate()`, `neighbor()`, `slidingWindow()` and `slidingTimeWindow()`, which keep the order of a sort: `sort(bytes, limit=900) | accumulate(count(as=n)) | head(2)` returns rows from the other end. After an ascending sort by `@timestamp`, `head()` and `tail()` take the expected rows and pass. A `table()` there gets a note on how to set its order and limit. Previously, `check` accepted all of these without a word.
 - `check` gives one finding for `tail()` after a sort on rows without `@timestamp`, and shows the second sort that takes the last rows. Previously, another warning said that `tail()` can return rows from the other end, although it returns none.
 - `check` gives a note and no longer stops a query when `join()` or `match()` keeps one row for each `ProcessGuid`, `TargetProcessId` or `process.entity_id` and a later step compares a time. A process starts and ends once.
 - A comment that accepts a code which stops no query no longer stops the query itself. `check` says that the comment can be removed.
-- `CQL_PAIRED_ROWS` now says that rows with different values in a shared field are lost, as in `[head(2), tail(3)]`. Previously, it said that the list returns every combination.
 - `check` no longer says that a `case` or `match` has no catch-all branch when it has a `*` branch that filters its events.
-- `check` gives a note and no longer stops `table()` before `rdns()`, which keeps every row of the table.
