@@ -1323,11 +1323,10 @@ pub fn output_writes(call: &Call) -> Option<OutputWrites> {
         "lowercase" => {
             let rename = lowercase_writes_names(args);
             if let Some(value) = args.get("field") {
-                if sole_star(value) {
-                    if rename {
-                        writes.dynamic_prefix = Some(String::new());
-                    }
-                } else {
+                // Lowercase letters depend on the locale.
+                if rename && (sole_star(value) || args.contains_key("locale")) {
+                    writes.dynamic_prefix = Some(String::new());
+                } else if !sole_star(value) {
                     writes.fields.extend(
                         fields(value)
                             .into_iter()

@@ -246,6 +246,8 @@ fn lowercase_all_names_opens_the_output_schema() {
         r#"count(as=N)|lowercase("*",include=fields)|select([N,n,other])"#,
         r#"stats({count(as=N)|lowercase("*",include=both)})|select([N,n,other])"#,
         r#"count(as=N)|drop(N)|lowercase("*",include=fields)|select(N)"#,
+        r#"count(as=I)|lowercase(I,include=fields,locale="tr")|select([I,"ı"])"#,
+        r#"stats({count(as=I)|lowercase(I,include=both,locale="tr")})|select([I,"ı"])"#,
     ] {
         let result = check(query, false);
         assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
