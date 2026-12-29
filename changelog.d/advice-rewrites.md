@@ -1,0 +1,8 @@
+- For `sort(size) | head(500)`, check gives the one step that keeps the order: `sort(size, limit=500)`. It gives `table([user], sortby=size, order=desc, limit=500)` for `sort(size) | table([user], limit=500)`, and one sort with several keys for two sorts in a row. Before, the advice about the limit led to the next warning.
+- For a step such as `where port = 443`, `search failed` or `filter status == 500`, the message shows what replaces the whole step, with quotes, names and operators as CQL reads them. A second finding about the same words is left out.
+- When a step reads a field that an earlier step left out, the message names that step and shows how it keeps the field, such as `include=[user]` or `collect(user)`. A filter on the events, as in `count() | port=443`, belongs before the aggregate. A name that differs only in signs or capital letters is corrected, as in `Write status_code.`
+- For `bucket(field=@timestamp, span=1h) | groupBy([_bucket, user])`, the message explains that `bucket()` is an aggregate and shows how to round the time of each event.
+- When a `;` splits the assignments of a `case` branch, the message says where to write `|`. Before, it advised to move the branch.
+- For a regex that ends early at a slash, a piece of JSON such as `"port":443` and a tag written as `##event.kind`, the message shows the form that finds the events.
+- The advice for `unit` in a chart uses the field that the chart returns, and the advice for `coalesce()` covers every quoted field name in the list.
+- For `SELECT user, host FROM logs`, the message shows `select([user, host])`, and `groupBy()` with the keys of the statement for `GROUP BY`.
