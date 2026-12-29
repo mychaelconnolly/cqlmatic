@@ -1,3 +1,4 @@
 - Accept `head()` and `tail()` after an ascending sort on the original event time, including across sequence calculations.
 - Give display-order and limit advice for `table()` after a sorted sequence without blocking the query.
 - Report the missing timestamp once when `tail()` follows a sort on aggregate rows and show how to select the last rows with a reverse sort.
+- Give an informational note about the default one-row cap when `join()` or `match()` uses a process identifier on the lookup side.

@@ -2894,15 +2894,23 @@ impl Checker<'_> {
                                     Some(c),
                                 );
                             }
-                            if let Some(field) = joined_comparison(&args, &p.steps[index + 1..]) {
-                                self.emit(
-                                    "CQL_JOIN_MAX",
-                                    format!(
-                                        "join keeps one matching subquery row per key unless max is set, so the later comparison of {field} may test only one of several matches. Set max=<N> on join(...) to retain multiple matches per key, or, when one summary value per key suffices, aggregate the join subquery to one row per key with groupBy(...)."
-                                    ),
-                                    Some(c),
-                                    true,
-                                );
+                            if let Some((field, process_key)) =
+                                joined_comparison(&args, &p.steps[index + 1..])
+                            {
+                                if process_key {
+                                    self.info(
+                                        "CQL_JOIN_MAX",
+                                        format!("join keeps one matching row per process key before comparing {field}. One row per process is suitable for its start or end event. Set max=N to keep multiple events per process."),
+                                        Some(c),
+                                    );
+                                } else {
+                                    self.emit(
+                                        "CQL_JOIN_MAX",
+                                        format!("join keeps one matching subquery row per key unless max is set, so the later comparison of {field} may test only one of several matches. Set max=<N> on join(...) to retain multiple matches per key, or, when one summary value per key suffices, aggregate the join subquery to one row per key with groupBy(...)."),
+                                        Some(c),
+                                        true,
+                                    );
+                                }
                             }
                             let listed = match args.get("include") {
                                 None => Some(vec![]),
@@ -2974,13 +2982,13 @@ impl Checker<'_> {
                             let includes = catalog::imported_fields(spec.name, &args, columns);
                             let match_warning = table_name.and_then(|table| {
                                 let table_query = self.table_queries.get(table)?;
-                                let field = matched_comparison(
+                                let (field, process_key) = matched_comparison(
                                     &args,
                                     columns,
                                     table_query,
                                     &p.steps[index + 1..],
                                 )?;
-                                match_nrows_warning(table, &field, &args)
+                                match_nrows_warning(table, &field, &args, process_key)
                             });
                             if let Some((msg, warning)) = match_warning {
                                 if warning {
@@ -13841,7 +13849,20 @@ fn ordered_comparison_after(mut joined: BTreeSet<String>, steps: &[Step]) -> Opt
     follow(steps, &mut joined)
 }
 
-fn joined_comparison(args: &BTreeMap<String, &Value>, steps: &[Step]) -> Option<String> {
+fn has_process_key(keys: &BTreeSet<String>) -> bool {
+    keys.iter().any(|key| {
+        let mut parts = key.rsplit('.');
+        let last = parts.next().unwrap_or_default();
+        last.eq_ignore_ascii_case("ProcessGuid")
+            || last.eq_ignore_ascii_case("TargetProcessId")
+            || last.eq_ignore_ascii_case("entity_id")
+                && parts
+                    .next()
+                    .is_some_and(|part| part.eq_ignore_ascii_case("process"))
+    })
+}
+
+fn joined_comparison(args: &BTreeMap<String, &Value>, steps: &[Step]) -> Option<(String, bool)> {
     let keys = catalog::fields(args.get("key").or(args.get("field"))?);
     if args.contains_key("max") {
         return None;
@@ -13853,7 +13874,7 @@ fn joined_comparison(args: &BTreeMap<String, &Value>, steps: &[Step]) -> Option<
         }
         joined = &joined - &repeated_outputs(pipeline, &keys);
     }
-    ordered_comparison_after(joined, steps)
+    ordered_comparison_after(joined, steps).map(|field| (field, has_process_key(&keys)))
 }
 
 const MAX_MATCH_NROWS: u64 = 500;
@@ -13883,9 +13904,16 @@ fn match_nrows_warning(
     table: &str,
     field: &str,
     args: &BTreeMap<String, &Value>,
+    process_key: bool,
 ) -> Option<(String, bool)> {
     let suffix = "Aggregate the table to one row per key or use correlate() for time-bounded event matching.";
     match match_row_cap(args) {
+        MatchRowCap::Default if process_key => Some((
+            format!(
+                "match keeps one matching row per process key from defineTable '{table}' before comparing {field}. One row per process is suitable for its start or end event. Set nrows=N to keep multiple events per process."
+            ),
+            false,
+        )),
         MatchRowCap::Default => Some((
             format!(
                 "match keeps at most 1 row per key from defineTable '{table}' (default nrows=1; maximum {MAX_MATCH_NROWS} with nrows=max), so the later comparison of {field} may miss matches when a key has multiple rows. Set nrows=max (or nrows=<N>), aggregate the table to one row per key with groupBy(...) when one summary value per key suffices, or use correlate() for time-bounded event matching."
@@ -13994,7 +14022,7 @@ fn matched_comparison(
     table_columns: Option<&BTreeSet<String>>,
     table_query: &Pipeline,
     steps: &[Step],
-) -> Option<String> {
+) -> Option<(String, bool)> {
     let cap = match_row_cap(args);
     let effective_limit = match cap {
         MatchRowCap::Invalid => return None,
@@ -14022,7 +14050,7 @@ fn matched_comparison(
         }
         imported = &imported - &repeated_outputs(table_query, &keys);
     }
-    ordered_comparison_after(imported, steps)
+    ordered_comparison_after(imported, steps).map(|field| (field, has_process_key(&keys)))
 }
 
 fn present_after_assign(value: &Value, present: &BTreeSet<String>) -> bool {
