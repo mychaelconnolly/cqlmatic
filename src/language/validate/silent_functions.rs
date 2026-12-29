@@ -1135,7 +1135,7 @@ fn nonnumeric_time_format(mut format: &str) -> bool {
 }
 
 fn format_output(mut format: &str) -> Option<Output> {
-    if format_field_count(format).is_err() {
+    if parse_format_fields(format).is_err() {
         return None;
     }
     let mut literals = String::new();

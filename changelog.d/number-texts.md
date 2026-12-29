@@ -1,2 +1,3 @@
 - Check computed number filters against the text they write, including uppercase scientific notation, and suggest a numeric comparison when the decimal spelling cannot match.
 - Keep pipe-delimited identifiers such as `edge|7` searchable and recognize literal pipes written into raw events or a `top()` rest label.
+- Explain that zero-precision float conversions in `format()` can write scientific notation, and show the integer conversion that keeps every digit.
