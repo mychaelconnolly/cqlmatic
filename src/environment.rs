@@ -888,6 +888,8 @@ pub(crate) type MeasurementKey = (
     time::OffsetDateTime,
     time::OffsetDateTime,
 );
+/// The date of a measurement, and whether an event had the field.
+type Sighting = (MeasurementKey, Option<bool>);
 
 fn measurement_key_in<'a>(
     provenance: impl IntoIterator<Item = &'a Value>,
@@ -2747,10 +2749,7 @@ fn strip_post_clock_incoming_proofs(
 /// Whether two windows end together and start apart, and one search saw something where the other one
 /// found none. Then that one counts: a look at the last minutes does not hide what a search over the
 /// whole day saw.
-pub(crate) fn one_saw_more(
-    (one, seen): (MeasurementKey, Option<bool>),
-    (other, seen_by_other): (MeasurementKey, Option<bool>),
-) -> bool {
+pub(crate) fn one_saw_more((one, seen): Sighting, (other, seen_by_other): Sighting) -> bool {
     let differ = seen.zip(seen_by_other).is_some_and(|(a, b)| a != b);
     differ && one.0 == other.0 && one.1 != other.1
 }
@@ -4350,33 +4349,27 @@ impl DatedSource<'_> {
         Ok((datasets, lists))
     }
 
-    /// When a run last counted a field, whether that says something about its values, and whether an
-    /// event had it. A source names the fields that its newest run measured. A field that an earlier
-    /// run counted has its own date. No event with it can also mean that only a sample was counted.
-    fn counted(
-        &self,
-        name: &str,
-    ) -> Result<Option<(MeasurementKey, bool, Option<bool>)>, Diagnostic> {
+    /// When a run last counted a field, and whether that says something about its values. A source
+    /// names the fields that its newest run measured. A field that an earlier run counted has its own
+    /// date. No event with it can also mean that only a sample was counted. The last part is the
+    /// field's own measurement: its date, and whether an event had the field.
+    fn counted(&self, name: &str) -> Result<Option<(MeasurementKey, bool, Sighting)>, Diagnostic> {
         let (path, is_tag) = measured_field_identity(name);
         let record = self.fields.get(&(id(self.record), path, is_tag));
         let field = record.map(|record| field(record)).transpose()?;
         let seen = (field.as_ref()).and_then(|f| f.coverage.as_ref()?.observed);
+        let (map, created) = (self.map, parse_time(&self.map.pack.created_at)?);
+        let own = field.and_then(|field| {
+            let (ids, window) = (&field.provenance_ids, field.observation_window?);
+            measurement_key_in(map.linked(ids), created, ids, &window)
+        });
         let measured = self.record["evidence"]["measured_fields"].as_array();
         if measured.is_some_and(|names| names.iter().any(|measured| measured == name)) {
-            return Ok(self.key.map(|key| (key, true, seen)));
+            return Ok(self.key.map(|key| (key, true, (own.unwrap_or(key), seen))));
         }
-        let (Some(field), Some(observed)) = (field, seen) else {
-            return Ok(None);
-        };
-        let (map, ids) = (self.map, &field.provenance_ids);
-        let window = field.observation_window.unwrap_or_default();
-        let key = measurement_key_in(
-            map.linked(ids),
-            parse_time(&map.pack.created_at)?,
-            ids,
-            &window,
-        );
-        Ok(key.map(|key| (key, observed, seen)))
+        Ok(own
+            .zip(seen)
+            .map(|(key, observed)| (key, observed, (key, seen))))
     }
 }
 
@@ -4455,14 +4448,10 @@ fn merge_value_lists(
             (None, old) if last.is_none_or(|(key, seen, _)| !seen || Some(key) <= older.key) => old,
             (new, old) => renewed_list(new, old),
         };
-        // An empty list says that the field has no value. It goes when one of two searches whose
-        // windows end together saw the field. A merge without dates keeps every list.
+        // An empty list says that the field has no value. It goes with the search that saw none. A
+        // merge without dates keeps every list.
         let one_saw = dated
-            && last
-                .zip(before)
-                .is_some_and(|((last, _, seen), (key, _, other))| {
-                    last.0 == key.0 && seen.zip(other).is_some_and(|(a, b)| a != b)
-                });
+            && (last.zip(before)).is_some_and(|((.., one), (.., other))| one_saw_more(one, other));
         let list = list.filter(|list| !(one_saw && list.values.is_empty()));
         // `datasets` holds this list too, but cannot say that it lacks some.
         let twice = |l: &RecordKind| l.field == DATASET && l.values_only && !l.truncated;
