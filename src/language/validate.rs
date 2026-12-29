@@ -4433,7 +4433,7 @@ impl Checker<'_> {
                         if retaining_filter {
                             self.emit(
                                 "CQL_CONSTANT_TEST",
-                                "regex() with strict=false matches every event in this condition. Omit strict=false to test for a match.",
+                                "regex() with strict=false returns true for every event. Omit strict=false to test for a match.",
                                 Some(c),
                                 true,
                             );
@@ -4458,7 +4458,7 @@ impl Checker<'_> {
                     {
                         self.emit(
                             "CQL_CONSTANT_TEST",
-                            "parseXml() in this condition matches every event, even when it cannot read the XML. Run it in its own earlier step and test a field from the XML.",
+                            "parseXml() in this condition returns true for every event, even when it cannot read the XML. Run it in its own earlier step and test a field from the XML.",
                             Some(c),
                             true,
                         );
