@@ -404,6 +404,11 @@ fn fixed_members_and_unprefixed_json() {
             "ipLocation(peer) | asn(peer) | groupBy(peer.org)",
             "asn(peer)",
         ),
+        (
+            "ipLocation(peer) | rename(peer.country, as=land) | groupBy(peer.country_name)",
+            "ipLocation(peer) | rename(peer.country, as=land) | groupBy(land)",
+            "Read land, peer.city",
+        ),
     ] {
         warns(bad, "CQL_UNWRITTEN_MEMBER", hint);
         ready(good);

@@ -167,6 +167,10 @@ CQL_TIME_BUCKET_SERIES_LIMIT host match { "x" => curve := "web"; * => curve := n
 CQL_UNWRITTEN_MEMBER parseUrl(link) | rename(link.host, as=server) | groupBy(link.domain) >> parseUrl(link) | rename(link.host, as=link.domain) | groupBy(link.domain)
 CQL_OR_NO_EFFECT hue=x | sort(@timestamp, limit=?{rows=10}) | mark=y or hue=z >> hue=x | sort(@timestamp, limit=?{rows=10}) | mark=y or tint=z
 CQL_SUBSTRING_LENGTH length(username) | part := text:substring(name, end=4) >> length(name) | part := text:substring(name, end=4)
+CQL_DEFAULT_OUTPUT base64Decode(payload) | parseJson(note, prefix="n.") | _decoded=* >> base64Decode(payload) | parseJson(note, prefix="_") | _decoded=*
+CQL_DROPPED_FIELD drop([owner]) | !regex("by (?<owner>.+)", field=note) | owner=* >> drop([owner]) | regex("by (?<owner>.+)", field=note) | owner=*
+CQL_DROPPED_FIELD select([src]) | join({ kind=b | select([src, size]) }, field=src, include=[size]) | host=* >> select([src]) | join({ kind=b | select([src, host]) }, field=src, include=[host]) | host=*
+CQL_JOIN_MAX kind=a | join({ kind=b | groupBy([src.ip, site], limit=max) | lower(site, as=src) }, field=src.ip, include=[_count]) | _count > 5 >> kind=a | join({ kind=b | groupBy(src.ip, limit=max) | lower(src.ip, as=src) }, field=src.ip, include=[_count]) | _count > 5
 "#;
 
 /// These have to come first, so nothing is added in front of them.
