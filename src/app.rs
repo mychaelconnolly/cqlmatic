@@ -12829,10 +12829,15 @@ fn measurement_precedes_observation(
     };
     // The window that ends later wins, as when two maps are merged.
     if let Some(measured) = dated {
-        return matches!(
-            (environment::parse_time(&observation.end), environment::parse_time(&observation.retrieved_at)),
-            (Ok(end), Ok(retrieved)) if measured < (end, start, retrieved)
-        );
+        let (Ok(end), Ok(retrieved)) = (
+            environment::parse_time(&observation.end),
+            environment::parse_time(&observation.retrieved_at),
+        ) else {
+            return false;
+        };
+        let search = (end, start, retrieved);
+        return measured < search
+            || environment::one_saw_more((search, Some(true)), (measured, Some(false)));
     }
     let Ok(created) = environment::parse_time(&pack.created_at) else {
         return false;

@@ -46,9 +46,10 @@ impl Record {
         self.stale_proof || self.marked
     }
 
-    /// The later measurement stays, and any measurement replaces none. An undated "seen" gives way
-    /// to a dated "seen", not to a dated "not seen". An undated "not seen" and an old record give
-    /// way only to a window that starts after the held map was written.
+    /// The later measurement stays, and any measurement replaces none. Of two windows that end
+    /// together and start apart, the one with a "seen" stays. An undated "seen" gives way to a dated
+    /// "seen", not to a dated "not seen". An undated "not seen" and an old record give way only to a
+    /// window that starts after the held map was written.
     fn gives_way_to(&self, new: &Record) -> bool {
         let (Some(seen), Some((start, end))) = (new.seen, new.dated) else {
             return false;
@@ -56,6 +57,7 @@ impl Record {
         match (self.seen, self.dated) {
             _ if self.old() => start > WRITTEN,
             (None, _) => true,
+            (Some(held), Some((from, to))) if (end, held) == (to, !seen) && start != from => seen,
             (_, Some((from, to))) => (end, start) >= (to, from),
             (Some(false), None) => start > WRITTEN,
             (Some(true), None) => seen,

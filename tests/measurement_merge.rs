@@ -2818,3 +2818,63 @@ fn direct_merge_resolves_array_shape_contradictions_conservatively_with_notices(
         "{notices:?}"
     );
 }
+
+/// Two windows end together. A search that saw nothing over one of them does not hide what the
+/// search over the other one saw, whichever came first.
+#[test]
+fn a_zero_does_not_hide_what_a_search_with_the_same_end_saw() {
+    let (day, quarter) = ("2026-01-02T00:00:00Z", "2026-01-02T23:45:00Z");
+    let measured = |start: &str, retrieved: &str, observed| {
+        let (id, end) = ("env:repo:events", "2026-01-03T00:00:00Z");
+        dated_source_pack(
+            id, "events", start, end, retrieved, retrieved, observed, true,
+        )
+    };
+    for (zero, seen) in [(quarter, day), (day, quarter)] {
+        for zero_first in [true, false] {
+            let (earlier, later) = ("2026-01-03T01:00:00Z", "2026-01-04T00:00:00Z");
+            let dates = if zero_first {
+                (earlier, later)
+            } else {
+                (later, earlier)
+            };
+            let (zero, seen) = (
+                measured(zero, dates.0, false),
+                measured(seen, dates.1, true),
+            );
+            let (old, new) = if zero_first {
+                (&zero, &seen)
+            } else {
+                (&seen, &zero)
+            };
+            let (merged, notices) = environment::merge_with_notices(old, new).unwrap();
+            let import = |one, other| {
+                let import = environment::import_update(one, other, &BTreeSet::new()).unwrap();
+                (import.not_applied.len(), import.pack)
+            };
+            let (applied, kept) = (import(&zero, &seen), import(&seen, &zero));
+            assert_eq!((applied.0, kept.0), (0, 2));
+            for map in [&merged, &applied.1, &kept.1] {
+                let (source, field) = (&map.data.sources[0], &map.data.fields[0]);
+                assert_eq!(source["evidence"], seen.data.sources[0]["evidence"]);
+                assert_eq!(field["coverage"]["observed"], true);
+                let window = &seen.data.fields[0]["observation_window"];
+                assert_eq!(field["observation_window"], *window);
+            }
+            let codes: Vec<_> = notices.iter().map(|notice| &*notice.code).collect();
+            if zero_first {
+                assert!(codes.is_empty(), "{notices:?}");
+                continue;
+            }
+            let expected = [
+                "SOURCE_MEASUREMENT_NOT_APPLIED",
+                "FIELD_MEASUREMENT_NOT_APPLIED",
+            ];
+            assert_eq!(codes, expected);
+            for notice in notices {
+                let reason = "the map holds a positive result over a window with the same end";
+                assert!(notice.message.contains(reason), "{}", notice.message);
+            }
+        }
+    }
+}

@@ -723,10 +723,11 @@ fn a_dated_negative_is_overruled_by_a_search_over_a_later_window_even_an_overlap
             "2026-02-04T00:00:00Z",
             false,
         ),
+        // The run looked at the last 15 minutes of the searched day.
         (
             "2026-02-01T23:45:00Z/2026-02-02T00:00:00Z",
             "2026-02-02T12:00:00Z",
-            false,
+            true,
         ),
         (
             "2026-01-01T00:00:00Z/2026-02-02T06:00:00Z",

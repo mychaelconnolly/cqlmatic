@@ -228,13 +228,20 @@ fn play(
             }
         }
 
-        for current in [
-            sources.entry(count.repo).or_insert(count),
-            fields.entry((count.repo, count.field)).or_insert(count),
-        ] {
-            if count.window > current.window {
-                *current = count;
-            }
+        let current = sources.entry(count.repo).or_insert(count);
+        if count.window > current.window {
+            *current = count;
+        }
+        let current = fields.entry((count.repo, count.field)).or_insert(count);
+        // Of two windows that end together, the one that saw the field counts.
+        let ends = [count, *current].map(|count| window(count.window).1);
+        let counts = if ends[0] == ends[1] && count.seen != current.seen {
+            count.seen
+        } else {
+            count.window > current.window
+        };
+        if counts {
+            *current = count;
         }
 
         if matches!(rule, Rule::Exact) {
