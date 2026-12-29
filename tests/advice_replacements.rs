@@ -1409,6 +1409,10 @@ fn a_sql_statement_gives_its_own_columns_and_keys() {
             "Use select() to project fields. Try a form",
         ),
         (
+            "SELECT dock FROM ships WHERE load = 5 LIMIT 5",
+            "Use select() to project fields. Try a form",
+        ),
+        (
             "SELECT dock FROM ships LIMIT 5",
             "Use select() to project fields. Try a form",
         ),

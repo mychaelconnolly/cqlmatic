@@ -2504,13 +2504,6 @@ fn aggregates(parts: &[&str]) -> Option<Vec<String>> {
 
 /// The condition, and the columns or the keys, of a statement `SELECT columns FROM source`.
 fn sql_statement(columns: &[&str], source: &[&str], bucketed: bool) -> Option<String> {
-    if source.iter().any(|word| {
-        ["having", "limit", "offset", "order", "union"]
-            .iter()
-            .any(|clause| word.eq_ignore_ascii_case(clause))
-    }) {
-        return None;
-    }
     let (source, keys) = clause(source, "group");
     let ([_], condition) = clause(source, "where") else {
         return None;
