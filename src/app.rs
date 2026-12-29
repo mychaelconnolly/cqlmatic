@@ -4201,8 +4201,9 @@ fn scan_call(
                             });
                         } else {
                             let use_ = match function {
-                                "default" => None,
-                                "count" | "length" => Some(ArrayFieldUse::Count),
+                                // CQL_ARRAY_NO_OUTPUT reports length() with its replacement.
+                                "default" | "length" => None,
+                                "count" => Some(ArrayFieldUse::Count),
                                 "table" | "select" | "groupBy" | "top" | "timeChart"
                                 | "collect" => Some(ArrayFieldUse::Projection),
                                 "regex" => Some(ArrayFieldUse::Filter),

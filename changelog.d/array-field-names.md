@@ -1,2 +1,2 @@
-- Warn when a query uses a whole-array name like `"tags[]"` as a field, and suggest an indexed field or an array operation.
-- Track exact `drop()` names separately from `array:drop()`, so the checker keeps scalar fields, object members and nested elements that the query leaves in place.
+- `check` warns when a filter or a field argument names a whole array, as in `"tags[]"=admin` or `table("tags[]")`. No field has that name, because the elements are stored as `tags[0]`, `tags[1]` and so on. The warning shows a way that works in that place, such as `array:contains()`, `concatArray()`, `array:length()` or an indexed field. Previously, `check` said nothing.
+- `check` follows what array removal leaves in place. `array:drop("tags[]")` removes the plain elements and keeps members such as `tags[0].name`, and `drop(["tags[]"])` removes only a field with that exact name. Previously, a read of what is still there was stopped with `CQL_DROPPED_FIELD`.

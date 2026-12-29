@@ -409,7 +409,6 @@ fn whole_array_names_in_field_positions_warn_with_a_repair() {
         (r#"in("labels[]", values=[5])"#, "array:contains("),
         (r#"regex("ready", field="labels[]")"#, "array:contains("),
         (r#"lower("labels[]")"#, "labels[0]"),
-        (r#"length("labels[]")"#, "array:length("),
         (r#"getField("labels[]")"#, "labels[0]"),
         (r#"copied := getField("labels[]")"#, "labels[0]"),
         (r#"collect(["labels[]"])"#, "concatArray("),
@@ -459,7 +458,6 @@ fn array_arguments_and_known_literal_field_names_do_not_warn() {
     for query in [
         r#""labels[]" := 1 | "labels[]"=1 | select(["labels[]"])"#,
         r#"default(field="labels[]", value=0) | count("labels[]")"#,
-        r#""labels[]" := "abc" | length("labels[]")"#,
         r#""labels[]" := 1 | drop(["labels[]"])"#,
         r#""labels[]" := 1 | drop(["labels[]"]) | "labels[]"=*"#,
         r#"labels := 1 | labels[0] := 2 | drop(["labels"])"#,
