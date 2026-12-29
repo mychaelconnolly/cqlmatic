@@ -119,6 +119,12 @@ pub(in crate::language) fn message(
     )
 }
 
+/// Whether no comparison in `form` has a word on its right that can also be a field.
+fn compares_values(form: &str) -> bool {
+    parser::read_query(form)
+        .is_some_and(|pipeline| parser::bare_comparisons(&pipeline, form).is_empty())
+}
+
 fn where_message(query: &str, range: Range<usize>, form: String) -> Option<String> {
     if !super::checked_filter_edit(query, range.clone(), &form) {
         return None;
@@ -739,7 +745,8 @@ fn suggestion(source: &str, after_pipe: bool, bucketed: bool) -> Option<Suggesti
             let own = percent_like(body)
                 .or_else(|| (command == "where").then(|| where_filter(body))?)
                 .or_else(|| comparison(&command, body))
-                .or_else(|| word_condition(body));
+                .or_else(|| word_condition(body))
+                .or_else(|| where_filter(body).filter(|form| compares_values(form)));
             if own.is_none()
                 && command == "search"
                 && let Some(form) = single_search_text(body).or_else(|| search_terms(body))

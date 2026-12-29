@@ -501,6 +501,24 @@ fn a_borrowed_filter_step_is_replaced_as_a_whole() {
             "dock=\"a\"",
         ),
         (
+            "kind=ship | filter load == 5",
+            "CQL_SYNTAX",
+            "filter load == 5",
+            "load=5",
+        ),
+        (
+            "kind=ship | search load == 5 or load == 6",
+            "CQL_SYNTAX",
+            "search load == 5 or load == 6",
+            "(load=5 or load=6)",
+        ),
+        (
+            "kind=ship | groupBy(dock, function=count(as=n)) | having n == 5",
+            "CQL_SYNTAX",
+            "having n == 5",
+            "n=5",
+        ),
+        (
             "kind=ship | groupBy(dock) | having dock contains \"a\"",
             "CQL_FREE_TEXT_AFTER_AGGREGATE",
             "having dock contains \"a\"",
@@ -560,6 +578,22 @@ fn a_replaced_step_has_no_second_finding() {
         "{result:?}"
     );
     assert_eq!(codes(query), ["CQL_BARE_COMMAND_WORD", "CQL_SORT_HEAD"]);
+    // Who says that the words are right as written gets the finding about them.
+    let query = "rule.name=*\n| rex field=rule.name \"^(?<kind>[a-z]+)\"";
+    assert_eq!(codes(query), ["CQL_BARE_COMMAND_WORD"]);
+    let accepted =
+        format!("{query}\n// cqlmatic accept CQL_BARE_COMMAND_WORD: the events hold these words");
+    let found = codes(&accepted);
+    assert!(
+        found.iter().any(|code| code == "CQL_FIELD_COMPARE_LITERAL"),
+        "{found:?}"
+    );
+    // For a word on the right, the filter could mean a text or a field.
+    advises(
+        "kind=ship | filter crew == dock",
+        "CQL_SYNTAX",
+        "Try a form",
+    );
     // A field that is compared outside the replaced step keeps its warning.
     assert_eq!(
         codes(r#"rule.name=* | rex field=dock "^(?<kind>[a-z]+)" | crew=rule.name"#),
