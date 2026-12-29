@@ -1,1 +1,0 @@
-- Speed up pack imports and inventory status by reusing the active pack and checking archived snapshots by digest. Imports previously reread and replayed retained evidence several times.

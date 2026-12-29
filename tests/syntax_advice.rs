@@ -99,6 +99,18 @@ const REPLACED: &[Row] = &[
     ("user == \"bob\"", "A filter has no == sign", "user=\"bob\""),
     ("user == /^bob/i", "A filter has no == sign", "user=/^bob/i"),
     (
+        "host!~/^\\d+$/",
+        "A filter has no !~ sign",
+        "host!=/^\\d+$/",
+    ),
+    (
+        "x=1 host!~/^\\[?[a-f:]+$/i",
+        "A filter has no !~ sign",
+        "host!=/^\\[?[a-f:]+$/i",
+    ),
+    ("host~/^(a|b)$/", "A filter has no ~ sign", "host=/^(a|b)$/"),
+    ("!host~/^a$/", "A filter has no ~ sign", "host!=/^a$/"),
+    (
         "user <> \"bob\"",
         "A filter has no <> sign",
         "user!=\"bob\"",
@@ -1000,6 +1012,22 @@ fn messages_for_unread_text_depend_on_the_form() {
         ),
         (
             "user not = \"bob\"",
+            Outcome::Invalid,
+            "Expected a filter value.",
+        ),
+        // The next name would be the name of a parameter.
+        (
+            "host=web? user=bob",
+            Outcome::Invalid,
+            "Put values containing ? in double quotes, or supply a parameter name.",
+        ),
+        (
+            "#repo=main? #type=web | count()",
+            Outcome::Invalid,
+            "Put values containing ? in double quotes, or supply a parameter name.",
+        ),
+        (
+            "host=?name =bob",
             Outcome::Invalid,
             "Expected a filter value.",
         ),

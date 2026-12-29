@@ -872,8 +872,11 @@ fn read_inventory_state(selected: &Selected) -> Result<InventoryState, Diagnosti
 }
 
 fn parse_inventory_state(data: &[u8]) -> Result<InventoryState, Diagnostic> {
-    let state: InventoryState = serde_json::from_slice(data)
-        .map_err(|_| input_error("Inventory state is invalid JSON."))?;
+    let state: InventoryState = serde_json::from_slice(data).map_err(|_| {
+        input_error(
+            storage::misplaced_file(data, false).unwrap_or("Inventory state is invalid JSON."),
+        )
+    })?;
     state.validate()?;
     Ok(state)
 }

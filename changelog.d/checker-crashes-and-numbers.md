@@ -1,2 +1,0 @@
-- Prevent crashes when checking aggregate lists or Unicode unit names, and allow aggregate list outputs to share an identical constant.
-- Accept quoted numbers and numeric parameter values. Report stray wildcards, misplaced declarations after unresolved calls, and dropped fields when an option-like name is intentional.

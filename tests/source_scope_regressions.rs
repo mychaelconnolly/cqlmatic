@@ -1165,6 +1165,49 @@ fn exact_namespace_keeps_stale_negative_and_measured_absent_outcomes() {
 }
 
 #[test]
+fn evidence_from_a_source_with_a_named_event_counts_when_the_filters_let_the_event_pass() {
+    let mut data = data();
+    data.sources[0]["selectors"] = json!({"repo": REPO, "type": "logs", "event_family": "ProcB"});
+    // Filters on the event select sources when the map lists the event names of any source.
+    data.sources.push(json!({
+        "id": "env:repo:other_repo",
+        "kind": "repo",
+        "name": "other_repo",
+        "inventory_status": "observed-only",
+        "selectors": {"repo": "other_repo", "type": "logs"},
+        "relationship": {"record_kinds": [
+            {"field": "#event_simpleName", "values": ["ProcA", "ProcB"], "truncated": false}
+        ]},
+        "evidence": {"observed": true},
+        "provenance_ids": ["prov:synthetic"]
+    }));
+    let pack = pack(data);
+    let excluded = "No mapped source matches these filters.";
+    let open = "The map cannot confirm the tag filters for #repo=scope_example #type=logs.";
+    for (filter, basis) in [
+        ("#event_simpleName=ProcB", OBSERVED),
+        ("#event_simpleName!=ProcA", OBSERVED),
+        ("!in(#event_simpleName, values=[ProcA])", OBSERVED),
+        ("in(#event_simpleName, values=[ProcA, ProcB])", OBSERVED),
+        ("#event_simpleName=ProcB #Vendor!=x", OBSERVED),
+        ("#event_simpleName!=ProcA #Vendor!=x", OBSERVED),
+        ("#event_simpleName=ProcA", excluded),
+        ("#event_simpleName!=ProcB", excluded),
+        ("in(#event_simpleName, values=[ProcA])", excluded),
+        ("!in(#event_simpleName, values=[ProcB])", excluded),
+        ("#event_simpleName!=ProcB #Vendor!=x", excluded),
+        ("#event_simpleName=/^ProcA$/", open),
+        ("#event_simpleName=/^ProcA$/ #Vendor!=x", open),
+    ] {
+        let query = format!("#repo={REPO} #type=logs | {filter} | aid=* | count()");
+        let result = check(&query, &pack);
+        assert_ne!(result.outcome, Outcome::Invalid, "{filter}: {result:?}");
+        let found = &result.grounding.basis["scope_example:logs:aid"];
+        assert!(found.starts_with(basis), "{filter}: {found}");
+    }
+}
+
+#[test]
 fn contradictory_literal_event_family_does_not_supply_grounding() {
     let mut data = data();
     data.sources[0]["selectors"]["event_family"] = json!("ProcessEvent");

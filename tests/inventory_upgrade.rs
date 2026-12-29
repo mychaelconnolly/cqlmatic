@@ -18,7 +18,7 @@ use std::{
 #[path = "support/inventory_release.rs"]
 mod released;
 
-const PREVIOUS_PRODUCER: &str = "0.1.19";
+const PREVIOUS_PRODUCER: &str = "0.1.20";
 
 struct Temp(PathBuf);
 impl Temp {
@@ -941,6 +941,12 @@ fn genuine_version_0118_timed_out_attempt_allows_unrelated_scout() {
 #[ignore = "Set CQLMATIC_V0119_BINARY to the unmodified release executable and run with CQLmatic 0.1.20 or later"]
 fn genuine_version_0119_timed_out_attempt_allows_unrelated_scout() {
     assert_v6_timeout_allows_unrelated_scout("CQLMATIC_V0119_BINARY", "0.1.19");
+}
+
+#[test]
+#[ignore = "Set CQLMATIC_V0120_BINARY to the unmodified release executable and run with CQLmatic 0.2.0 or later"]
+fn genuine_version_0120_timed_out_attempt_allows_unrelated_scout() {
+    assert_v6_timeout_allows_unrelated_scout("CQLMATIC_V0120_BINARY", "0.1.20");
 }
 
 fn assert_v6_timeout_allows_unrelated_scout(variable: &str, version: &str) {

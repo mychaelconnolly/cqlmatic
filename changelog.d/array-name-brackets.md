@@ -1,2 +1,0 @@
-- Check now stops at an array name with brackets in `concatArray()` and `split()`. `concatArray("tags[]")` and `split("tags[]")` run without an error but write nothing. The message shows the call with the plain name, such as `split(tags)`.
-- When a step reads the output of `collect()` as an array, the message now says that it is one text and how to make an array of it.

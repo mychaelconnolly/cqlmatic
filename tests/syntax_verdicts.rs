@@ -1333,6 +1333,55 @@ fn foreign_filter_words_keep_language_acceptance_but_require_a_fix() {
             "CommandLine=/enc/i",
         ),
         (
+            "host!~/en c|x/i",
+            "CQL_OPERATOR_TEXT",
+            "Write host!=/en c|x/i.",
+        ),
+        ("host!~ /enc/", "CQL_OPERATOR_TEXT", "Write host!=/enc/."),
+        ("host !~/enc/", "CQL_OPERATOR_TEXT", "Write host!=/enc/."),
+        ("host~/enc/", "CQL_OPERATOR_TEXT", "Write host=/enc/."),
+        ("host~ /enc/", "CQL_OPERATOR_TEXT", "Write host=/enc/."),
+        (
+            "CommandLine ~/enc/",
+            "CQL_OPERATOR_TEXT",
+            "Write CommandLine=/enc/.",
+        ),
+        (
+            "not host~/enc/",
+            "CQL_OPERATOR_TEXT",
+            "Write not host=/enc/.",
+        ),
+        (
+            r#"host!~"enc""#,
+            "CQL_OPERATOR_TEXT",
+            r"Write host!=/\Aenc\z/i.",
+        ),
+        (
+            r#"host ~ "enc""#,
+            "CQL_OPERATOR_TEXT",
+            r#"For the whole value, write host="enc". For a regex, write host=/enc/."#,
+        ),
+        (
+            r#"host ~ "en*""#,
+            "CQL_OPERATOR_TEXT",
+            r#"For the whole value, write host="en*". For a regex, write host=/en*/."#,
+        ),
+        (
+            r#"host !~ "en.*""#,
+            "CQL_OPERATOR_TEXT",
+            r#"For the whole value, write host!="en.*". For a regex, write host!=/en.*/."#,
+        ),
+        (
+            r#"host !~ "enc.exe""#,
+            "CQL_OPERATOR_TEXT",
+            r"For the whole value, write host!=/\Aenc\.exe\z/i. For a regex, write host!=/enc.exe/.",
+        ),
+        (
+            r#"host !=~ "enc""#,
+            "CQL_OPERATOR_TEXT",
+            r#"For the whole value, write host!="enc". For a regex, write host!=/enc/."#,
+        ),
+        (
             "status between 400 and 499",
             "CQL_OPERATOR_TEXT",
             "(status>=400 status<=499)",
@@ -1434,6 +1483,16 @@ fn foreign_filter_words_keep_language_acceptance_but_require_a_fix() {
             "CQL_OPERATOR_TEXT",
             "Write (status>=400 status<=499).",
         ),
+        (
+            "status between 400 and 499 or status=500",
+            "CQL_OPERATOR_TEXT",
+            "Write (status>=400 status<=499).",
+        ),
+        (
+            r#"user.name contains "adm" or user.name=root"#,
+            "CQL_OPERATOR_TEXT",
+            "Write user.name=/adm/i.",
+        ),
     ] {
         let result = check(query);
         assert_eq!(
@@ -1449,6 +1508,9 @@ fn foreign_filter_words_keep_language_acceptance_but_require_a_fix() {
                 .any(|d| d.code == code && d.message.contains(hint)),
             "{query}: {result:?}"
         );
+        // Another message would suggest something else for a word of the phrase.
+        let mut codes = result.diagnostics.iter().map(|d| d.code.as_str());
+        assert!(codes.all(|code| code != "CQL_OR_FREE_TEXT"), "{query}");
     }
     // These messages also say how to keep a search for the words.
     for query in [
@@ -1864,6 +1926,15 @@ fn or_with_bare_text_warns_before_aggregate() {
             result.diagnostics
         );
     }
+    // A bare null beside a comparison most likely stands for a field that is absent.
+    for query in ["user=root or null", "x=1 | user is NULL or user=root"] {
+        let result = check(query);
+        let mut messages = result.diagnostics.iter().map(|d| &d.message);
+        assert!(
+            messages.any(|text| text.contains("write user!=*.")),
+            "{query}"
+        );
+    }
     let post = check("count() | a = \"1\" or \"2\"");
     assert_eq!(post.validation.status, Acceptance::Rejected);
     assert!(
@@ -1933,6 +2004,153 @@ fn regex_windows_path_single_backslash_warns() {
             "{quiet}: {:?}",
             result.diagnostics
         );
+    }
+}
+
+#[test]
+fn a_regex_that_is_escaped_twice_names_the_single_form() {
+    let path_warnings = |query: &str| {
+        let result = check(query);
+        assert_eq!(
+            result.validation.status,
+            Acceptance::Accepted,
+            "{query}: {result:?}"
+        );
+        let found: Vec<_> = result
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.code == "CQL_REGEX_PATH_ESCAPE")
+            .map(|d| d.message)
+            .collect();
+        assert_eq!(
+            result.outcome == Outcome::NeedsFix,
+            !found.is_empty(),
+            "{query}: {found:?}"
+        );
+        found
+    };
+    let warning = |form: &str| {
+        format!(
+            "This regex escapes some characters twice, so it asks for a backslash that the text does not have. {form}"
+        )
+    };
+    // These patterns are right. Copied from JSON, each backslash stands there twice.
+    for right in [
+        r"^HKLM\\",
+        r"^CORP\\admin$",
+        r"C:\\Temp",
+        r"^[A-Z]:\\$",
+        r"\\tool\\other\.exe$",
+        r"^(tool|other)\.exe$",
+        r"(^|\\)tool\.exe$",
+        r"^(.*\\)?(tool|other)\.exe$",
+        r".*(\\tool\.exe|\\other(\.exe)?)$",
+        r"^\\Device\\Volume\d+\\Windows",
+        r"^\\\\server\\share\\tool\.exe$",
+        r"C:\\Program Files \(x86\)\\",
+        r"C:\\\$Recycle\.Bin\\",
+        r"Users\\\w+\\Desktop",
+        r"Users\\[^\\]+\\AppData",
+        r"Users\\[\w.-]+\\Data\\.*\.(ps1|bat)$",
+        r"\bData\\(Local|Roaming)\\",
+        r"^LOCAL\sSERVICE\\\d{4}$",
+        r"[\\\/]etc[\\\/]tool\.sh$",
+        r"(^|\s)-enc\s+[A-Za-z0-9+\/]{20}",
+        r"tool(\.exe)?\s+\/c\s+other",
+    ] {
+        assert!(
+            path_warnings(&format!("path=/{right}/i")).is_empty(),
+            "{right}"
+        );
+        // A slash inside the literal keeps its own escape.
+        let twice = right.replace('\\', r"\\").replace(r"\\/", r"\/");
+        assert_eq!(
+            path_warnings(&format!("path=/{twice}/i")),
+            [warning(&format!("Write /{right}/i."))],
+            "{twice}"
+        );
+    }
+    // Only some of the backslashes stand there twice.
+    for (written, single) in [
+        (r"/\\\\tool\.exe$/i", r"/\\tool\.exe$/i"),
+        (r"/\\tool\\.exe$/i", r"/\\tool\.exe$/i"),
+        (r"/\\(tool|other)\\.exe$/", r"/\\(tool|other)\.exe$/"),
+        (
+            r"/^(.*\\\\)?(tool|other)\.exe$/i",
+            r"/^(.*\\)?(tool|other)\.exe$/i",
+        ),
+        (
+            r"/\\(Temp|Data\\\\Local\\\\Temp)\\/",
+            r"/\\(Temp|Data\\Local\\Temp)\\/",
+        ),
+        (r"/C:\\\\Windows\\system32/", r"/C:\\Windows\\system32/"),
+        (
+            r"/^C:\\\\Program Files \\(x86\\)\\\\.*\.exe$/",
+            r"/^C:\\Program Files \(x86\)\\.*\.exe$/",
+        ),
+        (r"/\\tool\\.exe\\s+run/", r"/\\tool\.exe\s+run/"),
+        (r"/\\[a-z]+\\[^\\]+\\.exe$/", r"/\\[a-z]+\\[^\\]+\.exe$/"),
+        (r"/\\tool(\\.exe)?$/", r"/\\tool(\.exe)?$/"),
+        (r"/\\temp\\.*\\d+\\.log$/", r"/\\temp\\.*\d+\.log$/"),
+        // Some are escaped more than twice.
+        (r"/\\tool\\\\.exe$/", r"/\\tool\.exe$/"),
+        (r"/C:\\\\\\\\Windows/", r"/C:\\Windows/"),
+    ] {
+        for (before, after) in [
+            ("path=", " | count()"),
+            ("path!=", ""),
+            ("kind=a | case { path=", " | seen := 1; * }"),
+        ] {
+            let found = path_warnings(&format!("{before}{written}{after}"));
+            assert_eq!(found, [warning(&format!("Write {single}."))], "{written}");
+            assert!(path_warnings(&format!("{before}{single}{after}")).is_empty());
+        }
+    }
+    // These do not tell which backslashes stand for a separator.
+    for unclear in [
+        r"path=/move\\(\\d+,\s*\\d+\\)/",
+        r"path=/tool(\\[1\\])?\\.exe$/",
+        r"path=/\\x64\\d+\\.log$/",
+        // Without the spare backslash, the slash would end the regex.
+        r"path=/tool\\.exe\\\/run/",
+    ] {
+        assert_eq!(
+            path_warnings(unclear),
+            [warning(
+                r"Write \\ where the text has a backslash, and one backslash in escapes such as \. and \s."
+            )],
+            "{unclear}"
+        );
+    }
+    for quiet in [
+        // A network path starts with two backslashes.
+        r"path=/\\\\[^\\]+\\(ADMIN\$|C\$)/",
+        r"path=/^\\\\server\\share\\tool\.exe/",
+        r"path=/copy\s+\\\\.*\\share/",
+        r"path=/file:\\\\server/",
+        r"path=/\\\\srv\.sh\\share/",
+        // The second backslash is optional, or one of two alternatives.
+        r"path=/Windows\\\\?System32/",
+        r"path=/Windows\\{1,2}System32/",
+        r"path=/Windows\\+System32/",
+        r"path=/(\\|\\\\)tool\.exe/",
+        r"path=/(^|[\\\\\/])tool(\.exe)?$/",
+        // The match can start behind an optional group.
+        r"path=/(.*\\\\)?tool\.exe$/",
+        r"path=/.*(\\\\)?tool\.exe$/",
+        r"path=/\Q\\server\\share\E/",
+        // Folders can start with a dot or with a letter of an escape.
+        r"path=/\\Temp\\.net\\tool/",
+        r"path=/\\bin\\data\\sub\\win/",
+        r"path=/\\(w|c)script\.exe$/",
+        r"path=/\\.exe$/",
+        // The text of a JSON event has two backslashes, also in a value that the query cuts out of it.
+        r"@rawstring=/Windows\\\\System32/",
+        r"/Windows\\\\System32/",
+        r#"regex("\"path\":\"(?<path>[^\"]+)") | path=/C:\\\\Windows/"#,
+        r"path := @rawstring | path=/C:\\\\Windows/ | count()",
+    ] {
+        assert!(path_warnings(quiet).is_empty(), "{quiet}");
     }
 }
 

@@ -1,1 +1,0 @@
-- Clarify which data Full discovery can see, what a parent account can include, and what to check when signing in or matching sensor events.

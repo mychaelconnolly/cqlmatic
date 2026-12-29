@@ -379,7 +379,15 @@ fn colon_filters_and_literal_colons() {
         let query = format!("{filter} failed");
         warns(&query, OPERATOR, r#"process.name="cmd.exe""#, filter);
     }
-    for query in ["objectArray:eval", "path=~/bin/x"] {
+    for query in [
+        "objectArray:eval",
+        "path=~/bin/x",
+        "bash ~/bin/",
+        "bash ~/.ssh/config",
+        "user~/bin/x",
+        r#""~/bin/""#,
+        "PROGRA~1",
+    ] {
         assert!(!check(query).diagnostics.iter().any(|d| d.code == OPERATOR));
     }
     for query in [

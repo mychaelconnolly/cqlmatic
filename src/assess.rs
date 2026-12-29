@@ -1434,7 +1434,8 @@ fn nests(value: &Value) -> bool {
     }
 }
 
-fn rejects_all(pipeline: &Pipeline) -> bool {
+/// Whether this arm of a `case` or `match` lets no event through.
+pub(crate) fn rejects_all(pipeline: &Pipeline) -> bool {
     let semantic_steps: Vec<_> = pipeline.steps.iter().map(Step::semantic).collect();
     for step in semantic_steps.iter().rev() {
         let step = step.as_ref();

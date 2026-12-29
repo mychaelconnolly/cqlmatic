@@ -1,4 +1,0 @@
-- `generate` accepts text and regex searches as alternatives. For example, `show events where command contains "whoami" or command contains "nltest"` writes `(command = /whoami/ OR command = /nltest/)`. A typed negated regex with `missing: include` works too. Previously, generation refused both.
-- In an English counting request, a condition on `_count` filters the result, as in `count events by user where _count > 5`. Previously, the condition came before the count and matched no events. For a condition on an unquoted `count`, generation asks whether it means the result or an event field.
-- A typed plan with a source or filters can start its `steps` with `setTimeInterval`.
-- An English request can end with a question mark or an exclamation mark. Text in single or curly quotes gets a message that names the straight double quotes it needs.

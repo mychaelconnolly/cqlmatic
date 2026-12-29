@@ -1,4 +1,0 @@
-- Flag likely comment markers, borrowed catch-all branches, relative-time filters and variable declarations. Suggest `format()` for assignments that spell field references inside text.
-- Suggest CQL forms for borrowed conditionals, time spans, text interpolation and aggregate output aliases.
-- A comment behind a step no longer hides the suggested form or changes the verdict.
-- Suggest one list for aggregates written side by side, such as `count(), sum(bytes)`, instead of a pipe between them.

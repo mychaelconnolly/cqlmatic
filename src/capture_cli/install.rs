@@ -4982,7 +4982,7 @@ mod tests {
             Some(std::cmp::Ordering::Equal)
         );
         assert_eq!(
-            compare_versions("0.1.21", "0.1.20"),
+            compare_versions("0.2.0", "0.1.20"),
             Some(std::cmp::Ordering::Greater)
         );
         assert_eq!(

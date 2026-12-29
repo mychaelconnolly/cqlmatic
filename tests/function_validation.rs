@@ -605,6 +605,19 @@ fn assigned_aggregates_obey_correlation_branch_placement() {
 }
 
 #[test]
+fn a_correlation_aggregate_with_several_rows_shows_a_last_step_that_leaves_one() {
+    let query = |body: &str| format!("correlate(A:{{user=*}},aggregation=[N:{{{body}}}])");
+    for body in ["collect([user],multival=false)", "groupBy(user)"] {
+        let result = check(&query(body));
+        let message = &result.diagnostics[0].message;
+        assert!(message.contains("or with head(1)."), "{body}: {message}");
+        // An aggregate leaves no @timestamp, without which tail() returns nothing.
+        assert!(!message.contains("tail"), "{body}: {message}");
+        ready(&query(&format!("{body} | head(1)")));
+    }
+}
+
+#[test]
 fn assigned_aggregates_obey_inline_element_placement() {
     for (function, parameter) in [
         ("array:filter", "function"),

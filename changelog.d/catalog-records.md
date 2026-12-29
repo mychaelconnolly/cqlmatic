@@ -1,6 +1,0 @@
-- The catalog entry of `selectLast()` no longer marks `selectLast(ComputerName, UserName)` as a mistake. The call keeps both fields.
-- The entries of `array:eval()` and `objectArray:eval()` say that an element without a value for the output array is left out, and that old elements of an existing array stay behind the new ones.
-- The entry of `transpose()` says what `column` and `header` name, and that `pivot` is both in one. The entry of `drop()` says what `*` alone does with `mode=glob`.
-- The entry of `kvParse()` shows `excludeEmpty` as true or false.
-- Four general entries of the catalog follow the program: `top(error=…)` takes fractions, an element without an output value is left out of `array:eval()`, `select()` and `table()` omit events with none of the kept fields, and a duration needs a unit.
-- The entry of `regex()` says that a condition such as `if(regex(…), …)` saves no groups.

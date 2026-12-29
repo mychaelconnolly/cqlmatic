@@ -13,8 +13,7 @@ Initialize the offline walkthrough with new protected local output paths:
 cqlmatic env discover --mcp --request examples/mcp/discover.request.json --state .local/state.json --pack .local/pack.json --receipt .local/receipt.json
 ```
 
-The fixture-to-probe mapping and full offline assessment loop are in
-[CI](../../.github/workflows/ci.yml). Submit the matching fixture for each emitted
+The `fixture` and `synthetic_replay` functions in the [local check script](../../tools/local_checks.py) give the fixture-to-probe mapping and the full offline assessment loop. Submit the matching fixture for each emitted
 probe ID. Reserve that exact ID before supplying its matching fixture:
 
 ```sh

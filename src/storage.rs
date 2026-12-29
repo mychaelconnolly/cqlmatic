@@ -191,10 +191,39 @@ pub fn read_pack(path: &Path) -> Result<Pack, Diagnostic> {
     decode_pack(text_input(&data)?)
 }
 pub fn decode_pack(bytes: &[u8]) -> Result<Pack, Diagnostic> {
-    let p: Pack = serde_json::from_slice(bytes)
-        .map_err(|e| Diagnostic::error("PACK_JSON", format!("Invalid pack JSON: {e}")))?;
+    let p: Pack = serde_json::from_slice(bytes).map_err(|e| {
+        Diagnostic::error(
+            "PACK_JSON",
+            misplaced_file(bytes, true)
+                .map_or_else(|| format!("Invalid pack JSON: {e}"), str::to_owned),
+        )
+    })?;
     p.validate()?;
     Ok(p)
+}
+/// Explains one of CQLmatic's own files that was given in place of a map or of an inventory.
+pub fn misplaced_file(bytes: &[u8], wants_map: bool) -> Option<&'static str> {
+    #[derive(serde::Deserialize)]
+    struct Header {
+        format: Option<String>,
+        content_digest: Option<String>,
+    }
+    let header: Header = serde_json::from_slice(bytes).ok()?;
+    match (header.format.as_deref(), wants_map) {
+        (Some("cqlmatic-inventory-state"), true) => Some(
+            "This file is a saved inventory, not a map. Pass it with `--state` to `env inspect`, or with `--inventory-state` to `check`, `generate` and `assess`. The path of its map is `active_pack.path` in the output of `cqlmatic status --state FILE --json --summary`.",
+        ),
+        (Some("cqlmatic-mcp-state"), true) => Some(
+            "This file is the checkpoint of a discovery run, not a map. The run writes its map to the file named in the checkpoint's `pack` field.",
+        ),
+        (Some("cqlmatic-mcp-state"), false) => {
+            Some("This file is the checkpoint of a discovery run, not a saved inventory.")
+        }
+        (None, false) if header.content_digest.is_some() => Some(
+            "This file is a map, not a saved inventory. Pass it to `env inspect` without `--state`, or with `--pack` to `check`, `generate` and `assess`.",
+        ),
+        _ => None,
+    }
 }
 
 /// Checks the digest of a previously validated snapshot without building its records in memory.

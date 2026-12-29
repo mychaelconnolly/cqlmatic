@@ -609,7 +609,8 @@ fn other_leading_filters_can_exclude_the_same_type_repository_in_any_position() 
 /// result shows that field in an event that the query's filters let through. The sources of the map
 /// have some of these `fields`. If there are none, the map knows just the source that the query
 /// names, and the filters are `sure`: then a strict check also calls the query ready whenever saved
-/// results for exactly that source show every field in such events.
+/// results for exactly that source show every field in such events. In half of the maps the sources
+/// list their event names, as measured ones do: the event of the source, or every name.
 fn strict(counts: [u32; 2], fields: Option<Range<usize>>, queries: impl Strategy<Value = Query>) {
     let sure = fields.is_none();
     // Most results are for the source that the query names.
@@ -617,8 +618,10 @@ fn strict(counts: [u32; 2], fields: Option<Range<usize>>, queries: impl Strategy
     let event = select(&["ProcA", "ProcB"][..]);
     let notes = select(&["named", "named", "named", "unnamed"][..]);
     let results = (source, event, subsequence(&FIELDS[..], 2..4), notes);
-    let inputs = (maps(fields.unwrap_or(0..1)), vec(results, 0..=5), queries);
-    holds(counts, inputs, |(mut map, results, (query, lets))| {
+    let map = (maps(fields.unwrap_or(0..1)), any::<bool>());
+    let inputs = (map, vec(results, 0..=5), queries);
+    holds(counts, inputs, |(map, results, (query, lets))| {
+        let (mut map, listed) = map;
         let own = named_source(&query);
         let results = results.into_iter();
         let results = results.map(|x| (x.0.unwrap_or(own), x.1, x.2, x.3));
@@ -648,7 +651,15 @@ fn strict(counts: [u32; 2], fields: Option<Range<usize>>, queries: impl Strategy
             return Ok(false);
         }
         let saved: Vec<_> = results.iter().map(saved).collect();
-        let result = check(&query, true, &pack(&map), &saved);
+        let mut pack = pack(&map);
+        for source in pack.data.sources.iter_mut().filter(|_| listed) {
+            let event = source["selectors"]["event_family"].as_str();
+            let names = event.map_or([NAMES[2], &["Dns C?"]].concat(), |event| vec![event]);
+            let names = json!({"field": TAGS[2], "values": names, "truncated": false});
+            source["relationship"] = json!({ "record_kinds": [names] });
+        }
+        let pack = Pack::new(pack.environment, pack.created_at, pack.data).unwrap();
+        let result = check(&query, true, &pack, &saved);
         let ready = outcome_without_filter_warnings(&result) == Outcome::Ready;
         prop_assert!(
             if ready {
@@ -656,8 +667,8 @@ fn strict(counts: [u32; 2], fields: Option<Range<usize>>, queries: impl Strategy
             } else {
                 !enough
             },
-            "\n{query}\nmap: {map:?}\nsaved results: {results:?}\nis {:?}. It reads {read:?}, and events \
-             that it lets through show {shown:?}\n{:#?}",
+            "\n{query}\nmap: {map:?}, event names listed: {listed}\nsaved results: {results:?}\n\
+             is {:?}. It reads {read:?}, and events that it lets through show {shown:?}\n{:#?}",
             result.outcome,
             result.grounding.basis
         );
@@ -679,6 +690,45 @@ fn a_strict_check_needs_evidence_from_events_the_query_lets_through() {
     ];
     let before = weighted(0.1, branches(term(COMPARISONS)));
     strict([900, 30], Some(1..4), queries(before, filter, Just(None)));
+}
+
+/// A `case` or `match` drops the events that no arm names. An arm that says so, `false`, changes
+/// nothing about the evidence, in a strict check or an ordinary one.
+#[test]
+fn an_arm_that_drops_the_rest_changes_no_finding_about_the_map() {
+    let arms = branches(prop_oneof![2 => term(COMPARISONS), 1 => function(), 1 => comparisons()]);
+    let queries = queries(arms.prop_map(Some), comparisons(), Just(None));
+    let event = select(&["ProcA", "ProcB"][..]);
+    let fields = subsequence(&FIELDS[..], 2..4);
+    let result = (select(&SOURCES[..]), event, fields, Just("named"));
+    let inputs = (maps(1..4), vec(result, 0..=3), queries, any::<bool>());
+    holds([600, 8], inputs, |(map, results, (written, _), strict)| {
+        let left_out = ["* => false | kind := 1; ", "false | kind := 1; "];
+        let left_out = left_out
+            .iter()
+            .fold(written.clone(), |x, y| x.replace(y, ""));
+        if left_out == written {
+            return Ok(false);
+        }
+        let pack = pack(&map);
+        let saved: Vec<_> = results.iter().map(saved).collect();
+        let [expected, answer] = [&left_out, &written].map(|query| {
+            let result = check(query, strict, &pack, &saved);
+            let outcome = outcome_without_filter_warnings(&result);
+            let found = result.diagnostics.into_iter();
+            let found = found.filter(|x| !ABOUT_THE_FILTER.contains(&&*x.code));
+            let found: Vec<_> = found.map(|x| [x.code, x.message]).collect();
+            let known = result.grounding;
+            let unmet = [known.missing, known.conflicting, known.stale];
+            (outcome, found, unmet, known.basis)
+        });
+        prop_assert!(
+            expected == answer,
+            "\n{written}\nmap: {map:?}\nsaved results: {results:?}\nstrict: {strict}\ngets \
+             {answer:#?}\nand\n{left_out}\ngets {expected:#?}"
+        );
+        Ok(true)
+    });
 }
 
 /// Where only saved results show a field, every form of filter counts: a saved result is evidence

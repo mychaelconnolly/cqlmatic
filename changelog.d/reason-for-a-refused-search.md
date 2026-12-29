@@ -1,1 +1,0 @@
-- `assess` and the companion guide show the search over Falcon's audit logs that returns the reason why a hosted search was refused or failed.

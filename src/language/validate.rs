@@ -3161,7 +3161,12 @@ impl Checker<'_> {
                             }
                         }
                         "join" => {
-                            self.info("CQL_JOIN_COST","join scans both sides and caps subquery rows and matches. Verify the requested cardinality and completion.",Some(c));
+                            let keys = ["field", "key"]
+                                .into_iter()
+                                .filter_map(|name| args.get(name))
+                                .flat_map(|keys| catalog::fields(keys));
+                            let letter_case = self.key_case(keys, "compare lower() of both");
+                            self.info("CQL_JOIN_COST",format!("join scans both sides and caps subquery rows and matches. Verify the requested cardinality and completion.{letter_case}"),Some(c));
                             if aggregated {
                                 self.info(
                                     "CQL_JOIN_AFTER_AGGREGATE",
@@ -3920,6 +3925,25 @@ impl Checker<'_> {
         })
     }
 
+    /// Whether `text` starts or ends a phrase that has its own advice, such as `user.name is null`.
+    fn is_part_of_phrase(&self, text: &str) -> bool {
+        self.stage_range.is_some_and(|(start, end)| {
+            self.diagnostics.iter().any(|diagnostic| {
+                matches!(
+                    diagnostic.code.as_str(),
+                    "CQL_NULL_TEXT" | "CQL_OPERATOR_TEXT"
+                ) && diagnostic
+                    .span
+                    .as_ref()
+                    .filter(|span| span.start >= start && span.end <= end)
+                    .and_then(|span| self.query.get(span.start..span.end))
+                    .is_some_and(|phrase| {
+                        phrase.starts_with(text) || phrase.trim_end_matches('"').ends_with(text)
+                    })
+            })
+        })
+    }
+
     /// Whether `text` follows a regex that ended early at a slash.
     fn is_rest_of_regex(&self, text: &str) -> bool {
         self.diagnostics.iter().any(|diagnostic| {
@@ -3950,16 +3974,26 @@ impl Checker<'_> {
                     Filter::Text(Pattern::Text(text))
                         if text != "&&"
                             && !self.is_borrowed_predicate_argument(text)
+                            && !self.is_part_of_phrase(text)
                             && !self.is_rest_of_regex(text) =>
                     {
                         Some(text.as_str())
                     }
                     _ => None,
                 }) {
+                    let repair = if text.eq_ignore_ascii_case("null") {
+                        format!(
+                            "For events without the field, write {field}!=*. To compare the text, write {field}=\"{text}\"."
+                        )
+                    } else {
+                        format!(
+                            "Repeat the field name ({field}=\"{text}\") or use in({field}, values=[...])."
+                        )
+                    };
                     self.emit(
                         "CQL_OR_FREE_TEXT",
                         format!(
-                            "In an or expression, bare text \"{text}\" searches the whole event instead of comparing {field}. Repeat the field name ({field}=\"{text}\") or use in({field}, values=[...])."
+                            "In an or expression, bare text \"{text}\" searches the whole event instead of comparing {field}. {repair}"
                         ),
                         None,
                         true,
@@ -4294,6 +4328,25 @@ impl Checker<'_> {
                     allows_global && op == "=",
                     alternatives.is_none() && (negated || op == "!="),
                 );
+                // Raw JSON text has two backslashes, also in a value that the query cuts out of it.
+                if let Pattern::Regex { pattern, flags } = value
+                    && !matches!(field.as_str(), "@rawstring" | "event.original")
+                    && !self.written.contains(field)
+                    && let Some(single) = doubled_path_escape(pattern)
+                {
+                    let form = if single.is_empty() {
+                        r"Write \\ where the text has a backslash, and one backslash in escapes such as \. and \s."
+                            .into()
+                    } else {
+                        format!("Write /{single}/{flags}.")
+                    };
+                    self.emit(
+                        "CQL_REGEX_PATH_ESCAPE",
+                        format!("This regex escapes some characters twice, so it asks for a backslash that the text does not have. {form}"),
+                        None,
+                        true,
+                    );
+                }
                 if let Pattern::Text(text) = value
                     && matches!(op.as_str(), "=" | "!=")
                 {
@@ -5513,6 +5566,9 @@ impl Checker<'_> {
         self.substring_positions(c, spec.name, &known_args);
         self.conversion_units(c, spec.name, &args);
         self.prefix_dot(c, spec.name, &known_args);
+        if spec.name == "parseUrl" {
+            self.url_without_scheme(c, &known_args);
+        }
         self.other_literal_values(c, spec.name, &known_args);
         if spec.name == "writeJson"
             && let Some(output) = known_args.get("as").and_then(|value| value.text())
@@ -6194,7 +6250,13 @@ impl Checker<'_> {
                     false,
                 );
             }
-            self.info("CQL_LOOKUP_COMPLETENESS", "Verify lookup/table availability, matching mode, row caps and duplicate cardinality; omitted include imports all non-key columns.", Some(c));
+            let keys = ["field", "column"]
+                .into_iter()
+                .filter(|_| !args.contains_key("ignoreCase"))
+                .filter_map(|name| args.get(name))
+                .flat_map(|keys| catalog::fields(keys));
+            let letter_case = self.key_case(keys, "set ignoreCase=true");
+            self.info("CQL_LOOKUP_COMPLETENESS", format!("Verify lookup/table availability, matching mode, row caps and duplicate cardinality; omitted include imports all non-key columns.{letter_case}"), Some(c));
         }
         if let Some((outputs, members)) = spec.named_outputs(&known_args) {
             if !(scalar && spec.name == "ioc:lookup") {
@@ -7774,6 +7836,41 @@ impl Checker<'_> {
         self.emit("CQL_UNIT_PREFIX", advice, Some(call), true);
     }
 
+    /// Two sources can write the same host or user name in different letter case.
+    fn key_case(&self, keys: impl IntoIterator<Item = String>, remedy: &str) -> String {
+        const NAMES: [&str; 6] = ["host", "user", "computer", "domain", "account", "name"];
+        let mut keys = keys.into_iter().map(|key| key.to_ascii_lowercase());
+        let folded = ["lower(", "upper("]
+            .iter()
+            .any(|call| self.query.contains(call));
+        if folded || !keys.any(|key| NAMES.iter().any(|name| key.contains(name))) {
+            return String::new();
+        }
+        format!(
+            " Keys match only in the same letter case. If the two sides may write a host or user name differently, {remedy}."
+        )
+    }
+
+    fn url_without_scheme(&mut self, call: &Call, args: &BTreeMap<String, &Value>) {
+        let field = args
+            .get("field")
+            .map_or("url".into(), |value| value.render());
+        let (prefix, option) = args.get("as").map_or_else(
+            || (field.clone(), String::new()),
+            |value| (value.render(), format!(", prefix={}", value.render())),
+        );
+        if ["host", "port"]
+            .iter()
+            .any(|part| self.query.contains(&format!("{prefix}.{part}")))
+        {
+            self.info(
+                "CQL_URL_WITHOUT_SCHEME",
+                format!("parseUrl() finds no host or port in an address without a scheme, such as example.com:443 in the CONNECT requests of a web proxy. parseUri({field}, defaultBase=\"http://\"{option}) reads both forms."),
+                Some(call),
+            );
+        }
+    }
+
     /// These functions put a dot of their own between the prefix and each name.
     fn prefix_dot(&mut self, call: &Call, function: &str, args: &BTreeMap<String, &Value>) {
         let argument = match function {
@@ -8492,6 +8589,7 @@ impl Checker<'_> {
         if let Some(globals) = args.get("globalConstraints").filter(|v| !has_parameter(v)) {
             equated.extend(catalog::fields(globals));
         }
+        let mut keys = equated.clone();
         let mut graph: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         let mut unresolved_links = false;
         if matches!(args.get("globalConstraints"), Some(Value::Array(fields)) if fields.is_empty())
@@ -8728,6 +8826,7 @@ impl Checker<'_> {
                     } else if !aggregation && !nested {
                         graph.entry(name).or_default().push(other);
                         graph.entry(other).or_default().push(name);
+                        keys.extend([field.to_owned(), key.to_owned()]);
                         if field == key {
                             equated.insert(field.to_owned());
                         }
@@ -8779,8 +8878,8 @@ impl Checker<'_> {
             if aggregation {
                 match ends_in_one_row(pipeline) {
                     Some(true) => {}
-                    Some(false) => self.emit("CQL_CORRELATION_BRANCH","An aggregation query of correlate() must return at most one event, and the last step that sets the number of rows here can return several. End the query with one aggregate such as count(), or with head(1) or tail(1).",Some(call),false),
-                    None => self.unsupported("CQL_UNSUPPORTED_CORRELATION_ROWS","The aggregation pipeline must be statically bounded to at most one output row; use a qualified scalar aggregate or explicit head(1)/tail(1).",Some(call),false),
+                    Some(false) => self.emit("CQL_CORRELATION_BRANCH","An aggregation query of correlate() must return at most one event, and the last step that sets the number of rows here can return several. End the query with one aggregate such as count(), or with head(1).",Some(call),false),
+                    None => self.unsupported("CQL_UNSUPPORTED_CORRELATION_ROWS","The aggregation pipeline must be statically bounded to at most one output row; use a qualified scalar aggregate or explicit head(1).",Some(call),false),
                 }
             } else {
                 let missing = ["@id", "@timestamp"]
@@ -8855,7 +8954,8 @@ impl Checker<'_> {
         {
             self.emit("CQL_CORRELATION_UNLINKED", "Connect all mandatory queries with equality links (<=>) or shared globalConstraints.", Some(call), false);
         }
-        self.info("CQL_CORRELATION_CAPABILITY","Correlation needs target capability, actual source timestamps and representative execution. Local acceptance does not establish temporal row behavior.",Some(call));
+        let letter_case = self.key_case(keys, "compare lower() of both");
+        self.info("CQL_CORRELATION_CAPABILITY",format!("Correlation needs target capability, actual source timestamps and representative execution. Local acceptance does not establish temporal row behavior.{letter_case}"),Some(call));
     }
 
     fn filter_query(
@@ -14928,6 +15028,201 @@ fn regex_path_escape(pattern: &str) -> Option<char> {
         i += 1;
     }
     None
+}
+
+/// The pattern without the spare escapes, if it escapes the separators of a Windows path, the dot of a
+/// file name or `\s+` twice, as text copied from JSON does: `HKLM\\\\`, `C:\\\\Temp` or `cmd\\.exe`. Only
+/// a network path has two backslashes in a row, at its start: `\\\\server\\share`. The repair is empty
+/// if the pattern does not tell which of its backslashes stand for a separator.
+fn doubled_path_escape(pattern: &str) -> Option<String> {
+    let mut single = half_path_escape(pattern)?;
+    // Some patterns are escaped more than twice.
+    while let Some(shorter) = half_path_escape(&single) {
+        single = shorter;
+    }
+    let mut escaped = false;
+    let ends_literal = single.chars().any(|c| {
+        let ends = c == '/' && !escaped;
+        escaped = c == '\\' && !escaped;
+        ends
+    });
+    if ends_literal || regex_syntax(&single).is_err() {
+        single.clear();
+    }
+    Some(single)
+}
+
+/// One step of that repair.
+fn half_path_escape(pattern: &str) -> Option<String> {
+    fn group(text: &str) -> &str {
+        ["(?:", "("]
+            .iter()
+            .find_map(|open| text.strip_prefix(open))
+            .unwrap_or(text)
+    }
+    /// The text behind a file ending such as `exe` or `(exe|dll)`.
+    fn file_ending(text: &str) -> Option<&str> {
+        let text = group(text);
+        let end = text.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+        let ending = &text[..text.len() - end.len()];
+        crate::value_shapes::FILE_SUFFIXES
+            .iter()
+            .any(|suffix| ending.eq_ignore_ascii_case(suffix))
+            .then_some(end)
+    }
+    /// Whether the text goes on with a file name, for which the pattern needs the separator.
+    fn file_name(before: &str, after: &str) -> bool {
+        let closed = after.trim_start_matches(')');
+        let name = match closed.strip_prefix('?') {
+            Some(name) => {
+                // Elsewhere, a match can start behind the path that the optional group leaves out.
+                if !["^(.*", "^(?:.*", "^(.+", "^(?:.+"].contains(&before) {
+                    return false;
+                }
+                name
+            }
+            None if before.ends_with(r"\\|") => return false,
+            None => closed,
+        };
+        let name = group(name);
+        let dot = name.trim_start_matches(|c: char| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '|')
+        });
+        let ending = group(dot.strip_prefix(')').unwrap_or(dot));
+        dot.len() < name.len()
+            && [r"\\.", r"\."].iter().any(|dot| {
+                // A host such as `srv.sh` goes on with a share.
+                ending
+                    .strip_prefix(dot)
+                    .and_then(file_ending)
+                    .is_some_and(|end| !end.starts_with(r"\\"))
+            })
+    }
+    /// `\\d+` stands for `\d+`, and `\\data` for a separator and a name.
+    fn letter_escape(after: &str) -> bool {
+        after.starts_with(|c| "dswDSWrntzZ".contains(c))
+            && !after[1..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+    }
+    /// Whether one escaped backslash before this text stands for a separator.
+    fn separator(after: &str) -> bool {
+        let mut next = after.chars();
+        match (next.next(), next.next()) {
+            (None | Some('[' | ']'), _) | (Some('.'), Some('*' | '+' | '{')) => true,
+            (Some('b' | 'B'), _) | (Some('s'), Some('A'..='Z')) => false,
+            (Some(c), _) => (c.is_alphanumeric() || c == '_') && !letter_escape(after),
+        }
+    }
+    /// `\\x64` stands for `\x64` or for a separator and a folder of that name.
+    fn code(after: &str) -> bool {
+        [("x", 2), ("u", 4)].iter().any(|(letter, length)| {
+            after
+                .strip_prefix(letter)
+                .and_then(|digits| digits.get(..*length))
+                .is_some_and(|digits| digits.bytes().all(|c| c.is_ascii_hexdigit()))
+        })
+    }
+    fn class_length(text: &str) -> usize {
+        let bytes = text.as_bytes();
+        let first = if text.starts_with("[^") { 2 } else { 1 };
+        let mut i = first;
+        while i < bytes.len() && (bytes[i] != b']' || i == first) {
+            i += if bytes[i] == b'\\' { 2 } else { 1 };
+        }
+        (i + 1).min(bytes.len())
+    }
+    const X86: &str = r"(x86\\)";
+
+    if pattern.contains(r"\Q") {
+        return None;
+    }
+    // Escapes and separators that are written once, and escapes such as `\\s+` that are not.
+    let (mut escapes, mut separators_once, mut letters_twice) = (false, false, false);
+    let mut codes = false;
+    let mut rest = pattern;
+    while let Some(at) = rest.find('\\') {
+        let after = rest[at..].trim_start_matches(r"\\");
+        let pairs = (rest.len() - at - after.len()) / 2;
+        let once = pairs == 1 && !after.starts_with('\\') && separator(after);
+        separators_once |= once;
+        codes |= once && code(after);
+        letters_twice |= pairs == 1 && letter_escape(after);
+        rest = match after.strip_prefix('\\') {
+            // A slash needs its own escape in a literal.
+            Some(next) => {
+                escapes |= !next.starts_with('/');
+                &next[next.chars().next().map_or(0, char::len_utf8)..]
+            }
+            None => after,
+        };
+    }
+
+    let (mut rest, mut repaired) = (pattern, String::new());
+    let (mut doubled, mut last) = (false, None);
+    let mut unclear = codes && letters_twice;
+    while let Some(c) = rest.chars().next() {
+        let after = rest.trim_start_matches(r"\\");
+        let pairs = (rest.len() - after.len()) / 2;
+        if pairs == 0 {
+            let length = match c {
+                '\\' => 1 + rest[1..].chars().next().map_or(0, char::len_utf8),
+                '[' => class_length(rest),
+                _ => c.len_utf8(),
+            };
+            // `\\[1\\]` stands for `\[1\]`.
+            let text = &rest[..length];
+            unclear |= last.is_none()
+                && repaired.ends_with(r"\\")
+                && !text.starts_with("[^")
+                && text.ends_with(r"\\]");
+            last = (length == c.len_utf8()).then_some(c);
+            repaired.push_str(text);
+            rest = &rest[length..];
+            continue;
+        }
+        let before = &pattern[..pattern.len() - rest.len()];
+        let after_name = last.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let optional = ["?", "*", "{0"].iter().any(|text| after.starts_with(text));
+        rest = after;
+        if pairs > 1 && !optional {
+            let chars = before.chars().collect::<Vec<_>>();
+            doubled |=
+                after_name || is_drive_prefix(&chars, chars.len()) || file_name(before, after);
+            // `\\\\\\w+` stands for a separator and `\w+`.
+            let spare = pairs % 2 == 1 && separator(after);
+            repaired.push_str(&r"\".repeat(pairs + usize::from(spare)));
+        } else if pairs == 1 && after.strip_prefix('.').and_then(file_ending).is_some() {
+            // `\\.exe` alone can look for a file without a name.
+            let stem = before.trim_end_matches("(?:").trim_end_matches('(');
+            doubled |= stem.ends_with(|c: char| c.is_alphanumeric() || "_)]}+*?".contains(c));
+            repaired.push('\\');
+        } else if pairs == 1 && letter_escape(after) {
+            doubled |= after.starts_with(|c| "dswDSW".contains(c))
+                && after[1..].starts_with(['+', '*', '{']);
+            repaired.push('\\');
+        } else if pairs == 1
+            && let Some((name, after)) = after.split_at_checked(X86.len())
+            && name.eq_ignore_ascii_case(X86)
+        {
+            doubled |= last == Some(' ');
+            repaired.push_str(r"\(x86\)");
+            rest = after;
+        } else {
+            unclear |= pairs == 1 && !separator(after) && !after.starts_with('(');
+            repaired.push_str(&r"\\".repeat(pairs));
+        }
+        last = None;
+    }
+    if !doubled {
+        return None;
+    }
+    let halved = pattern.replace(r"\\", r"\");
+    if !escapes && !separators_once && regex_syntax(&halved).is_ok() {
+        return Some(halved);
+    }
+    if unclear && (!escapes || letters_twice) {
+        repaired.clear();
+    }
+    Some(repaired)
 }
 
 fn leading_fixed_time(pipeline: &Pipeline) -> bool {

@@ -624,8 +624,13 @@ fn read_json_bytes(path: &Path) -> Result<Vec<u8>, Diagnostic> {
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, Diagnostic> {
-    serde_json::from_slice(&read_json_bytes(path)?)
-        .map_err(|error| inventory_decode_error(&error.to_string()))
+    let bytes = read_json_bytes(path)?;
+    serde_json::from_slice(&bytes).map_err(|error| state_decode_error(&bytes, &error))
+}
+
+fn state_decode_error(bytes: &[u8], error: &serde_json::Error) -> Diagnostic {
+    storage::misplaced_file(bytes, false)
+        .map_or_else(|| inventory_decode_error(&error.to_string()), fail)
 }
 
 fn inventory_decode_error(message: &str) -> Diagnostic {
@@ -808,8 +813,8 @@ fn read_status_with_history(
     read_consistent_when(
         path,
         |bytes| {
-            let state: InventoryState = serde_json::from_slice(bytes)
-                .map_err(|error| inventory_decode_error(&error.to_string()))?;
+            let state: InventoryState =
+                serde_json::from_slice(bytes).map_err(|error| state_decode_error(bytes, &error))?;
             state.validate()?;
             assess(state)
         },
@@ -11908,14 +11913,24 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Set CQLMATIC_V0120_NATIVE_HISTORY_DIR to genuine 0.1.20 native outputs"]
+    fn genuine_version_0120_import_reuses_retained_pack_and_proof_after_upgrade() {
+        assert_import_reuses_genuine_history("CQLMATIC_V0120_NATIVE_HISTORY_DIR");
+    }
+
+    #[test]
     #[ignore = "Set CQLMATIC_V0119_NATIVE_HISTORY_DIR to genuine 0.1.19 native outputs"]
     fn genuine_version_0119_import_reuses_retained_pack_and_proof_after_upgrade() {
-        let fixture = PathBuf::from(std::env::var_os("CQLMATIC_V0119_NATIVE_HISTORY_DIR").unwrap());
+        assert_import_reuses_genuine_history("CQLMATIC_V0119_NATIVE_HISTORY_DIR");
+    }
+
+    fn assert_import_reuses_genuine_history(variable: &str) {
+        let fixture = PathBuf::from(std::env::var_os(variable).unwrap());
         let retained_pack = storage::read_pack(&fixture.join("oneshot-pack.json")).unwrap();
         let proof =
             storage::read_bytes(&fixture.join("oneshot-receipt.json"), MAX_STATE_BYTES).unwrap();
         assert_import_reuses_history(
-            upgrade_inventory("genuine"),
+            upgrade_inventory(variable),
             retained_pack,
             proof,
             fixture.join("pack.json"),

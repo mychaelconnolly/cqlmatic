@@ -1,3 +1,0 @@
-- A map now needs a short description of each selected source, in Quick mode too. `review-source` records it: `purpose` says what the source holds, and `data_model` names the field that tells its kinds of records apart and lists its values with their meaning. `status --json --summary` and `env inspect` show both as `description`, so an agent can choose the source and the kind of record before it writes a query. `reconcile` writes the text into the map file.
-- `purpose` and `data_model` of a new review hold at most 240 characters each. Longer notes belong in `evidence`.
-- A finished Quick map of an earlier release still works. Its status asks for the missing descriptions, and `quick_scope_complete` is `false` until they are there.

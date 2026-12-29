@@ -54,6 +54,8 @@ pub(super) const TRAILING: &str = "Write a pipe before the next step, or remove 
 const SAVED_QUERY: &str =
     "Saved-query and resource invocations require resolution outside this profile.";
 pub(super) const NO_VALUE: &str = "Expected a filter value.";
+pub(super) const QUESTION_MARK: &str =
+    "Put values containing ? in double quotes, or supply a parameter name.";
 pub(super) const AGGREGATE_ALIAS_LIST: &str = "Use ':=' aliases inside an aggregate function list.";
 pub(super) const NO_NAME: &str = "Expected an identifier.";
 pub(super) const EMPTY_STAGE: &str = "An interior pipeline stage cannot be empty.";
@@ -531,7 +533,9 @@ fn parse_all<'a>(
         Ok(parsed) => return Ok(parsed),
         Err(stop) => stop,
     };
-    if let Some(failure) = slips::comment_failure(input, &stop) {
+    if let Some(failure) = slips::comment_failure(input, &stop)
+        .or_else(|| super::advice::match_operator_failure(input, &stop))
+    {
         return Err(failure);
     }
     let bracket = super::advice::bracket_failure(input, &stop);
@@ -1985,6 +1989,7 @@ impl<'a> Parser<'a> {
         }
         let direct_or = starts.iter().any(|(_, others)| !others.is_empty());
         if xs.len() == 1 && !direct_or {
+            self.advise_match_operators(&[&xs[0]], &[start]);
             self.advise_borrowed_terms(&[&xs[0]], &[start]);
         } else {
             // `or` binds tighter, so it takes the first or last word of a phrase beside it.
@@ -2001,6 +2006,7 @@ impl<'a> Parser<'a> {
             if self.bound_rewrites {
                 self.advise_filter_commands(&words, &word_starts, suffix.kind)?;
             }
+            self.advise_match_operators(&words, &word_starts);
             self.advise_foreign_filters(&words, &word_starts);
             self.advise_borrowed_terms(&words, &word_starts);
             self.advise_single_ampersand(&words, &word_starts);
@@ -2266,28 +2272,18 @@ impl<'a> Parser<'a> {
         let value_start = starts[1];
         let spelling = &self.input[starts[0]..value_start];
         let source = &self.input[value_start..];
-        let (op, negated) = match operator {
-            Filter::Text(Pattern::Text(op)) => (op.as_str(), false),
-            Filter::Not(inner) if matches!(inner.as_ref(), Filter::Text(Pattern::Text(w)) if w == "~") => {
-                ("!~", true)
-            }
-            _ => return None,
+        let Filter::Text(Pattern::Text(op)) = operator else {
+            return None;
         };
-        if !spelling.strip_prefix(op).is_some_and(only_whitespace) {
+        if !spelling
+            .strip_prefix(op.as_str())
+            .is_some_and(only_whitespace)
+        {
             return None;
         }
         let hint = match op.to_ascii_lowercase().as_str() {
-            "~" | "!~" | "matches"
-                if source.starts_with('/') && matches!(value, Pattern::Regex { .. }) =>
-            {
-                let cql = if negated { "!=" } else { "=" };
-                Some(format!("{tested}{cql}{}", value.render()))
-            }
-            "!~" if source.starts_with('"')
-                && let Pattern::Text(text) = value
-                && !text.contains('*') =>
-            {
-                Some(format!("{tested}!=/{}/i", super::plan::regex_literal(text)))
+            "matches" if source.starts_with('/') && matches!(value, Pattern::Regex { .. }) => {
+                Some(format!("{tested}={}", value.render()))
             }
             op @ ("contains" | "startswith" | "endswith" | "equals") => {
                 let Pattern::Text(text) = value else {
@@ -2465,6 +2461,13 @@ impl<'a> Parser<'a> {
                                 return p.refuse_negated_regex(&name, p.pos);
                             }
                             "!=~" => {
+                                if p.rest().starts_with('"')
+                                    && let Some((Pattern::Text(text), end)) = read_value(p.input, p.pos)
+                                    && let forms = borrowed_filters::value_or_regex(&field(&name), "!=", &quote(&text), &text)
+                                    && !forms.is_empty()
+                                {
+                                    p.advise("CQL_OPERATOR_TEXT", format!("CQL has no !=~ operator. Here ~ is the compared value, and the quoted text is searched as event text.{forms}"), false, Some(start..end));
+                                }
                                 p.rewind(operator_end - 1);
                                 "!="
                             }
@@ -3082,10 +3085,7 @@ impl<'a> Parser<'a> {
             self.pos += c.len_utf8();
         }
         if self.pos == start {
-            return self.fail(
-                "Put values containing ? in double quotes, or supply a parameter name.",
-                false,
-            );
+            return self.fail(QUESTION_MARK, false);
         }
         let name = &self.input[start..self.pos];
         if name.ends_with("//") {
@@ -3794,7 +3794,8 @@ impl<'a> Parser<'a> {
             Value::Word(number.into())
         };
         let name = self.input[start..end].to_owned();
-        let repair = super::advice::power_operator(&name, &Value::Word(word), &rhs);
+        let assigned = super::advice::assigned_field(self.input, self.stage, start, end);
+        let repair = super::advice::power_operator(&name, &Value::Word(word), &rhs, assigned);
         self.pos = end;
         self.advise(
             "CQL_OPERATOR_TEXT",
@@ -3840,10 +3841,11 @@ impl<'a> Parser<'a> {
                     )
                 },
                 |(right, _)| {
-                    format!(
-                        "CQL has no {operator} operator. {}",
-                        super::advice::power_operator(&self.input[start..end], left, &right)
-                    )
+                    let assigned =
+                        super::advice::assigned_field(self.input, self.stage, start, end);
+                    let power = &self.input[start..end];
+                    let repair = super::advice::power_operator(power, left, &right, assigned);
+                    format!("CQL has no {operator} operator. {repair}")
                 },
             )
         } else {

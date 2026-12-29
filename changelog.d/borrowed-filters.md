@@ -1,3 +1,0 @@
-- Flag borrowed filter spellings such as `user has "admin"`, `port not between 5 and 10`, `process.name : "cmd.exe"`, `source.ip:10.0.0.0/8`, and arithmetic in a comparison. The checker explains how CQL reads each form and suggests a CQL filter or calculation.
-- Warn when a tight pipe such as `status=success|pending` creates a whole-event text search. Use `in()` to match either field value.
-- Keep phrases such as `session has expired` and `test failed` available as ordinary text searches.

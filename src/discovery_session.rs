@@ -4272,7 +4272,7 @@ mod tests {
             );
             fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
             let before = fs::read(&path).unwrap();
-            let history = inspect_state_for_producer(&path, "0.1.21").unwrap();
+            let history = inspect_state_for_producer(&path, "0.2.0").unwrap();
             assert_eq!(history.status, "activated");
             assert!(!has_in_flight(&history));
             assert_eq!(fs::read(&path).unwrap(), before);
@@ -4308,9 +4308,7 @@ mod tests {
                 fs::write(&path, serde_json::to_vec(&altered).unwrap()).unwrap();
                 let before = fs::read(&path).unwrap();
                 assert_eq!(
-                    inspect_state_for_producer(&path, "0.1.21")
-                        .unwrap_err()
-                        .code,
+                    inspect_state_for_producer(&path, "0.2.0").unwrap_err().code,
                     "MCP_STATE_TAMPERED",
                     "{case}"
                 );

@@ -1,2 +1,0 @@
-- Check treats `field =~ /pattern/flags` like `field=/pattern/flags` throughout a filter. For invalid bindings, it suggests a comparison, a separate stage, or `case` branches when the rewrite preserves the filter.
-- Check explains that bare `name:value` terms search event text and warns when the selected map lists the field. Single-quoted colon filters now get a double-quoted comparison suggestion.

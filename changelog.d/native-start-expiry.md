@@ -1,1 +1,0 @@
-- Resume saved native discovery after a lost search start, even without an audit record. The expired attempt stays charged and accepted answers are kept.

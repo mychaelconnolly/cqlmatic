@@ -1,1 +1,0 @@
-- Run upgrade checks against checksummed prior releases in Ubuntu CI.

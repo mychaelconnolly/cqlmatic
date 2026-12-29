@@ -194,6 +194,13 @@ fn parts_of_a_text_come_from_format_or_from_positions_after_its_start() {
     ] {
         repair(&format!(r#"test({wrong} == "ab")"#), wrong, replacement);
     }
+    for query in ["part := right(route, 3)", "part := substr(route, -3)"] {
+        let message = &check(query).diagnostics[0].message;
+        assert!(
+            message.contains("gives no result for a text with fewer characters"),
+            "{message}"
+        );
+    }
     for query in ["part := left(route, 0)", "part := right(route, 0)"] {
         let message = &check(query).diagnostics[0].message;
         assert!(
@@ -791,6 +798,11 @@ fn known_counterparts_keep_output_names_and_the_rest_of_the_result() {
         let message = &check(query).diagnostics[0].message;
         assert!(
             message.contains(&format!("Write a form such as {form}")),
+            "{message}"
+        );
+        assert_eq!(
+            message.contains("none of the group fields are left out"),
+            query.contains("by="),
             "{message}"
         );
     }

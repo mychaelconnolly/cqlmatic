@@ -723,8 +723,12 @@ fn suggestion(source: &str, after_pipe: bool, bucketed: bool) -> Option<Suggesti
             stream_count(&arguments),
         ),
         "eventstats" | "inlinestats" => {
-            let why = "Use stats() or groupBy() with a list of functions. Combine the total with a row selector that returns every row.";
             let (function, by) = clause(&arguments, "by");
+            let why = if by.is_some() {
+                "Use groupBy() with a list of functions. Combine the total with a row selector that returns every row. Events that have none of the group fields are left out."
+            } else {
+                "Use stats() or groupBy() with a list of functions. Combine the total with a row selector that returns every row."
+            };
             let keys = by.and_then(field_names);
             let first = eventstats(function, by, Some("@timestamp"));
             let second = keys

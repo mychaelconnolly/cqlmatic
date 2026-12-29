@@ -1,3 +1,0 @@
-- Check and generation now block an `or` when a required equality makes one alternative impossible or makes the whole `or` always match. Previously, a mixed `and` and `or` could pass with only a precedence note. Simple mixed filters get a concrete parenthesized rewrite.
-- Check and generation now report contradictory filters and always-matching ORs inside an OR alternative. Previously, another matching alternative could hide either defect.
-- For two filters that cannot both match, and for an OR that always matches, the message now suggests a group such as `(a="x" or a="y")`. Previously it suggested `in()`, which CQL refuses beside another filter.

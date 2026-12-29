@@ -1,1 +1,0 @@
-- When a query reads a field that an earlier step writes under another name, `check` names the written field: after `parseUrl(field=url.original)` the host is in `url.original.host`, not in `url.host`. The advice was to look the name up in the map or to measure it.

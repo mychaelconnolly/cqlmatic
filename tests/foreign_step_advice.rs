@@ -490,6 +490,11 @@ fn command_steps_show_a_checked_replacement() {
         }
         if written.starts_with("eventstats ") {
             assert!(matching[0].contains("returns every row"), "{messages:?}");
+            assert_eq!(
+                matching[0].contains("none of the group fields are left out"),
+                written.contains(" by "),
+                "{messages:?}"
+            );
         }
         if result.outcome == Outcome::Ready {
             assert_eq!(

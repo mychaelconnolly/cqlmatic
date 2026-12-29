@@ -60,17 +60,24 @@ pub(in crate::language) fn regex_text(text: &str) -> Option<String> {
 }
 
 pub(super) fn bound_regex_hint(name: &str, text: &str) -> String {
-    let mut message = "Use a regex literal or a function call after =~.".to_owned();
+    format!(
+        "Use a regex literal or a function call after =~.{}",
+        value_or_regex(&field(name), "=", &quote(text), text)
+    )
+}
+
+/// The two filters that a match operator with quoted text can stand for. `whole` compares the value.
+pub(super) fn value_or_regex(tested: &str, sign: &str, whole: &str, text: &str) -> String {
+    let mut message = String::new();
     if text.is_empty() || text.contains(['`', '"', '\r', '\n']) {
         return message;
     }
-    let tested = field(name);
-    let comparison = format!("{tested}={}", quote(text));
+    let comparison = format!("{tested}{sign}{whole}");
     if super::super::advice::passes(&comparison) {
         message.push_str(&format!(" For the whole value, write {comparison}."));
     }
     if let Some(pattern) = regex_text(text) {
-        let regex = format!("{tested}=/{pattern}/");
+        let regex = format!("{tested}{sign}/{pattern}/");
         if super::super::advice::passes(&regex) {
             message.push_str(&format!(" For a regex, write {regex}."));
         }
@@ -653,6 +660,82 @@ impl Parser<'_> {
             return true;
         }
         false
+    }
+
+    /// `host !~ /x/` or `host~/x/`, with or without spaces: CQL looks for all of it in the event text.
+    pub(super) fn advise_match_operators(&mut self, terms: &[&Filter], starts: &[usize]) {
+        for (&term, &offset) in terms.iter().zip(starts) {
+            let (word, negated) = match term {
+                Filter::Text(Pattern::Text(word)) => (word, false),
+                Filter::Not(inner) if let Filter::Text(Pattern::Text(word)) = inner.as_ref() => {
+                    (word, true)
+                }
+                _ => continue,
+            };
+            let name = word.split('~').next().unwrap_or(word);
+            if !simple_identifier(name.strip_prefix(['#', '@']).unwrap_or(name)) {
+                continue;
+            }
+            let Some(after_name) = after_bare_text(&self.input[offset..], name, negated) else {
+                continue;
+            };
+            let operator = trivia(after_name);
+            let (sign, after) = match operator.strip_prefix("!~") {
+                Some(after) => ("!=", after),
+                None => match operator.strip_prefix('~') {
+                    Some(after) => ("=", after),
+                    None => continue,
+                },
+            };
+            let source = after.trim_start();
+            let Some((value, end)) = read_value(self.input, self.input.len() - source.len()) else {
+                continue;
+            };
+            if !self.input[end..]
+                .chars()
+                .next()
+                .is_none_or(bare_pattern_delimiter)
+            {
+                continue;
+            }
+            let tested = if negated {
+                format!("not {}", field(name))
+            } else {
+                field(name)
+            };
+            let forms = match &value {
+                Pattern::Regex { flags, .. } => {
+                    // `bash ~/bin/` and `bob~/bin/x` look for a folder.
+                    let home = sign == "="
+                        && operator.len() < after_name.len()
+                        && source.len() == after.len()
+                        && !field_like_identifier(name);
+                    if home || !valid_literal_regex_flags(flags) {
+                        continue;
+                    }
+                    format!(" Write {tested}{sign}{}.", value.render())
+                }
+                Pattern::Text(text) if source.starts_with('"') => {
+                    if sign == "=" || text.contains('*') {
+                        value_or_regex(&tested, sign, &quote(text), text)
+                    } else {
+                        // `!~` is a regex in some languages. In others it ignores the letter case.
+                        let literal = super::super::plan::regex_literal(text);
+                        let whole = format!("/{literal}/i");
+                        let plain = literal == format!(r"\A{text}\z");
+                        Some(value_or_regex(&tested, sign, &whole, text))
+                            .filter(|forms| !plain && !forms.is_empty())
+                            .unwrap_or_else(|| format!(" Write {tested}!={whole}."))
+                    }
+                }
+                _ => continue,
+            };
+            if !forms.is_empty() {
+                self.advise(OPERATOR, format!(
+                    "This operator is searched as event text.{forms} To search for the phrase, put it in double quotes."
+                ), false, Some(offset..end));
+            }
+        }
     }
 
     pub(super) fn advise_borrowed_terms(&mut self, terms: &[&Filter], starts: &[usize]) {
