@@ -2517,20 +2517,21 @@ fn facts_reach_the_rows_of_an_aggregate() {
 
 #[test]
 fn accepts_for_advisory_and_unknown_codes_are_unused() {
-    for (code, explanation) in [
-        ("CQL_UNLISTED_VALUE", "is not a blocking warning"),
-        ("CQL_ARRAY_OUTPUT_REUSE", "is not a blocking warning"),
-        ("CQL_UNUSED_ACCEPT", "is not a blocking warning"),
-        ("CQL_INVALID_ACCEPT", "cannot answer CQL_INVALID_ACCEPT"),
-        ("CQL_EXAMPLE_MISSING", "has no query diagnostic code named"),
+    for code in [
+        "CQL_UNLISTED_VALUE",
+        "CQL_ARRAY_OUTPUT_REUSE",
+        "CQL_UNUSED_ACCEPT",
+        "CQL_INVALID_ACCEPT",
+        "CQL_EXAMPLE_MISSING",
     ] {
         let comment = format!("// cqlmatic accept {code}: expected during sampling");
         let result = check(&format!("kind=sample | count()\n{comment}"));
         assert_eq!(result.outcome, Outcome::Ready, "{comment}: {result:?}");
         assert!(invalid_accepts(&result).is_empty(), "{comment}: {result:?}");
         assert_eq!(unused_accepts(&result).len(), 1, "{comment}: {result:?}");
+        let explanation = format!("{code} is not a warning that an accept comment can answer.");
         assert!(
-            unused_accepts(&result)[0].contains(explanation),
+            unused_accepts(&result)[0].starts_with(&explanation),
             "{result:?}"
         );
         assert_eq!(result.exit_code(false), 0, "{result:?}");

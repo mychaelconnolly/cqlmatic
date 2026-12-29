@@ -820,7 +820,6 @@ pub const BLOCKING_DEFECT_CODES: &[&str] = &[
 ];
 const INVALID_ACCEPT: &str = "CQL_INVALID_ACCEPT";
 const UNUSED_ACCEPT: &str = "CQL_UNUSED_ACCEPT";
-const OTHER_QUERY_CODES: &str = include_str!("app/nonblocking_query_codes.txt");
 const ACCEPTED_PREFIX: &str = "Accepted in the query (";
 const MIN_ACCEPT_REASON: usize = 8;
 
@@ -946,18 +945,12 @@ fn answer_blocking_warnings(
     }
     for accept in accepts.into_iter().filter(|a| !a.used) {
         let code = accept.code;
-        let problem = if code == INVALID_ACCEPT {
-            format!("An accept comment cannot answer {code}.")
-        } else if BLOCKING_DEFECT_CODES.contains(&code) {
+        let problem = if code != INVALID_ACCEPT && BLOCKING_DEFECT_CODES.contains(&code) {
             format!(
                 "No blocking {code} warning applies to this query, so there is nothing to accept."
             )
-        } else if OTHER_QUERY_CODES.lines().any(|known| known == code)
-            || diagnostics.iter().any(|diagnostic| diagnostic.code == code)
-        {
-            format!("{code} is not a blocking warning that an accept comment can answer.")
         } else {
-            format!("CQLmatic has no query diagnostic code named {code}.")
+            format!("{code} is not a warning that an accept comment can answer.")
         };
         let mut diagnostic = Diagnostic::warning(
             UNUSED_ACCEPT,

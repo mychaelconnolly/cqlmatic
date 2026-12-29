@@ -1,8 +1,8 @@
-- Accept `head()` and `tail()` after an ascending sort on the original event time, including across sequence calculations.
-- Give display-order and limit advice for `table()` after a sorted sequence without blocking the query.
-- Report the missing timestamp once when `tail()` follows a sort on aggregate rows and show how to select the last rows with a reverse sort.
-- Give an informational note about the default one-row cap when `join()` or `match()` uses a process identifier on the lookup side.
-- Advise on accept comments for nonblocking or unknown codes while continuing to block malformed comments and unanswered blocking warnings.
-- Explain when multi-row functions in one list lose combinations because shared fields have different values.
-- Keep the missing catch-all warning quiet for `case` and `match` blocks with a `*` branch that filters its own events.
-- Treat `rdns()` after a default-limit `table()` as a display step when the DNS limit covers the table rows.
+- `check` no longer stops `head()` or `tail()` after an ascending sort by `@timestamp` when `accumulate()`, `neighbor()`, `slidingWindow()` or `slidingTimeWindow()` stands between them. These functions keep the order of the events.
+- `check` no longer stops a `table()` after a sort and one of these functions. A note shows how to set the order and the limit of the table. Previously, the advice was to lower the limit of the sort, which changes the calculation.
+- `check` gives one finding for `tail()` after a sort on rows without `@timestamp`, and shows the second sort that takes the last rows. Previously, another warning said that `tail()` can return rows from the other end, although it returns none.
+- `check` gives a note and no longer stops a query when `join()` or `match()` keeps one row for each `ProcessGuid`, `TargetProcessId` or `process.entity_id` and a later step compares a time. A process starts and ends once.
+- A comment that accepts a code which stops no query no longer stops the query itself. `check` says that the comment can be removed.
+- `CQL_PAIRED_ROWS` now says that rows with different values in a shared field are lost, as in `[head(2), tail(3)]`. Previously, it said that the list returns every combination.
+- `check` no longer says that a `case` or `match` has no catch-all branch when it has a `*` branch that filters its events.
+- `check` gives a note and no longer stops `table()` before `rdns()`, which keeps every row of the table.
