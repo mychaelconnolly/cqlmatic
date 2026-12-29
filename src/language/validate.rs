@@ -7611,9 +7611,10 @@ impl Checker<'_> {
             .get("unit")
             .into_iter()
             .flat_map(|units| units.items())
-            .filter(|unit| !has_parameter(unit))
-            .filter_map(Value::text);
-        if let Some(unit) = units.clone().find(|unit| !valid_chart_unit(unit)) {
+            .enumerate()
+            .filter(|(_, unit)| !has_parameter(unit))
+            .filter_map(|(at, unit)| Some((at, unit.text()?)));
+        if let Some((_, unit)) = units.clone().find(|(_, unit)| !valid_chart_unit(unit)) {
             self.emit(
                 "CQL_ARGUMENT_VALUE",
                 format!("Invalid chart unit {}. Use a name of one or two words with one space between them, or a rate such as unit=\"bytes/hour\". Put a lowercase time unit, span or bucket directly after each slash.", quote(unit)),
@@ -7622,7 +7623,7 @@ impl Checker<'_> {
             );
         } else if let Some(advice) = units
             .into_iter()
-            .find_map(|unit| chart_unit_advice(function, unit))
+            .find_map(|(at, unit)| chart_unit_advice(function, unit, &chart_scale(args, at)))
         {
             self.emit("CQL_CHART_UNIT", advice, Some(call), true);
         }
@@ -12660,8 +12661,24 @@ fn valid_chart_unit(unit: &str) -> bool {
     })
 }
 
+/// How to divide the result of the function that the unit at `at` belongs to, after a chart.
+fn chart_scale(args: &BTreeMap<String, &Value>, at: usize) -> impl Fn(&str) -> String {
+    let output = match args.get("function").map(|function| function.items()) {
+        None => Some("_count".to_owned()),
+        Some(functions) => (functions.get(at).or(functions.first()))
+            .and_then(|function| catalog::aggregate_value_outputs(function))
+            .and_then(|(outputs, _)| outputs.into_iter().find(|name| field(name) == *name)),
+    };
+    move |divisor| match &output {
+        Some(name) => {
+            format!("calculate after the chart, such as {name} := {name} / {divisor}")
+        }
+        None => "calculate after the chart".into(),
+    }
+}
+
 /// What a chart does with a unit whose text says something else.
-fn chart_unit_advice(function: &str, unit: &str) -> Option<String> {
+fn chart_unit_advice(function: &str, unit: &str, scale: &dyn Fn(&str) -> String) -> Option<String> {
     let (from, to) = unit.split_once(" to ").unwrap_or(("", unit));
     let [(from, _), (to, rate)] = [from, to].map(|side| side.split_once('/').unwrap_or((side, "")));
     let tera = |size: &str| {
@@ -12672,7 +12689,8 @@ fn chart_unit_advice(function: &str, unit: &str) -> Option<String> {
     };
     if to != unit && [from, to].into_iter().any(tera) {
         return Some(format!(
-            "{function}() does not read the prefix T, so unit=\"{unit}\" does not change the scale. Leave out unit and calculate after the chart, such as total := total / 1000000000000."
+            "{function}() does not read the prefix T, so unit=\"{unit}\" does not change the scale. Leave out unit and {}.",
+            scale("1000000000000")
         ));
     }
     let ((from, from_meant), (to, to_meant)) = (chart_factor(from), chart_factor(to));
@@ -12682,7 +12700,8 @@ fn chart_unit_advice(function: &str, unit: &str) -> Option<String> {
     } else if matches!(rate.trim(), "" | "bucket" | "span") {
         let verb = if to > from { "multiplies" } else { "divides" };
         Some(format!(
-            "{function}() reads unit=\"{unit}\" as a conversion and {verb} every value by {factor}. unit is not a label, and it converts correctly only to a rate per time, such as \"bytes/bucket to Mbytes/hour\". Leave out unit. For another scale, calculate after the chart, such as total := total / 1000000."
+            "{function}() reads unit=\"{unit}\" as a conversion and {verb} every value by {factor}. unit is not a label, and it converts correctly only to a rate per time, such as \"bytes/bucket to Mbytes/hour\". Leave out unit. For another scale, {}.",
+            scale("1000000")
         ))
     } else if !from_meant || !to_meant {
         let verb = if to > from { "divides" } else { "multiplies" };

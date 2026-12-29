@@ -755,10 +755,16 @@ fn suggestion(source: &str, after_pipe: bool, bucketed: bool) -> Option<Suggesti
             }
             (FILTER_STEP, own)
         }
-        "select" if clause(&arguments, "from").1.is_some() => (
-            "Choose the source in the search target or with a source filter. Use groupBy() to aggregate or select() to project fields.",
-            None,
-        ),
+        "select" if let (columns, Some(source)) = clause(&arguments, "from") => {
+            let why = if columns == ["*"] {
+                "Choose the source in the search target or with a source filter. SELECT * needs no step, because events keep all of their fields."
+            } else if columns.iter().any(|column| column.contains('(')) {
+                "Choose the source in the search target or with a source filter. Use groupBy() to aggregate."
+            } else {
+                "Choose the source in the search target or with a source filter. Use select() to project fields."
+            };
+            (why, sql_statement(columns, source, bucketed))
+        }
         "fillnull" => (
             "Use default() with an explicit list of fields to fill.",
             defaults(&arguments),
@@ -2487,6 +2493,68 @@ fn aggregates(parts: &[&str]) -> Option<Vec<String>> {
         }
     }
     (!functions.is_empty()).then_some(functions)
+}
+
+/// The condition, and the columns or the keys, of a statement `SELECT columns FROM source`.
+fn sql_statement(columns: &[&str], source: &[&str], bucketed: bool) -> Option<String> {
+    if source.iter().any(|word| {
+        ["having", "limit", "offset", "order", "union"]
+            .iter()
+            .any(|clause| word.eq_ignore_ascii_case(clause))
+    }) {
+        return None;
+    }
+    let (source, keys) = clause(source, "group");
+    let ([_], condition) = clause(source, "where") else {
+        return None;
+    };
+    let keys = match keys {
+        None => vec![],
+        Some([by, keys @ ..]) if by.eq_ignore_ascii_case("by") => sql_list(keys),
+        Some(_) => return None,
+    };
+    let (functions, plain): (Vec<_>, Vec<_>) =
+        (sql_list(columns).into_iter()).partition(|column| column.contains('('));
+    let step = if functions.is_empty() {
+        if !keys.is_empty() {
+            return None;
+        }
+        match plain.as_slice() {
+            [all] if all == "*" => None,
+            _ => Some(format!(
+                "select({})",
+                time_fields(&[&sql_names(&plain)?], bucketed)?
+            )),
+        }
+    } else {
+        if !plain.iter().all(|column| keys.contains(column)) {
+            return None;
+        }
+        let mut words = functions.join(", ");
+        if !keys.is_empty() {
+            words.push_str(&format!(" by {}", sql_names(&keys)?));
+        }
+        Some(grouped("stats", &self::words(&words), bucketed)?.0)
+    };
+    match condition {
+        Some(words) => {
+            let condition = where_filter(&words.join(" "))?;
+            Some(step.map_or(condition.clone(), |step| format!("{condition} | {step}")))
+        }
+        None => step,
+    }
+}
+
+/// The items between the commas.
+fn sql_list(words: &[&str]) -> Vec<String> {
+    (words_with_commas(&words.join(" "), true).split(|word| *word == ","))
+        .map(|words| words.join(" "))
+        .collect()
+}
+
+/// The names as one word, where each item is only a name.
+fn sql_names(items: &[String]) -> Option<String> {
+    (items.iter().all(|item| safe_field(item).is_some())).then(|| items.join(","))
 }
 
 fn grouped(command: &str, arguments: &[&str], bucketed: bool) -> Option<(String, Option<String>)> {

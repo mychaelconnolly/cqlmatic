@@ -660,7 +660,7 @@ fn render_within(value: &Value) -> Option<String> {
     Some(render(value)).filter(|text| text.len() <= MAX_FORM && !text.contains('\n'))
 }
 
-fn listed(names: &[String]) -> String {
+pub(super) fn listed(names: &[String]) -> String {
     match names {
         [] => String::new(),
         [only] => only.clone(),

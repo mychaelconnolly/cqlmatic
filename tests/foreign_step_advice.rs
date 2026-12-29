@@ -616,7 +616,7 @@ fn commands_with_unresolved_row_semantics_name_a_function() {
         ("streamstats sum(depth)", "accumulate()"),
         ("lookup slip.csv dock", "match()"),
         (
-            "SELECT dock, count(*) FROM berths GROUP BY dock",
+            "SELECT dock, count(*) FROM berths GROUP BY dock LIMIT 5",
             "groupBy()",
         ),
         ("fillnull value=0", "default()"),

@@ -1246,3 +1246,155 @@ fn sorts_in_a_row_are_one_sort_with_several_keys() {
         "Use sort(port, limit=3)",
     );
 }
+
+#[test]
+fn a_chart_is_scaled_on_the_field_it_returns() {
+    const UNIT: &str = "CQL_CHART_UNIT";
+    for (function, unit, field) in [
+        ("function=count(as=hits), ", r#""MB""#, "hits"),
+        ("function=count(), ", r#""MB""#, "_count"),
+        ("", r#""MB""#, "_count"),
+        ("function=sum(size), ", r#""ms""#, "_sum"),
+        ("function=[sum(size), count()], ", r#""MB""#, "_sum"),
+        // The second unit belongs to the second function.
+        (
+            "function=[count(), max(size)], ",
+            r#"["events", "MB"]"#,
+            "_max",
+        ),
+        ("function=selectLast([size]), ", r#""MB""#, "size"),
+    ] {
+        for chart in ["timeChart", "bucket"] {
+            let scaled = format!("{field} := {field} / 1000000");
+            follows(&[(
+                &format!("kind=ship | {chart}({function}span=1d, unit={unit})"),
+                UNIT,
+                &format!(
+                    "Leave out unit. For another scale, calculate after the chart, such as {scaled}."
+                ),
+                &format!("kind=ship | {chart}({function}span=1d) | {scaled}"),
+            )]);
+        }
+    }
+    follows(&[(
+        r#"kind=ship | timeChart(function=sum(size, as=load), span=1d, unit="bytes to TB/day")"#,
+        UNIT,
+        "Leave out unit and calculate after the chart, such as load := load / 1000000000000.",
+        "kind=ship | timeChart(function=sum(size, as=load), span=1d) | load := load / 1000000000000",
+    )]);
+    advises(
+        r#"kind=ship | timeChart(function=sum(size, as="all loads"), span=1d, unit="MB")"#,
+        UNIT,
+        "For another scale, calculate after the chart.",
+    );
+}
+
+#[test]
+fn every_quoted_field_of_coalesce_loses_its_quotes() {
+    const TEXT: &str = "CQL_COALESCE_TEXT";
+    follows(&[
+        (
+            r#"coalesce(["ship.name", "crew.name"], as=who)"#,
+            TEXT,
+            "To read the fields, write ship.name and crew.name without quotes.",
+            "coalesce([ship.name, crew.name], as=who)",
+        ),
+        (
+            r#"coalesce([dock, "ship.name", port, "crew.name", "nobody"], as=who)"#,
+            TEXT,
+            "To read the fields, write ship.name and crew.name without quotes.",
+            r#"coalesce([dock, ship.name, port, crew.name, "nobody"], as=who)"#,
+        ),
+        // The last item can be the value for events without the field.
+        (
+            r#"coalesce(["ship.name", "nobody"], as=who)"#,
+            TEXT,
+            "To read the field, write ship.name without quotes.",
+            r#"coalesce([ship.name, "nobody"], as=who)"#,
+        ),
+        (
+            r#"coalesce(["ship.name", "Not known. Ask."], as=who)"#,
+            TEXT,
+            "To read the field, write ship.name without quotes.",
+            r#"coalesce([ship.name, "Not known. Ask."], as=who)"#,
+        ),
+        (
+            r#"coalesce(["dock", "ship.name"], as=who)"#,
+            TEXT,
+            "To read the field, write dock without quotes.",
+            r#"coalesce([dock, "ship.name"], as=who)"#,
+        ),
+    ]);
+}
+
+#[test]
+fn a_sql_statement_gives_its_own_columns_and_keys() {
+    for (statement, form) in [
+        ("SELECT dock, crew FROM ships", "select([dock, crew])"),
+        ("select dock,crew from ships", "select([dock, crew])"),
+        ("SELECT dock FROM ships", "select([dock])"),
+        (
+            "SELECT dock, crew FROM ships WHERE load = 5",
+            "load=5 | select([dock, crew])",
+        ),
+        ("SELECT * FROM ships WHERE load = 5", "load=5"),
+        ("SELECT count(*) FROM ships", "count()"),
+        (
+            "SELECT dock, count(*) FROM ships GROUP BY dock",
+            "groupBy([dock], function=count(), limit=max)",
+        ),
+        (
+            "SELECT count(*) AS total, dock, crew FROM ships WHERE load = 5 GROUP BY dock, crew",
+            "load=5 | groupBy([dock, crew], function=count(as=total), limit=max)",
+        ),
+    ] {
+        for before in ["", "kind=ship | "] {
+            let query = format!("{before}{statement}");
+            let found = check(&query).diagnostics;
+            assert!(
+                found.iter().any(|found| found.message.starts_with(
+                    "Choose the source in the search target or with a source filter."
+                ) && found.message.ends_with(&format!(" Write {form}."))),
+                "{query}: {found:?}"
+            );
+            let repaired = check(&format!("{before}{form}"));
+            assert_eq!(repaired.outcome, Outcome::Ready, "{form}: {repaired:?}");
+        }
+    }
+    for (statement, advice) in [
+        (
+            "SELECT * FROM ships",
+            "SELECT * needs no step, because events keep all of their fields.",
+        ),
+        (
+            "SELECT DISTINCT dock FROM ships",
+            "Use select() to project fields. Try a form",
+        ),
+        (
+            "SELECT dock AS pier FROM ships",
+            "Use select() to project fields. Try a form",
+        ),
+        (
+            "SELECT dock FROM ships LIMIT 5",
+            "Use select() to project fields. Try a form",
+        ),
+        (
+            "SELECT dock FROM ships s",
+            "Use select() to project fields. Try a form",
+        ),
+        (
+            "SELECT crew, count(*) FROM ships GROUP BY dock",
+            "Use groupBy() to aggregate. Try a form",
+        ),
+        (
+            "SELECT dock, count(*) FROM ships GROUP BY dock ORDER BY dock",
+            "Use groupBy() to aggregate. Try a form",
+        ),
+    ] {
+        let found = check(statement).diagnostics;
+        assert!(
+            found.iter().any(|found| found.message.contains(advice)),
+            "{statement}: {found:?}"
+        );
+    }
+}
