@@ -220,8 +220,6 @@ const WINDOWS_VARIABLES: [&str; 25] = [
     "WinDir",
 ];
 
-/// Whether a percent sign in `text` belongs to an encoded byte such as `%2e` or to a variable
-/// such as `%APPDATA%`.
 /// The filter for a `like` pattern with `%` as its wildcard.
 pub(super) fn percent_form(tested: &str, text: &str) -> String {
     let inner = text.trim_matches('%');
@@ -232,6 +230,8 @@ pub(super) fn percent_form(tested: &str, text: &str) -> String {
     }
 }
 
+/// Whether a percent sign in `text` belongs to an encoded byte such as `%2e` or to a variable
+/// such as `%APPDATA%`.
 fn literal_percent(text: &str) -> bool {
     text.match_indices('%').any(|(at, _)| {
         let rest = &text[at + 1..];

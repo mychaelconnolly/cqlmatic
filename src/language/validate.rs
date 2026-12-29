@@ -7590,11 +7590,11 @@ impl Checker<'_> {
                 quoted.contains(&(field, text))
             }
         });
+        // The branch itself checks new output facts with its own incoming state.
+        let checks_silent = !matches!(step, Step::Case(_))
+            && !matches!(step, Step::Filter(filter) if filter_sets_fields(filter));
         for (field, texts) in compared {
-            // The branch itself checks new output facts with its own incoming state.
-            if !matches!(step, Step::Case(_))
-                && !matches!(step, Step::Filter(filter) if filter_sets_fields(filter))
-            {
+            if checks_silent {
                 self.silent_texts(field, &texts);
             }
             let Some(written) = WrittenTexts::before(before, field) else {
