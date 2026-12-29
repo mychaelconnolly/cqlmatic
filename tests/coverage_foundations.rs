@@ -188,7 +188,7 @@ fn lowercase_checks_mutations_in_every_include_mode() {
         for (field, outcome) in [
             ("Message", Outcome::Ready),
             ("#repo", Outcome::Ready),
-            ("*", Outcome::Unsupported),
+            ("*", Outcome::Ready),
         ] {
             let suffix = mode
                 .map(|mode| format!(",include={mode}"))
@@ -213,13 +213,27 @@ fn lowercase_checks_mutations_in_every_include_mode() {
                         .diagnostics
                         .iter()
                         .any(|d| d.code == "CQL_LOWERCASE_RETENTION"
-                            && d.severity == Severity::Warning),
+                            && d.severity == Severity::Info
+                            && d.message.contains("old field stays")),
                     matches!(mode, Some("fields" | "both")),
                     "{field} {mode:?}: {result:?}"
                 );
             }
         }
     }
+    let partial = check(r#"lowercase("Mes*",include=both)"#, false);
+    assert_eq!(partial.outcome, Outcome::NeedsFix, "{partial:?}");
+    assert!(
+        partial
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_STAR_FIELD" && d.message.contains("literal field"))
+    );
+    let literal = check(
+        r#""Mes*" := "Mixed" | lowercase("Mes*",include=both) | select("mes*")"#,
+        false,
+    );
+    assert_eq!(literal.outcome, Outcome::Ready, "{literal:?}");
     let unresolved = check("lowercase([\"#repo\",?field],include=values)", false);
     assert_eq!(unresolved.outcome, Outcome::Unsupported, "{unresolved:?}");
     assert!(
