@@ -684,8 +684,13 @@ impl Outputs {
         }
         if spec.name == "array:drop" || spec.name == "array:rename" {
             if let Some(array) = text("array") {
-                self.facts
-                    .retain(|name, _| !crate::app::array_covers(array, name));
+                self.facts.retain(|name, _| {
+                    if spec.name == "array:drop" {
+                        !crate::app::array_drop_matches(array, name)
+                    } else {
+                        !crate::app::array_covers(array, name)
+                    }
+                });
             } else {
                 self.facts.clear();
             }

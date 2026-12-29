@@ -160,7 +160,6 @@ fn reading_an_entirely_removed_array_needs_a_fix() {
         "select([host]) | concatArray(tags)",
         r#"array:drop("tags[]") | concatArray("tags[]")"#,
         r#"array:drop("tags[]") | array:length("tags[]", as=n)"#,
-        r#"drop("tags[]") | split(tags)"#,
         r#"select([host]) | objectArray:eval("tags[]", asArray="b[]", function={b := tags.x})"#,
         r#"case { status=1 | array:drop("tags[]"); * | array:drop("tags[]") } | concatArray(tags)"#,
     ] {
@@ -323,4 +322,166 @@ fn a_pattern_for_every_name_leaves_no_event() {
         exact.len() == 1 && !exact[0].contains("mode=glob"),
         "{exact:?}"
     );
+}
+
+#[test]
+fn array_drop_removes_only_direct_indexed_fields() {
+    for query in [
+        r#"array:drop("labels[]") | labels[0]=*"#,
+        r#"array:drop("buckets[0][]") | "buckets[0][0]"=*"#,
+        r#"case { status=1 | array:drop("labels[]"); * | array:drop("labels[]") } | labels[1]=*"#,
+    ] {
+        assert_eq!(removed(query).len(), 1, "{query}");
+    }
+
+    for query in [
+        r#"array:drop("labels[]") | labels=*"#,
+        r#"array:drop("records[]") | records[0].name=*"#,
+        r#"array:drop("buckets[]") | "buckets[0][0]"=*"#,
+        r#"array:drop("buckets[0][]") | "buckets[1][0]"=*"#,
+        r#""labels[]" := 5 | array:drop("labels[]") | "labels[]"=*"#,
+        r#"labels := 5 | array:drop("labels[]") | labels=*"#,
+        r#"records[0].name := 5 | array:drop("records[]") | lower(records[0].name)"#,
+        r#"select([records[0].name]) | array:drop("records[]") | records[0].name=*"#,
+        r#"records[0].name := 5 | array:drop("records[]") | objectArray:eval("records[]", asArray="names[]", function={ names := records.name })"#,
+        r#"case { status=1 | array:drop("records[]"); * | array:drop("records[]") } | records[0].name=*"#,
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn exact_drop_keeps_every_field_except_the_named_field() {
+    for query in [
+        r#"drop(["labels[]"]) | labels[0]=*"#,
+        r#"drop(["labels"]) | labels[0]=*"#,
+        r#"drop(["records[]"]) | records[0].name=*"#,
+        r#"drop(["records[].name"]) | records[0].name=*"#,
+        r#"drop(["buckets[]"]) | "buckets[0][0]"=*"#,
+        r#"drop(["labels[]"]) | split(labels)"#,
+        r#"select([labels[0]]) | drop(["labels[]"]) | labels[0]=*"#,
+        r#"drop("labels[0]*", mode=glob) | concatArray(labels)"#,
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+
+    for query in [
+        r#"drop(["labels[0]"]) | labels[0]=*"#,
+        r#"drop(["records[0].name"]) | records[0].name=*"#,
+        r#"drop("labels*", mode=glob) | labels[0]=*"#,
+        r#"drop("labels[*", mode=glob) | labels[0]=*"#,
+        r#"drop("labels[*", mode=glob) | concatArray(labels)"#,
+        r#"labels[42] := 1 | drop("labels[*", mode=glob) | concatArray(labels)"#,
+        r#"splitString(user, by=",", as=labels) | drop("labels[*]", mode=glob) | array:length("labels[]")"#,
+        r#""labels[]" := 5 | drop(["labels[]"]) | "labels[]"=*"#,
+    ] {
+        assert_eq!(removed(query).len(), 1, "{query}");
+    }
+}
+
+#[test]
+fn whole_array_names_in_field_positions_warn_with_a_repair() {
+    for (query, repair) in [
+        (r#"table([session, "labels[]"])"#, "concatArray("),
+        (r#"table(["labels[]"])"#, "concatArray("),
+        (r#"select([session, "labels[]"])"#, "concatArray("),
+        (r#"groupBy([session, "labels[]"])"#, "concatArray("),
+        (r#"groupBy("labels[]")"#, "concatArray("),
+        (r#"top("labels[]")"#, "concatArray("),
+        (r#"timeChart("labels[]")"#, "concatArray("),
+        (r#"count("labels[]")"#, "array:length("),
+        (r#"sum("labels[]")"#, "labels[0]"),
+        (r#""labels[]"=5"#, "array:contains("),
+        (r#""labels[]"=*"#, "array:contains("),
+        (r#""labels[]"!=5"#, "array:contains("),
+        (r#"in("labels[]", values=[5])"#, "array:contains("),
+        (r#"regex("ready", field="labels[]")"#, "array:contains("),
+        (r#"lower("labels[]")"#, "labels[0]"),
+        (r#"getField("labels[]")"#, "labels[0]"),
+        (r#"copied := getField("labels[]")"#, "labels[0]"),
+        (r#"collect(["labels[]"])"#, "concatArray("),
+        (r#"max("labels[]")"#, "labels[0]"),
+        (r#"format("%s", field=["labels[]"], as=text)"#, "labels[0]"),
+        (r#"rename("labels[]", as="old_labels[]")"#, "labels[0]"),
+        (r#"sort("labels[]")"#, "labels[0]"),
+        (r#"drop(["labels[]"])"#, r#"array:drop("labels[]")"#),
+        (
+            r#"splitString(user, by=",", as=labels) | drop(["labels"])"#,
+            r#"array:drop("labels[]")"#,
+        ),
+        (
+            r#"labels[0] := 1 | drop(["labels"])"#,
+            r#"array:drop("labels[]")"#,
+        ),
+        (
+            r#"labels[0].name := 1 | drop(["labels"])"#,
+            r#"drop("labels[*", mode=glob)"#,
+        ),
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        let warning = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_ARRAY_PROJECTION_LITERAL")
+            .unwrap_or_else(|| panic!("{query}: {:?}", result.diagnostics));
+        assert_eq!(warning.severity, Severity::Warning, "{query}");
+        for text in ["labels[0]", "labels[1]", repair] {
+            assert!(
+                warning.message.contains(text),
+                "{query}: {}",
+                warning.message
+            );
+        }
+    }
+}
+
+#[test]
+fn array_arguments_and_known_literal_field_names_do_not_warn() {
+    for query in [
+        r#""labels[]" := 1 | "labels[]"=1 | select(["labels[]"])"#,
+        r#"default(field="labels[]", value=0) | count("labels[]")"#,
+        r#""labels[]" := 1 | drop(["labels[]"])"#,
+        r#""labels[]" := 1 | drop(["labels[]"]) | "labels[]"=*"#,
+        r#"labels := 1 | labels[0] := 2 | drop(["labels"])"#,
+        r#"labels[0] := 1 | parseJson() | drop(["labels"])"#,
+        r#"array:contains("labels[]", value=5)"#,
+        r#"array:length("labels[]", as=n)"#,
+        r#"array:drop("labels[]")"#,
+        r#"objectArray:eval("records[]", asArray="names[]", function={ names := records.name })"#,
+        r#"concatArray("labels", as=label_text)"#,
+        r#"split(labels)"#,
+        r#"split("labels[]")"#,
+        r#"concatArray("labels[]")"#,
+        r#"table([labels[0]])"#,
+        r#"in(message, values=["labels[]"])"#,
+        r#"drop("labels[*", mode=glob)"#,
+    ] {
+        let result = check(query);
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_ARRAY_PROJECTION_LITERAL"),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
 }

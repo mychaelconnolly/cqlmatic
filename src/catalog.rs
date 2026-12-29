@@ -1736,7 +1736,9 @@ fn projection_names(pipeline: &Pipeline, names: &mut BTreeSet<String>) {
             match spec.argument_role(name) {
                 ArgumentRole::InputField | ArgumentRole::ForeignField | ArgumentRole::Removal => {
                     for field in fields(v) {
-                        if name == "array" && spec.name.starts_with("array:") {
+                        if spec.name == "concatArray" && name == "field"
+                            || name == "array" && spec.name.starts_with("array:")
+                        {
                             names.insert(format!("{}[]", field.trim_end_matches("[]")));
                         } else {
                             names.insert(field);
@@ -1871,11 +1873,30 @@ impl Drops {
         }
     }
 
+    pub fn exact_names(&self) -> Option<&BTreeSet<String>> {
+        (self.glob == Some(false)).then_some(&self.listed)
+    }
+
     /// Whether a pattern matches every name, which leaves no event.
     pub fn takes_all(&self) -> bool {
         self.glob == Some(true)
             && (self.listed.iter())
                 .any(|pattern| !pattern.is_empty() && pattern.bytes().all(|byte| byte == b'*'))
+    }
+
+    /// Patterns that cover every direct index without naming any particular index.
+    pub fn takes_flat_array(&self, array: &str) -> bool {
+        self.glob == Some(true)
+            && array.strip_suffix("[]").is_some_and(|root| {
+                let prefix = format!("{root}[");
+                self.listed.iter().any(|pattern| {
+                    let literal = pattern.trim_end_matches('*');
+                    literal.len() < pattern.len()
+                        && !literal.contains('*')
+                        && prefix.starts_with(literal)
+                        || pattern.strip_suffix("[*]") == Some(root) && !root.contains('*')
+                })
+            })
     }
 
     /// Whether the call removes `field`; `None` where its text leaves that open.
