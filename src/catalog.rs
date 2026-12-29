@@ -1292,6 +1292,12 @@ pub struct OutputWrites {
     pub preserves_existing: bool,
 }
 
+/// The prefix as it stands in front of a name. One that ends with a dot already gets a second dot, and
+/// `CQL_PREFIX_DOT` reports the names read with one, so they count as written here.
+fn dotted(prefix: &str) -> String {
+    format!("{}.", prefix.strip_suffix('.').unwrap_or(prefix))
+}
+
 pub fn output_writes(call: &Call) -> Option<OutputWrites> {
     let resolved = resolve(call)?;
     let spec = resolved.function;
@@ -1352,7 +1358,7 @@ pub fn output_writes(call: &Call) -> Option<OutputWrites> {
             let prefix = args.get("prefix").and_then(|v| v.text()).unwrap_or("");
             writes.dynamic_prefix = Some(match prefix {
                 "" => String::new(),
-                _ => format!("{prefix}."),
+                _ => dotted(prefix),
             });
         }
         "eventInternals" => {
@@ -1401,7 +1407,7 @@ pub fn output_writes(call: &Call) -> Option<OutputWrites> {
         }
         "kvParse" => {
             let prefix = args.get("as").and_then(|v| v.text());
-            writes.dynamic_prefix = Some(prefix.map_or(String::new(), |p| format!("{p}.")));
+            writes.dynamic_prefix = Some(prefix.map_or(String::new(), dotted));
             writes.preserves_existing =
                 args.get("override").and_then(|v| v.boolean()) != Some(true);
         }
