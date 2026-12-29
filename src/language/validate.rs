@@ -12666,7 +12666,7 @@ fn chart_scale(args: &BTreeMap<String, &Value>, at: usize) -> impl Fn(&str) -> S
     let output = match args.get("function").map(|function| function.items()) {
         None => Some("_count".to_owned()),
         Some(functions) => (functions.get(at).or(functions.first()))
-            .and_then(|function| catalog::aggregate_value_outputs(function))
+            .and_then(catalog::aggregate_value_outputs)
             .and_then(|(outputs, _)| outputs.into_iter().find(|name| field(name) == *name)),
     };
     move |divisor| match &output {

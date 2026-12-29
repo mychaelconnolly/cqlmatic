@@ -488,7 +488,7 @@ impl MissingRead<'_> {
             && (self.query.get(self.passed[at].range.clone()))
                 .is_some_and(|step| step.starts_with('['))
         {
-            return Some(render_within(functions_value(call)?)?);
+            return render_within(functions_value(call)?);
         }
         let other = (self.passed.iter().enumerate())
             .any(|(index, step)| index != at && step.closes && is_named(step, name));
