@@ -1025,20 +1025,28 @@ impl Function {
             ));
         }
         if matches!(self.name, "parseTimestamp" | "findTimestamp") {
+            let time = args
+                .get("as")
+                .and_then(|v| v.text())
+                .unwrap_or("@timestamp");
             let mut fields: Vec<String> = vec![
-                args.get("as")
-                    .and_then(|v| v.text())
-                    .unwrap_or("@timestamp")
-                    .into(),
+                time.into(),
+                format!("{time}.nanos"),
                 args.get("timezoneAs")
                     .and_then(|v| v.text())
                     .unwrap_or("@timezone")
                     .into(),
             ];
+            let mut members = vec![];
             if args.get("addErrors").and_then(|v| v.boolean()) != Some(false) {
-                fields.extend(["@error".into(), "@error_msg".into()]);
+                let (errors, texts) = error_outputs();
+                fields.extend(errors);
+                members = texts;
             }
-            return Some((fields, vec![]));
+            return Some((fields, members));
+        }
+        if matches!(self.name, "parseJson" | "parseXml") {
+            return Some(error_outputs());
         }
         if self.name == "array:reduceRow" {
             let prefix = args.get("as").and_then(|v| v.text())?;
@@ -1270,12 +1278,24 @@ impl Function {
     }
 }
 
+/// The fields and the array in which a parser reports a text that it cannot read.
+fn error_outputs() -> (Vec<String>, Vec<String>) {
+    let fields = vec!["@error".into(), "@error_msg".into()];
+    (fields, vec!["@error_msg[]".into()])
+}
+
 /// Statically named writes, with dynamic output names kept separate from required columns.
 pub struct OutputWrites {
     pub fields: BTreeSet<String>,
     pub required: BTreeSet<String>,
     pub dynamic_prefix: Option<String>,
     pub preserves_existing: bool,
+}
+
+/// The prefix as it stands in front of a name. One that ends with a dot already gets a second dot, and
+/// `CQL_PREFIX_DOT` reports the names read with one, so they count as written here.
+fn dotted(prefix: &str) -> String {
+    format!("{}.", prefix.strip_suffix('.').unwrap_or(prefix))
 }
 
 pub fn output_writes(call: &Call) -> Option<OutputWrites> {
@@ -1334,17 +1354,16 @@ pub fn output_writes(call: &Call) -> Option<OutputWrites> {
         "parseCEF" | "parseLEEF" => {
             writes.dynamic_prefix = Some(String::new());
         }
-        "parseXml" | "eventInternals" => {
-            writes.dynamic_prefix = Some(
-                args.get("prefix")
-                    .and_then(|v| v.text())
-                    .unwrap_or(if spec.name == "eventInternals" {
-                        "@"
-                    } else {
-                        ""
-                    })
-                    .into(),
-            );
+        "parseXml" => {
+            let prefix = args.get("prefix").and_then(|v| v.text()).unwrap_or("");
+            writes.dynamic_prefix = Some(match prefix {
+                "" => String::new(),
+                _ => dotted(prefix),
+            });
+        }
+        "eventInternals" => {
+            let prefix = args.get("prefix").and_then(|v| v.text());
+            writes.dynamic_prefix = Some(prefix.unwrap_or("@").into());
         }
         "matchAsArray" if spec.named_outputs(args).is_none() => {
             writes.dynamic_prefix = Some(String::new());
@@ -1382,19 +1401,15 @@ pub fn output_writes(call: &Call) -> Option<OutputWrites> {
                 }
             }
         }
-        "parseJson" | "kvParse" => {
-            writes.dynamic_prefix = Some(
-                args.get(if spec.name == "parseJson" {
-                    "prefix"
-                } else {
-                    "as"
-                })
-                .and_then(|v| v.text())
-                .unwrap_or("")
-                .into(),
-            );
-            writes.preserves_existing = spec.name == "kvParse"
-                && args.get("override").and_then(|v| v.boolean()) != Some(true);
+        "parseJson" => {
+            let prefix = args.get("prefix").and_then(|v| v.text());
+            writes.dynamic_prefix = Some(prefix.unwrap_or("").into());
+        }
+        "kvParse" => {
+            let prefix = args.get("as").and_then(|v| v.text());
+            writes.dynamic_prefix = Some(prefix.map_or(String::new(), dotted));
+            writes.preserves_existing =
+                args.get("override").and_then(|v| v.boolean()) != Some(true);
         }
         "array:eval" | "array:filter" | "objectArray:eval" => {
             if !(spec.name == "objectArray:eval"

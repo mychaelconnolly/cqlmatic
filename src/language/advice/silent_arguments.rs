@@ -236,6 +236,8 @@ pub(in crate::language) struct OutputAdvice {
     fixed: BTreeMap<String, BTreeMap<&'static str, FixedOutputs>>,
     json: BTreeSet<String>,
     existing: BTreeSet<String>,
+    /// Names that a step took away, with the new name after a rename.
+    moved: BTreeMap<String, Option<String>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -266,12 +268,17 @@ impl OutputAdvice {
         }
         let (prefix, suffix) = name.rsplit_once('.')?;
         if let Some(functions) = self.fixed.get(prefix) {
+            let now = |name: String| match self.moved.get(&name) {
+                Some(moved) => moved.clone(),
+                None => Some(name),
+            };
             let mut outputs: BTreeSet<_> = functions
                 .values()
                 .flat_map(|writes| &writes.names)
                 .cloned()
+                .filter_map(now)
                 .collect();
-            if outputs.contains(name) {
+            if outputs.is_empty() || outputs.contains(name) {
                 return None;
             }
             let preferred = match suffix {
@@ -282,8 +289,10 @@ impl OutputAdvice {
             };
             let recommended = format!("{prefix}.{preferred}");
             let mut columns = Vec::new();
-            if outputs.remove(&recommended) {
-                columns.push(field(&recommended));
+            if let Some(best) = now(recommended.clone())
+                && outputs.remove(&best)
+            {
+                columns.push(field(&best));
             }
             columns.extend(outputs.iter().map(|name| field(name)));
             let shown = field(name);
@@ -323,6 +332,9 @@ impl OutputAdvice {
         }
         self.json.iter().find_map(|prefix| {
             let plain = name.strip_prefix(prefix)?.strip_prefix('.')?;
+            if self.moved.contains_key(plain) {
+                return None;
+            }
             Some((
                 "CQL_UNWRITTEN_MEMBER",
                 format!(
@@ -340,10 +352,36 @@ impl OutputAdvice {
         !self.split.is_empty() || !self.fixed.is_empty() || !self.json.is_empty()
     }
 
+    fn outputs(&self) -> impl Iterator<Item = &str> {
+        (self.split.iter().chain(&self.json).chain(self.fixed.keys())).map(String::as_str)
+    }
+
     pub(in crate::language) fn remember(&mut self, names: &BTreeSet<String>) {
         if self.active() {
             self.existing.extend(names.iter().cloned());
         }
+    }
+
+    /// Follows a step that takes `names` away, or hands them on as `to`.
+    fn take<'a>(&mut self, names: impl Iterator<Item = &'a str>, to: Option<&str>) {
+        for name in names {
+            for now in self.moved.values_mut() {
+                if now.as_deref() == Some(name) {
+                    *now = to.map(String::from);
+                }
+            }
+            self.moved.insert(name.into(), to.map(String::from));
+        }
+    }
+
+    /// Keeps what is known after every branch.
+    pub(in crate::language) fn merge(&mut self, branch: &Self) {
+        self.split.retain(|name| branch.split.contains(name));
+        self.fixed
+            .retain(|prefix, functions| branch.fixed.get(prefix) == Some(functions));
+        self.json.retain(|prefix| branch.json.contains(prefix));
+        self.existing.extend(branch.existing.iter().cloned());
+        self.moved.extend(branch.moved.clone());
     }
 
     pub(in crate::language) fn advance(
@@ -373,23 +411,68 @@ impl OutputAdvice {
             catalog::Effect::Source | catalog::Effect::Correlation
         ) || spec.effect == catalog::Effect::Aggregate
             && !catalog::aggregate_outputs(call).is_some_and(|(_, retains)| retains)
-            || matches!(spec.name, "select" | "array:drop" | "join" | "match")
+            || spec.name == "select"
         {
             *self = Self::default();
             return;
         }
-        if spec.name == "drop" && self.active() {
-            let drops = catalog::Drops::new(args);
-            let retained = |name: &str| drops.takes(name) == Some(false);
-            self.split
-                .retain(|prefix| retained(prefix) && retained(&format!("{prefix}[0]")));
-            self.fixed.retain(|_, functions| {
-                functions
-                    .values()
-                    .all(|writes| writes.names.iter().all(|name| retained(name)))
-            });
-            self.json.clear();
-            return;
+        let listed = |name| {
+            args.get(name)
+                .and_then(|names| catalog::static_field_list(names))
+        };
+        match spec.name {
+            // join() without include only filters.
+            "join" if !args.contains_key("include") => return,
+            "join" | "match" => {
+                match listed("include").filter(|names| !names.contains(&"*")) {
+                    Some(names) => self.remember(&names.into_iter().map(String::from).collect()),
+                    None => *self = Self::default(),
+                }
+                return;
+            }
+            "array:drop" => {
+                match args.get("array").and_then(|array| array.text()) {
+                    Some(array) => {
+                        self.split.remove(array.trim_end_matches("[]"));
+                    }
+                    None => *self = Self::default(),
+                }
+                return;
+            }
+            "drop" if self.active() => {
+                let drops = catalog::Drops::new(args);
+                let retained = |name: &str| drops.takes(name) == Some(false);
+                self.split
+                    .retain(|prefix| retained(prefix) && retained(&format!("{prefix}[0]")));
+                let outputs = (self.fixed.values().flat_map(BTreeMap::values))
+                    .flat_map(|writes| &writes.names)
+                    .chain(self.moved.values().flatten());
+                let taken = outputs
+                    .filter(|name| !retained(name))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                match listed("fields") {
+                    Some(names) if !args.contains_key("mode") => {
+                        self.take(
+                            names.into_iter().chain(taken.iter().map(String::as_str)),
+                            None,
+                        );
+                    }
+                    Some(_) => {
+                        self.take(taken.iter().map(String::as_str), None);
+                        self.json.clear();
+                    }
+                    None => *self = Self::default(),
+                }
+                return;
+            }
+            "rename" if self.active() => {
+                for (old, new) in catalog::rename_bindings(args) {
+                    self.take([old].into_iter(), Some(new));
+                    self.existing.insert(new.into());
+                }
+            }
+            _ => {}
         }
         let fixed_prefix = spec.fixed_output_prefix(args);
         if !self.active()
@@ -401,7 +484,10 @@ impl OutputAdvice {
         let Some(writes) = catalog::output_writes(call) else {
             return;
         };
-        if writes.dynamic_prefix.is_some() || spec.name == "rename" {
+        let writes_output = (writes.dynamic_prefix.as_deref()).is_some_and(|prefix| {
+            (self.outputs()).any(|name| name.starts_with(prefix) || prefix.starts_with(name))
+        });
+        if writes_output {
             *self = Self::default();
         }
         self.remember(&writes.fields);

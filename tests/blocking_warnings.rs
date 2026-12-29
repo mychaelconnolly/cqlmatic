@@ -2092,14 +2092,16 @@ fn element_writes_invalidate_array_distance_caps() {
         &format!(r#"{prefix} | "scores[0].distance" := 10 | scores[0].distance>3"#),
         &format!(r#"{prefix} | "scores[0]" := replacement | scores[0].distance>3"#),
         &format!(r#"{prefix} | "scores[1].reference" := "pine" | scores[0].distance>3"#),
-        &format!(r#"{prefix} | scores := replacement | scores[0].distance>3"#),
         &format!(r#"{prefix} | "scores[0].distance" := 10 | split(scores) | scores.distance>3"#),
     ]);
-    silent_warning(
-        &format!(r#"{prefix} | "other[0].distance" := 10 | scores[0].distance>3"#),
-        "CQL_DISTANCE_CAP",
-        "never matches",
-    );
+    // Names are flat: a field scores leaves the elements of scores[] as they were.
+    for step in [r#""other[0].distance" := 10"#, "scores := replacement"] {
+        silent_warning(
+            &format!("{prefix} | {step} | scores[0].distance>3"),
+            "CQL_DISTANCE_CAP",
+            "never matches",
+        );
+    }
 }
 
 #[test]

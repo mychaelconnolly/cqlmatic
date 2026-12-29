@@ -74,7 +74,11 @@ fn time_parsing_reports_failures_in_error_fields() {
             } else {
                 format!("{source} | due := @rawstring")
             };
-            for read in ["@error=true", "table([day, @error, @error_msg])"] {
+            for read in [
+                "@error=true",
+                "@error_msg[0]=*",
+                "table([day, day.nanos, @error, @error_msg])",
+            ] {
                 let result = check(&format!("{source} | {call}) | {read}"));
                 assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
             }
@@ -88,6 +92,53 @@ fn time_parsing_reports_failures_in_error_fields() {
                 result.diagnostics
             );
         }
+    }
+}
+
+#[test]
+fn a_prefix_covers_the_parsed_names_but_not_the_error_fields() {
+    for parser in [
+        r#"parseJson(note, prefix="n.")"#,
+        r#"parseXml(note, prefix="n")"#,
+    ] {
+        let query = |read: &str| check(&format!("select(note) | {parser} | {read}"));
+        for read in [
+            "n.host=*",
+            "@error=true",
+            "@error_msg[0]=*",
+            r#"array:contains("@error_msg[]", value="x")"#,
+        ] {
+            let result = query(read);
+            assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+        }
+        assert!(has(&query("host=*"), "CQL_DROPPED_FIELD"), "{parser}");
+    }
+}
+
+#[test]
+fn parsers_join_their_prefix_and_the_name_with_or_without_a_dot() {
+    for (parser, written, absent) in [
+        ("kvParse(note, as=n)", "n.host", "nhost"),
+        ("parseXml(note, prefix=n)", "n.host", "nhost"),
+        ("parseJson(note, prefix=n)", "nhost", "host"),
+        ("parseJson(note, prefix=n.)", "n.host", "nhost"),
+    ] {
+        let query = |field: &str| check(&format!("select(note) | {parser} | {field}=*"));
+        let result = query(written);
+        assert_eq!(result.outcome, Outcome::Ready, "{:?}", result.diagnostics);
+        assert!(has(&query(absent), "CQL_DROPPED_FIELD"), "{parser}");
+    }
+    for (parser, written) in [
+        ("kvParse(as=p)", "Read p.host,"),
+        ("parseJson(prefix=p_)", "Read p_host,"),
+        (
+            "kvParse(as=p) | parseJson(prefix=q.)",
+            "Read p.host or q.host,",
+        ),
+    ] {
+        let query = format!(r#"createEvents(["host=x"]) | {parser} | host=x"#);
+        let text = message(&query, "CQL_SYNTHETIC_FIELD_BEFORE_PARSE");
+        assert!(text.contains(written), "{query}: {text}");
     }
 }
 
@@ -748,6 +799,10 @@ fn chart_caps_follow_consumers_outside_the_chart_pipeline() {
         ),
         (
             "timeChart(series=sensor, span=1h) | case { _count>5 | marker:=1; * }",
+            Info,
+        ),
+        (
+            "timeChart(series=sensor, span=1h) | case { _count>5 | marker:=1; _count<2 | marker:=2 }",
             Warning,
         ),
         (
