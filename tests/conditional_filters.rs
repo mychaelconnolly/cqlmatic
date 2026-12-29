@@ -460,16 +460,18 @@ fn case_and_match_without_a_catch_all_warn_that_unmatched_events_drop() {
         r#"x=1 | case { regex("(?<user>.+)@", field=email); kind=service }"#,
         r#"x=1 | case { email=/(?<user>.+)@/; kind=service }"#,
         r#"x=1 | case { match(file="hosts.csv", field=host); kind=service }"#,
-        r#"x=1 | case { a=1 | v:="a"; * | b=2 | v:="b" }"#,
-        r#"x=1 | case { a=1 | v:=1; * | regex("(?<u>x)", field=y) }"#,
         r#"x=1 | k match { "a" => v:="1"; "*" => v:="2" }"#,
-        r#"x=1 | k match { "a" => v:="1"; * => b=2 }"#,
         "x=1 | case { a=1 | lower(v, as=w); b=2 }",
         "x=1 | case { a=1 | drop([v]) | w:=1; b=2 }",
     ] {
         assert_eq!(advisories(query, "CQL_CASE_NO_DEFAULT").len(), 1, "{query}");
     }
     for query in [
+        r#"x=1 | case { a=1 | v:="a"; * | b=2 | v:="b" }"#,
+        r#"x=1 | case { a=1 | v:=1; * | regex("(?<u>x)", field=y) }"#,
+        r#"x=1 | k match { "a" => v:="1"; * => b=2 }"#,
+        r#"case { kind=open | label := "direct"; * | label := "other" | match(file="nodes.csv", field=node, strict=true) }"#,
+        r#"actor match { "sam" => level := 2; * => kind=open | level := 1 }"#,
         r#"x=1 | case { a=1 | v:="a"; * | v:="b" }"#,
         r#"x=1 | case { a=1 | v:="a"; * }"#,
         r#"x=1 | case { a=1 | v:="a"; true }"#,

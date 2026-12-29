@@ -4,3 +4,4 @@
 - Give an informational note about the default one-row cap when `join()` or `match()` uses a process identifier on the lookup side.
 - Advise on accept comments for nonblocking or unknown codes while continuing to block malformed comments and unanswered blocking warnings.
 - Explain when multi-row functions in one list lose combinations because shared fields have different values.
+- Keep the missing catch-all warning quiet for `case` and `match` blocks with a `*` branch that filters its own events.

@@ -2284,7 +2284,12 @@ impl Checker<'_> {
                     );
                     if fallback.is_none()
                         && !merged.unknown_rows
-                        && !branches.iter().any(retains_every_row)
+                        && !branches.iter().any(|branch| {
+                            matches!(
+                                branch.steps.first(),
+                                Some(Step::Filter(Filter::Text(Pattern::Any)))
+                            ) || retains_every_row(branch)
+                        })
                         && branches.iter().any(sets_fields)
                         && !(self.nesting == 1
                             && own_stages
@@ -2398,7 +2403,7 @@ impl Checker<'_> {
                         },
                     );
                     if !merged.unknown_rows
-                        && !(arms.iter()).any(|arm| catch_all_arm(arm) && retains_every_row(&arm.1))
+                        && !arms.iter().any(catch_all_arm)
                         && arms.iter().any(|(_, p)| sets_fields(p))
                     {
                         self.emit("CQL_CASE_NO_DEFAULT", "match block has no catch-all (*) arm and drops events that match no arm. Add a '*' arm if unmatched events should be kept.", None, true);
