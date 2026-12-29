@@ -118,7 +118,26 @@ pub(in crate::language) fn coalesce_literal(args: &BTreeMap<String, &Value>) -> 
         message.push_str(" The later items are never used.");
     }
     if let Value::String(name) = value {
-        field_read_hint(&mut message, name);
+        let dotted = |name: &&String| name.contains('.') && field(name) == **name;
+        let later = items[index + 1..].iter().filter_map(|item| match item {
+            Value::String(name) => Some(name),
+            _ => None,
+        });
+        // The later items are the same mistake where they are names of the same kind.
+        let names: Vec<_> = [name]
+            .into_iter()
+            .chain(later)
+            .filter(dotted)
+            .cloned()
+            .collect();
+        if dotted(&name) && names.len() > 1 {
+            message.push_str(&format!(
+                " To read the fields, write {} without quotes.",
+                super::missing_fields::listed(&names)
+            ));
+        } else {
+            field_read_hint(&mut message, name);
+        }
     }
     Some(message)
 }

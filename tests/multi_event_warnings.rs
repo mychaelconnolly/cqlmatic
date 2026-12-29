@@ -363,7 +363,7 @@ fn a_read_gets_one_export_warning_and_unrelated_drops_are_kept() {
             // A removes user and reads it; B, separately, does not export it.
             "correlate(A: { select([other, @id]) | user=* }, B: { select(@id) | user <=> A.other })".into(),
             "user is not exported by correlate query B. Keep or compute it inside B's pipeline.",
-            Some("'user' is not among the known projected/aggregate outputs. Available fields are @id, @timestamp, other. To keep it, name it in the earlier select([...]) or table([...]), or add collect(user) to the functions of groupBy() or bucket(). A further key changes the groups."),
+            Some("'user' is not among the known projected/aggregate outputs. Available fields are @id, @timestamp, other. Put the filter on user before select(). To keep user in the result, write [other, @id, user] in select()."),
         ),
     ] {
         let result = ready(&query);

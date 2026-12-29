@@ -1,6 +1,10 @@
 use super::{
     advice,
-    advice::{quoted_patterns, silent_arguments},
+    advice::row_order::{RowOrder, asked_rows, takes_parameters},
+    advice::{
+        missing_fields::{MissingRead, Passed, by_event_time},
+        quoted_patterns, silent_arguments,
+    },
     ast::*,
     function_list,
 };
@@ -15,6 +19,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     ops::Range,
+    rc::Rc,
 };
 
 mod silent_functions;
@@ -27,6 +32,7 @@ pub struct Report {
     pub dropped: BTreeSet<String>,
     pub(crate) explained_outputs: ListedReads,
     pub(crate) option_reads: BTreeMap<(usize, usize), BTreeSet<String>>,
+    pub(crate) replaced_steps: Vec<ReplacedStep>,
 }
 
 pub const GROUPBY_DEFAULT_LIMIT: &str = "groupBy without limit defaults to 20,000 groups and can discard groups before a later sort or row cap. Consider limit=max and verify execution completeness.";
@@ -182,11 +188,22 @@ pub(super) fn replacement_preserves_blockers(
                         && span.end == end
                         && old.code == diagnostic.code
                         && old.severity == diagnostic.severity
-                        && old.message == diagnostic.message
+                        && same_finding(old, diagnostic)
                 }
             })
         })
     })
+}
+
+/// Advice about a missing field can show a step that the replacement changed.
+fn same_finding(old: &Diagnostic, new: &Diagnostic) -> bool {
+    let finding = |diagnostic: &Diagnostic| {
+        let advice = (diagnostic.code == "CQL_DROPPED_FIELD")
+            .then(|| diagnostic.message.find(MISSING_OUTPUT))
+            .flatten();
+        diagnostic.message[..advice.unwrap_or(diagnostic.message.len())].to_owned()
+    };
+    finding(old) == finding(new)
 }
 
 pub(super) struct CommandInput<'a> {
@@ -201,10 +218,13 @@ struct CommandProbe<'a> {
     foreign: &'a Cell<bool>,
 }
 
+/// With `edit`, the range of `original` that a text of this length replaced, a blocker elsewhere
+/// that was there before may stay.
 pub(super) fn ready_for_commands(
     pipeline: &Pipeline,
     query: &str,
     inputs: &[CommandInput<'_>],
+    edit: Option<(&str, Range<usize>, usize)>,
 ) -> bool {
     let fits = Cell::new(0);
     let foreign = Cell::new(false);
@@ -221,8 +241,24 @@ pub(super) fn ready_for_commands(
             matches!(
                 diagnostic.code.as_str(),
                 "CQL_DROPPED_FIELD" | "CQL_UNEXPORTED_FIELD"
-            ) || crate::app::is_unanswered_blocking(diagnostic)
+            )
         })
+        && match edit {
+            Some((original, range, length)) => replacement_preserves_blockers(
+                &report.diagnostics,
+                || {
+                    let pipeline = super::parser::read_query(original)?;
+                    Some(check(&pipeline, original, Evidence::default(), false, None).diagnostics)
+                },
+                range,
+                length,
+                false,
+            ),
+            None => !report
+                .diagnostics
+                .iter()
+                .any(crate::app::is_unanswered_blocking),
+        }
 }
 
 fn check(
@@ -263,6 +299,8 @@ fn check(
         option_reads_by_stage: BTreeMap::new(),
         regex_typos: Vec::new(),
         lookup_input: None,
+        passed: vec![],
+        conditions: vec![],
         opaque_reads: false,
         default_reads: Vec::new(),
         dropped: BTreeSet::new(),
@@ -311,6 +349,7 @@ fn check(
         advises,
         command_probe,
         command_repairs: advice::CommandRepairs::new(&pipeline.step_ranges),
+        replaced_steps: Vec::new(),
         written: BTreeSet::new(),
     };
     let mut state = PipelineState::default();
@@ -450,6 +489,29 @@ fn check(
         dropped: checker.dropped,
         explained_outputs: checker.explained_outputs,
         option_reads: checker.option_reads_by_stage,
+        replaced_steps: checker.replaced_steps,
+    }
+}
+
+/// A step of another query language, and the finding that says what to write for all of it.
+#[derive(Debug)]
+pub(crate) struct ReplacedStep {
+    range: Range<usize>,
+    pub code: String,
+    span: (usize, usize),
+    /// The rest of the step stays a filter, so what the map says about its fields still holds.
+    pub keeps_filter: bool,
+}
+
+impl ReplacedStep {
+    /// Whether `diagnostic` reads a word of this step as if the step were a filter.
+    pub(crate) fn answers(&self, diagnostic: &Diagnostic) -> bool {
+        diagnostic.severity != Severity::Error
+            && diagnostic.span.as_ref().is_some_and(|span| {
+                self.range.start <= span.start
+                    && span.end <= self.range.end
+                    && (diagnostic.code != self.code || (span.start, span.end) != self.span)
+            })
     }
 }
 fn is_positional_error(code: &str) -> bool {
@@ -858,6 +920,10 @@ struct Checker<'a> {
     /// Names that a list of functions does without, so that no function reads them.
     optional_reads: BTreeSet<String>,
     lookup_input: Option<LookupInput>,
+    /// The earlier steps that name the fields they return or add.
+    passed: Vec<Rc<Passed>>,
+    /// The fields that each part of this step reads, where it is a filter for every event.
+    conditions: Vec<BTreeSet<String>>,
     opaque_reads: bool,
     default_reads: Vec<DefaultRead>,
     dropped: BTreeSet<String>,
@@ -910,6 +976,7 @@ struct Checker<'a> {
     advises: bool,
     command_probe: Option<CommandProbe<'a>>,
     command_repairs: advice::CommandRepairs<'a>,
+    replaced_steps: Vec<ReplacedStep>,
     /// Fields that the query wrote itself so far, in any of its pipelines.
     written: BTreeSet<String>,
 }
@@ -966,25 +1033,34 @@ impl Checker<'_> {
             catalog::unknown_function(&call.name, "", false)
         }
     }
-    fn ordering_advice(&self, before: &[Step], consumer: &Call, kind: &str) -> Option<String> {
+    /// One step with the order of the step at `order` and the rows that the step at `index` asks
+    /// for.
+    fn ordering_advice(
+        &self,
+        steps: &[Step],
+        order: usize,
+        index: usize,
+        kind: &str,
+    ) -> Option<String> {
         if !self.advises {
             return None;
         }
-        let (Step::Call(producer), between) = before.split_first()? else {
+        let (Step::Call(last), Step::Call(consumer)) = (&steps[order], &steps[index]) else {
             return None;
         };
-        // The parser can substitute a parameter's default into the parsed call.
-        if [producer, consumer].into_iter().any(|call| {
-            self.query
-                .get(call.start..call.end)
-                .is_none_or(crate::app::takes_parameters)
-        }) {
+        let between = &steps[order + 1..index];
+        let ordering = RowOrder::until(steps, order)?;
+        let (mut limit, cut) = asked_rows(steps, index)?;
+        let calls = ordering.calls().chain([consumer]).chain(cut);
+        if takes_parameters(self.query, calls) {
             return None;
         }
-        let mut limit = row_cap(consumer, default_row_cap(kind))?;
-        if between.is_empty() && kind == "table" && producer.name.eq_ignore_ascii_case("sort") {
-            limit = limit.min(row_cap(producer, Some(DEFAULT_ROW_LIMIT))?);
+        let own_limit = row_cap(last, Some(u64::MAX))?;
+        if between.is_empty() && kind == "table" && last.name.eq_ignore_ascii_case("sort") {
+            limit = limit.min(own_limit);
         }
+        let merged = (kind == "table").then(|| ordering.merged()).flatten();
+        let producer = merged.as_ref().unwrap_or(last);
         advice::ordered_rows(producer, consumer, kind, limit, |key| {
             !self.removed_input.contains(key)
                 && self
@@ -1015,6 +1091,12 @@ impl Checker<'_> {
                     _ => false,
                 })
         })
+    }
+
+    /// One step in place of the step at `index`, which sets an order and no limit, and the later
+    /// step that orders or cuts its rows again.
+    fn one_ordered_step(&self, steps: &[Step], index: usize) -> Option<String> {
+        (self.advises.then(|| RowOrder::around(steps, index))??).one_step(steps, self.query)
     }
 
     fn strict_default(&mut self, c: &Call, function: &str, args: &BTreeMap<String, &Value>) {
@@ -1083,6 +1165,42 @@ impl Checker<'_> {
         let Some((start, end)) = self.stage_range else {
             return;
         };
+        let form = self.show_command_form(first_diagnostic, start, end);
+        let exact = form.is_some();
+        let keeps_filter = advice::filter_command(&self.query[start..end]).is_some();
+        // General advice about a filter step leaves the findings about its comparison.
+        if !exact && keeps_filter {
+            return;
+        }
+        let recognized = || advice::recognizes_step(self.query, start..end);
+        if let Some(primary) =
+            self.diagnostics[first_diagnostic..]
+                .iter()
+                .find(|d| match (&form, d.code.as_str()) {
+                    (Some(form), code) => code == form,
+                    (None, "CQL_BARE_FUNCTION_NAME") => recognized(),
+                    (None, code) => matches!(code, "CQL_BARE_COMMAND_WORD" | "CQL_FOREIGN_STEP"),
+                })
+            && let Some(span) = &primary.span
+            && span.start == start
+        {
+            self.replaced_steps.push(ReplacedStep {
+                range: start..end,
+                code: primary.code.clone(),
+                span: (span.start, span.end),
+                keeps_filter,
+            });
+        }
+    }
+
+    /// Shows what to write for a command of another language. Returns the code of the finding that
+    /// names a form for the whole step.
+    fn show_command_form(
+        &mut self,
+        first_diagnostic: usize,
+        start: usize,
+        end: usize,
+    ) -> Option<String> {
         if let Some(diagnostic) = self.diagnostics[first_diagnostic..]
             .iter_mut()
             .find(|d| d.code == "CQL_FILTER_GLUED_TEXT")
@@ -1090,20 +1208,20 @@ impl Checker<'_> {
             && advice::slips::checked_replacement(self.query, start..end, &form)
         {
             diagnostic.message = format!("Use as= to name an aggregate result. Write {form}.");
-            return;
+            return None;
         }
         let stage = &self.query[start..end];
         if let Some((range, message)) =
             advice::limit_sorted_rows(self.query, start..end, &self.command_repairs)
         {
-            self.replace_step_message(first_diagnostic, message, false);
+            self.replace_step_message(first_diagnostic, message, false, false);
             if let Some(diagnostic) = self.diagnostics[first_diagnostic..]
                 .iter_mut()
                 .find(|d| d.message.contains("Set the limit on the preceding sort"))
             {
                 diagnostic.span = Some(Box::new(span(self.query, range.start, range.end)));
             }
-            return;
+            return None;
         }
         if self.diagnostics[first_diagnostic..].iter().any(|d| {
             d.code == "CQL_FILTER_GLUED_TEXT"
@@ -1123,7 +1241,7 @@ impl Checker<'_> {
                         "CQL_BARE_COMMAND_WORD" | "CQL_FOREIGN_STEP"
                     )
                 }));
-            return;
+            return None;
         }
         let command = if self.after_aggregate && stage.trim().eq_ignore_ascii_case("count") {
             None
@@ -1145,15 +1263,37 @@ impl Checker<'_> {
                 .find(|d| d.code == "CQL_BARE_COMMAND_WORD" && d.message.contains(". Leave out "))
                 .cloned()
         {
-            self.replace_step_message(first_diagnostic, advisory.message, false);
+            self.replace_step_message(first_diagnostic, advisory.message, false, false);
             if let Some(error) = self.diagnostics[first_diagnostic..]
                 .iter_mut()
                 .find(|d| d.code == "CQL_FUNCTION_FILTER_COMPOSITION")
             {
                 error.span = advisory.span;
             }
-            return;
+            return None;
         }
+        let names_form =
+            |message: &str| message.contains(" Write ") || message.starts_with("Leave out ");
+        // A finding about the operator covers the rest of the step. Its form then replaces all of it.
+        let command = match command {
+            Some(message) if names_form(&message) => Some(message),
+            general => advice::filter_command(stage)
+                .and_then(|body| {
+                    self.diagnostics[first_diagnostic..].iter().find_map(|d| {
+                        let span = d.span.as_ref()?;
+                        if !matches!(d.code.as_str(), "CQL_OPERATOR_TEXT" | "CQL_NULL_TEXT")
+                            || (span.start, span.end) != (end - body.len(), end)
+                        {
+                            return None;
+                        }
+                        let (_, form) = d.message.split_once(" Write ")?;
+                        let form = form.strip_suffix(advice::QUOTE_PHRASE)?.strip_suffix('.')?;
+                        advice::replacement_ready(self.query, start..end, form)
+                            .then(|| format!("{} Write {form}.", advice::FILTER_STEP))
+                    })
+                })
+                .or(general),
+        };
         let recognized = command.is_some();
         let preserve_bare_warning =
             stage
@@ -1166,38 +1306,38 @@ impl Checker<'_> {
                             .to_ascii_lowercase()
                             .starts_with("isnotempty(")
                 });
-        let exact = command.as_ref().is_some_and(|message| {
-            message.contains(" Write ") || message.starts_with("Leave out ")
-        });
+        let mut form = None;
         if let Some(message) = command {
-            let whole = message.starts_with("Match the text ")
-                || message.starts_with("Use a field comparison. Write ");
-            self.replace_step_message(first_diagnostic, message, preserve_bare_warning);
-            if whole
-                && let Some(primary) = self.diagnostics[first_diagnostic..]
+            let exact = names_form(&message);
+            let code =
+                self.replace_step_message(first_diagnostic, message, preserve_bare_warning, exact);
+            if exact {
+                if let Some(primary) = self.diagnostics[first_diagnostic..]
                     .iter_mut()
-                    .find(|d| d.message.contains(" Write "))
-            {
-                primary.span = Some(Box::new(span(self.query, start, end)));
+                    .find(|d| d.code == code)
+                    && advice::filter_command(&self.query[start..end]).is_some()
+                {
+                    primary.span = Some(Box::new(span(self.query, start, end)));
+                }
+                form = Some(code);
             }
         }
+        let exact = form.is_some();
         if recognized {
             let diagnostics = self.diagnostics.split_off(first_diagnostic);
             self.diagnostics
                 .extend(diagnostics.into_iter().filter(|diagnostic| {
                     !(diagnostic.code == "CQL_FILTER_GLUED_TEXT"
-                        && diagnostic.message.starts_with(advice::FIXED_FILTER_VALUE)
-                        || exact
-                            && diagnostic.code == "CQL_PATTERN_AS_TEXT"
-                            && diagnostic.message.starts_with(quoted_patterns::EXPLANATION))
+                        && diagnostic.message.starts_with(advice::FIXED_FILTER_VALUE))
                 }));
         }
         let diagnostics = &mut self.diagnostics[first_diagnostic..];
         if !recognized && diagnostics.iter().any(|d| d.message.contains(" Write ")) {
-            return;
+            return None;
         }
         for diagnostic in diagnostics {
             if recognized
+                && !exact
                 && matches!(
                     diagnostic.code.as_str(),
                     "CQL_FILTER_GLUED_TEXT" | "CQL_OPERATOR_TEXT" | "CQL_NULL_TEXT"
@@ -1253,6 +1393,7 @@ impl Checker<'_> {
                 }
             }
         }
+        form
     }
 
     fn replace_step_message(
@@ -1260,7 +1401,8 @@ impl Checker<'_> {
         first_diagnostic: usize,
         mut message: String,
         preserve_bare_warning: bool,
-    ) {
+        exact: bool,
+    ) -> String {
         let replacement_codes = [
             "CQL_FUNCTION_FILTER_COMPOSITION",
             "CQL_NUMERIC_FILTER",
@@ -1268,9 +1410,13 @@ impl Checker<'_> {
             "CQL_SQL_STATEMENT",
             "CQL_BARE_COMMAND_WORD",
             "CQL_BARE_FUNCTION_NAME",
+            "CQL_OPERATOR_TEXT",
+            "CQL_NULL_TEXT",
         ];
+        // Only a form for the whole step takes the place of a finding about its operator.
+        let codes = &replacement_codes[..if exact { 8 } else { 6 }];
         let diagnostics = &self.diagnostics[first_diagnostic..];
-        let replace = replacement_codes.iter().find_map(|code| {
+        let replace = codes.iter().find_map(|code| {
             diagnostics
                 .iter()
                 .position(|diagnostic| diagnostic.code == *code)
@@ -1280,15 +1426,17 @@ impl Checker<'_> {
                 message.push_str(advice::QUOTE_COMMAND);
             }
             self.emit("CQL_FOREIGN_STEP", message, None, true);
-            return;
+            return "CQL_FOREIGN_STEP".into();
         };
         let primary = &diagnostics[replace];
+        let code = primary.code.clone();
         if primary.code == "CQL_FREE_TEXT_AFTER_AGGREGATE" {
             message = format!("A text search cannot follow an aggregate. {message}");
-        } else if primary.code == "CQL_BARE_COMMAND_WORD"
-            && !self.after_aggregate
+        } else if matches!(
+            primary.code.as_str(),
+            "CQL_BARE_COMMAND_WORD" | "CQL_OPERATOR_TEXT" | "CQL_NULL_TEXT"
+        ) && !self.after_aggregate
             && !message.starts_with("Leave out ")
-            && !message.starts_with("Use quoted text to search event contents.")
         {
             message.push_str(advice::QUOTE_COMMAND);
         }
@@ -1322,6 +1470,7 @@ impl Checker<'_> {
         } else {
             self.diagnostics[first_diagnostic + replace].message = message;
         }
+        code
     }
     fn unsupported(
         &mut self,
@@ -1603,16 +1752,96 @@ impl Checker<'_> {
                     ProjectionOrigin::ReadPersistedAggregation => format!(
                         "'{field}' is absent from the stored fields selected here. Add '{field}' to the include list of readPersistedAggregation."
                     ),
-                    ProjectionOrigin::Projected | ProjectionOrigin::UnverifiedFileTime => format!(
-                        "{shown} is not among the known projected/aggregate outputs.{} {}",
-                        available_fields(available),
-                        missing_output(field, available, self.query.contains("percentile("))
-                    ),
+                    ProjectionOrigin::Projected | ProjectionOrigin::UnverifiedFileTime => {
+                        let missing = MissingRead {
+                            query: self.query,
+                            range: self.stage_range.map_or(0..0, |(start, end)| start..end),
+                            missing: (reads.iter())
+                                .filter(|read| {
+                                    !removed.contains(*read)
+                                        && available.is_some_and(|fields| {
+                                            !projection_has(fields, read)
+                                                && !element_of(fields, read)
+                                        })
+                                })
+                                .map(String::as_str)
+                                .collect(),
+                            reads: &reads,
+                            call,
+                            available,
+                            passed: &self.passed,
+                            conditions: &self.conditions,
+                            table_columns: &|table| self.table_columns.get(table)?.as_ref(),
+                        };
+                        let advice = missing.advice(field);
+                        if let Some(bucket) = missing.rounding_bucket(field)
+                            && let Some(series) = self.diagnostics.iter_mut().find(|diagnostic| {
+                                diagnostic.code == "CQL_TIME_BUCKET_SERIES_LIMIT"
+                                    && (diagnostic.span.as_ref())
+                                        .is_some_and(|span| span.start == bucket.start)
+                            })
+                        {
+                            series.message = format!("{TIME_SERIES} {advice}");
+                        }
+                        format!(
+                            "{shown}{MISSING_OUTPUT}.{} {advice}",
+                            available_fields(available),
+                        )
+                        .trim_end()
+                        .to_owned()
+                    }
                 }
             };
             self.emit(code, message, call, true);
         }
         self.reads = reads;
+    }
+    /// Notes a step that names the fields it returns or adds, for advice about a missing one.
+    fn remember_passed(&mut self, step: &Step, projected: Option<&BTreeSet<String>>) {
+        let Some(projected) = projected else {
+            self.passed.clear();
+            return;
+        };
+        for passed in &mut self.passed {
+            if passed.keys.iter().any(|key| !leaves_value(step, key)) {
+                (Rc::make_mut(passed).keys).retain(|key| leaves_value(step, key));
+            }
+        }
+        let call = match step {
+            Step::Call(call) => Some(call),
+            Step::Assign { value, .. } => catalog::assigned_aggregate(value),
+            _ => None,
+        };
+        let name = call
+            .and_then(|call| catalog::function(&call.name))
+            .map(|spec| spec.name);
+        let closes = !matches!(name, Some("rename" | "drop"))
+            && (self.projected_input.as_ref()).is_none_or(|before| !before.is_subset(projected))
+            || name == Some("select")
+            || call
+                .and_then(catalog::aggregate_outputs)
+                .is_some_and(|(_, retains)| !retains);
+        let source = call.and_then(catalog::resolve).is_some_and(|resolved| {
+            resolved.function.resolved_effect(&resolved.arguments) == Effect::Source
+        });
+        if source {
+            self.passed.clear();
+        }
+        if closes || matches!(name, Some("neighbor" | "match" | "join")) {
+            self.passed.push(Rc::new(Passed {
+                call: call.filter(|_| !source).cloned(),
+                range: self.stage_range.map_or(0..0, |(start, end)| start..end),
+                before: self.projected_input.clone(),
+                closes,
+                keys: (call.and_then(catalog::resolve))
+                    .and_then(|step| {
+                        step.arguments
+                            .get("field")
+                            .map(|keys| catalog::fields(keys))
+                    })
+                    .unwrap_or_default(),
+            }));
+        }
     }
     fn pipeline(&mut self, p: &Pipeline, context: QueryContext, tables: &mut BTreeSet<String>) {
         self.pipeline_state(p, context, tables, &mut PipelineState::default());
@@ -1747,6 +1976,16 @@ impl Checker<'_> {
         let enclosing_default_reads = std::mem::take(&mut self.default_reads);
         let enclosing_projection = self.projected_input.take();
         let enclosing_origin = self.projected_origin_input;
+        let enclosing_passed = self.passed.clone();
+        let enclosing_conditions = std::mem::take(&mut self.conditions);
+        if state.projected.is_none() {
+            self.passed.clear();
+        }
+        let every_event = !self.in_branch
+            && !matches!(
+                context,
+                QueryContext::Subaggregate | QueryContext::Continuing
+            );
         let enclosing_removed = std::mem::take(&mut self.removed_input);
         let PipelineState {
             mut has_input,
@@ -2023,6 +2262,11 @@ impl Checker<'_> {
             }
             self.texts_never_written(&p.steps[..index], step, &quoted_comparisons);
             let mut step_reads = BTreeSet::new();
+            self.conditions = if every_event && self.projected_input.is_some() {
+                filter_conditions(step)
+            } else {
+                vec![]
+            };
             match step {
                 Step::Filter(f) => {
                     self.silent_filter_numbers(f, &|name| present.contains(name));
@@ -2510,10 +2754,13 @@ impl Checker<'_> {
                             spec.name
                         );
                         let concrete = if matches!(producer, "sort" | "table" | "top") {
-                            self.ordering_advice(&p.steps[order..index], c, spec.name)
+                            self.ordering_advice(&p.steps, order, index, spec.name)
                         } else {
                             None
                         };
+                        let sorts = RowOrder::until(&p.steps, order)
+                            .filter(|sorts| self.advises && sorts.several())
+                            .and_then(|sorts| sorts.one_step(&p.steps, self.query));
                         match (spec.name, producer) {
                             (_, "top") => {
                                 let call = concrete.unwrap_or_else(|| {
@@ -2537,6 +2784,7 @@ impl Checker<'_> {
                                 );
                                 message.push_str(&format!(" Use sort(_bucket, order=asc, limit={limit}) for the first buckets or order=desc for the last buckets. Use the actual bucket field if it has another name."));
                             }
+                            _ if sorts.is_some() => {}
                             ("tail", _) => {
                                 if let Some(call) = concrete {
                                     message.push_str(&format!(" Use {call} in place of tail to select the last rows of the {producer} result."));
@@ -2554,7 +2802,9 @@ impl Checker<'_> {
                                 }
                             }
                         }
-                        if !p.steps[order + 1..index].iter().all(display_only) {
+                        if let Some(advice) = sorts {
+                            message.push_str(&format!(" {advice}"));
+                        } else if !p.steps[order + 1..index].iter().all(display_only) {
                             match producer {
                                 "sort" | "table" | "top" => message.push_str(&format!(
                                     " Move filters and other row-changing stages ahead of {producer} when their inputs are available there. Keep projections that drop its input fields after it."
@@ -2579,9 +2829,12 @@ impl Checker<'_> {
                             && numeric_order_is(&table.arguments, "descending")
                             && chronological_sort(&p.steps, order, index, "descending"))
                     {
-                        let limit = row_cap(c, Some(DEFAULT_ROW_LIMIT)).map_or_else(
+                        let asked = asked_rows(&p.steps, index).filter(|(_, cut)| {
+                            !takes_parameters(self.query, [c].into_iter().chain(*cut))
+                        });
+                        let limit = asked.map_or_else(
                             || "N".into(),
-                            |limit| {
+                            |(limit, _)| {
                                 if limit == u64::MAX {
                                     "max".into()
                                 } else {
@@ -2599,15 +2852,19 @@ impl Checker<'_> {
                             );
                         } else {
                             let call = self
-                                .ordering_advice(&p.steps[order..index], c, "table")
+                                .ordering_advice(&p.steps, order, index, "table")
                                 .unwrap_or_else(|| {
                                     format!(
                                         "table([...], sortby=FIELD, order=ORDER, limit={limit})"
                                     )
                                 });
                             let after_top = if producer == "top" { " after top" } else { "" };
+                            let place = match asked {
+                                Some((_, Some(_))) => " in place of table() and head()",
+                                _ => "",
+                            };
                             let advice = format!(
-                                " Use {call}{after_top} to set its order, or set the intended limit in {producer} and use select([...])."
+                                " Use {call}{after_top}{place} to set its order, or set the intended limit in {producer} and use select([...])."
                             );
                             if !row_cap_covers(&p.steps[..index], c, "table") {
                                 self.emit("CQL_SORT_HEAD", format!("table after {producer} does not keep its order and can return rows from the other end.{advice}"), Some(c), true);
@@ -2666,7 +2923,10 @@ impl Checker<'_> {
                             } else {
                                 "limit=max or an explicit limit"
                             };
-                            self.emit("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit keeps at most {cap} {rows}, fewer than the later row limit requests. Set {limit} in {name}()."), Some(c), true);
+                            let advice = self
+                                .one_ordered_step(&p.steps, index)
+                                .unwrap_or_else(|| format!("Set {limit} in {name}()."));
+                            self.emit("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit keeps at most {cap} {rows}, fewer than the later row limit requests. {advice}"), Some(c), true);
                         } else if !top
                             && following.is_none()
                             && let upstream = pipeline_row_effect(&p.steps[..index], None)
@@ -2684,7 +2944,10 @@ impl Checker<'_> {
                             }) {
                                 self.info("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit returns at most 200 rows. Set limit=max (or an explicit limit) if more than 200 rows may be needed."), Some(c));
                             } else {
-                                self.emit("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit keeps at most 200 rows, so later stages only see the first 200. Set limit=max (or an explicit limit), or move aggregation before {name}()."), Some(c), true);
+                                let advice = self.one_ordered_step(&p.steps, index).unwrap_or_else(|| {
+                                    format!("Set limit=max (or an explicit limit), or move aggregation before {name}().")
+                                });
+                                self.emit("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit keeps at most 200 rows, so later stages only see the first 200. {advice}"), Some(c), true);
                             }
                         }
                     }
@@ -2760,7 +3023,7 @@ impl Checker<'_> {
                             .iter()
                             .position(|d| d.code == "CQL_TAIL_WITHOUT_TIMESTAMP")
                     {
-                        let replacement = self.ordering_advice(&p.steps[order..index], c, "tail");
+                        let replacement = self.ordering_advice(&p.steps, order, index, "tail");
                         let message = &mut self.diagnostics[before_reads + diagnostic].message;
                         if let Some(call) = replacement {
                             message.push_str(&format!(" To select the last rows of the ordered result without event time, keep the preceding row cap and use {call} in place of tail()."));
@@ -3326,6 +3589,7 @@ impl Checker<'_> {
                     }
                 }
             }
+            self.remember_passed(step, projected.as_ref());
             self.output_advice.advance(step, &held, &self.reads);
             regex_typos.retain(|(name, diagnostic)| {
                 if self.reads.contains(name) {
@@ -3461,6 +3725,8 @@ impl Checker<'_> {
         self.opaque_reads = true;
         self.projected_input = enclosing_projection;
         self.projected_origin_input = enclosing_origin;
+        self.passed = enclosing_passed;
+        self.conditions = enclosing_conditions;
         self.removed_input = enclosing_removed;
         *state = PipelineState {
             has_input,
@@ -3523,6 +3789,12 @@ impl Checker<'_> {
                 message.push_str(&format!(
                     " objectArray:eval() keeps events even when the input array is missing. To route events by array, add an existence filter on an input member before the call, for example {example}=*."
                 ));
+            } else if let Some(joins) =
+                case_branches.and_then(|branches| split_branches(branches, index))
+            {
+                message = format!(
+                    "A ; starts a new branch, so the assignment after it is a branch that keeps every event, and later branches never run. To join it to the branch before it, write | in place of the ; before {joins}."
+                );
             } else {
                 message.push_str(" Move that branch last.");
             }
@@ -3648,6 +3920,16 @@ impl Checker<'_> {
         })
     }
 
+    /// Whether `text` follows a regex that ended early at a slash.
+    fn is_rest_of_regex(&self, text: &str) -> bool {
+        self.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "CQL_FILTER_GLUED_TEXT"
+                && (diagnostic.message.strip_prefix(advice::slips::REGEX_END)).is_some_and(|rest| {
+                    rest.strip_prefix(text)
+                        .is_some_and(|rest| rest.starts_with([',', '.']))
+                })
+        })
+    }
     fn check_or_free_text(&mut self, f: &Filter) {
         fn collect<'a>(xs: &'a [Filter], out: &mut Vec<&'a Filter>) {
             for x in xs {
@@ -3666,7 +3948,9 @@ impl Checker<'_> {
                     _ => None,
                 }) && let Some(text) = alternatives.iter().find_map(|x| match x {
                     Filter::Text(Pattern::Text(text))
-                        if text != "&&" && !self.is_borrowed_predicate_argument(text) =>
+                        if text != "&&"
+                            && !self.is_borrowed_predicate_argument(text)
+                            && !self.is_rest_of_regex(text) =>
                     {
                         Some(text.as_str())
                     }
@@ -4705,15 +4989,32 @@ impl Checker<'_> {
             && !matches!(value, Value::Array(fields) if fields.is_empty())
             && !series_fit_default(value, before)
         {
-            let message = format!(
-                "{name} with {parameter} defaults to limit=10 series (maximum 500; limit=max is not supported). Set an explicit integer limit up to 500 when more series are possible."
-            );
+            let (message, later) = if name == "bucket" && by_event_time(call) {
+                let mut by_span = call.clone();
+                (by_span.args).retain(|arg| arg.name.as_deref() != Some("field"));
+                let form = if advice::row_order::takes_parameters(self.query, [call]) {
+                    String::new()
+                } else {
+                    format!(" Write {}.", by_span.render())
+                };
+                (
+                    format!(
+                        "{TIME_SERIES} bucket() already groups by time, so leave out field.{form}"
+                    ),
+                    "",
+                )
+            } else {
+                (
+                    format!(
+                        "{name} with {parameter} defaults to limit=10 series (maximum 500; limit=max is not supported). Set an explicit integer limit up to 500 when more series are possible."
+                    ),
+                    " Later steps can give a different answer when series are omitted.",
+                )
+            };
             if consumed {
                 self.emit(
                     "CQL_TIME_BUCKET_SERIES_LIMIT",
-                    format!(
-                        "{message} Later steps can give a different answer when series are omitted."
-                    ),
+                    format!("{message}{later}"),
                     Some(call),
                     true,
                 );
@@ -6376,7 +6677,7 @@ impl Checker<'_> {
                     .then(|| advice::names::known(&self.function_site(c, scalar), c, spec))
                     .flatten()
                     .or_else(|| (self.advises && spec.name == "sort" && name == "field")
-                    .then(|| advice::sort_order(value))
+                    .then(|| advice::sort_order(self.query, c, value))
                     .flatten())
                     .or_else(|| (self.advises && kind == "g")
                         .then(|| advice::bare_aggregate(name, value))
@@ -7315,11 +7616,11 @@ impl Checker<'_> {
                 quoted.contains(&(field, text))
             }
         });
+        // The branch itself checks new output facts with its own incoming state.
+        let checks_silent = !matches!(step, Step::Case(_))
+            && !matches!(step, Step::Filter(filter) if filter_sets_fields(filter));
         for (field, texts) in compared {
-            // The branch itself checks new output facts with its own incoming state.
-            if !matches!(step, Step::Case(_))
-                && !matches!(step, Step::Filter(filter) if filter_sets_fields(filter))
-            {
+            if checks_silent {
                 self.silent_texts(field, &texts);
             }
             let Some(written) = WrittenTexts::before(before, field) else {
@@ -7332,23 +7633,22 @@ impl Checker<'_> {
     }
 
     fn chart_units(&mut self, call: &Call, function: &str, args: &BTreeMap<String, &Value>) {
-        let units = args
-            .get("unit")
-            .into_iter()
-            .flat_map(|units| units.items())
-            .filter(|unit| !has_parameter(unit))
-            .filter_map(Value::text);
-        if let Some(unit) = units.clone().find(|unit| !valid_chart_unit(unit)) {
+        let items = args.get("unit").map_or(&[][..], |units| units.items());
+        let units = items
+            .iter()
+            .enumerate()
+            .filter(|(_, unit)| !has_parameter(unit))
+            .filter_map(|(at, unit)| Some((at, unit.text()?)));
+        if let Some((_, unit)) = units.clone().find(|(_, unit)| !valid_chart_unit(unit)) {
             self.emit(
                 "CQL_ARGUMENT_VALUE",
                 format!("Invalid chart unit {}. Use a name of one or two words with one space between them, or a rate such as unit=\"bytes/hour\". Put a lowercase time unit, span or bucket directly after each slash.", quote(unit)),
                 Some(call),
                 false,
             );
-        } else if let Some(advice) = units
-            .into_iter()
-            .find_map(|unit| chart_unit_advice(function, unit))
-        {
+        } else if let Some(advice) = units.into_iter().find_map(|(at, unit)| {
+            chart_unit_advice(function, unit, items.len() > 1, &chart_scale(args, at))
+        }) {
             self.emit("CQL_CHART_UNIT", advice, Some(call), true);
         }
     }
@@ -9215,40 +9515,40 @@ fn available_fields(available: Option<&BTreeSet<String>>) -> String {
     format!(" Available fields are {}.", names.join(", "))
 }
 
-/// The output that a wrong name stands for, or how to keep a field through the earlier step.
-fn missing_output(
-    missing: &str,
-    available: Option<&BTreeSet<String>>,
-    percentiles: bool,
-) -> String {
-    let plain = missing.trim_start_matches('_').to_ascii_lowercase();
-    let digits = plain.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '_');
-    let percentile = match plain[..plain.len() - digits.len()].trim_end_matches('_') {
-        "p" | "pct" | "perc" | "percentile" if !digits.is_empty() => Some(digits),
-        _ => None,
+const MISSING_OUTPUT: &str = " is not among the known projected/aggregate outputs";
+
+/// `bucket(field=@timestamp)`.
+const TIME_SERIES: &str =
+    "With field=@timestamp, bucket() makes one series for each time value and keeps 10 of them.";
+
+/// The fields that each condition of a filter step reads. A condition that also extracts fields
+/// or looks up a table is left out.
+fn filter_conditions(step: &Step) -> Vec<BTreeSet<String>> {
+    let reads = |filter: &Filter| {
+        let mut reads = BTreeSet::new();
+        if let Filter::Compare { field, .. } = filter {
+            reads.insert(field.clone());
+        }
+        assess::filter_fields(filter, &mut reads);
+        reads
     };
-    let mut meant = available.into_iter().flatten().filter(|output| {
-        output.trim_start_matches('_').eq_ignore_ascii_case(&plain)
-            || missing == "@timestamp" && *output == "_bucket"
-            || percentiles
-                && output.rsplit_once('_').is_some_and(|(name, number)| {
-                    number.parse::<u8>().is_ok() && (name == missing || percentile == Some(number))
-                })
-    });
-    if let (Some(output), None) = (meant.next(), meant.next()) {
-        return format!("Write {}.", super::ast::field(output));
+    match step {
+        Step::Filter(Filter::And(filters)) => filters
+            .iter()
+            .filter(|filter| !filter_sets_fields(filter))
+            .map(reads)
+            .collect(),
+        Step::Filter(filter) if !filter_sets_fields(filter) => vec![reads(filter)],
+        Step::Call(call)
+            if keeps_fields(call)
+                && catalog::function(&call.name)
+                    .is_some_and(catalog::Function::scalar_computation)
+                && !is_call(step, &["match", "matchAsArray", "ioc:lookup"]) =>
+        {
+            vec![reads(&Filter::Call(call.clone()))]
+        }
+        _ => vec![],
     }
-    if catalog::function(&plain).is_some_and(|spec| spec.effect == Effect::Aggregate) {
-        return "An aggregate with as= writes its result to that name only.".into();
-    }
-    let kept = if missing == "@timestamp" {
-        "max(@timestamp, as=last_time)".into()
-    } else {
-        format!("collect({})", super::ast::field(missing))
-    };
-    format!(
-        "To keep it, name it in the earlier select([...]) or table([...]), or add {kept} to the functions of groupBy() or bucket(). A further key changes the groups."
-    )
 }
 
 fn projection_has(fields: &BTreeSet<String>, field: &str) -> bool {
@@ -11015,7 +11315,7 @@ fn reduced_known(state: RowEffect, reducer: RowEffect) -> bool {
         && (reducer.non_expanding || state.bound.is_none() || reducer.bound.is_none())
 }
 
-fn display_only(step: &Step) -> bool {
+pub(super) fn display_only(step: &Step) -> bool {
     match step {
         Step::Call(call) if is_call(step, &["sort", "table"]) => {
             row_cap(call, Some(DEFAULT_ROW_LIMIT)).is_some_and(|rows| rows <= DEFAULT_ROW_LIMIT)
@@ -11314,7 +11614,7 @@ fn passes_rows_through(step: &Step) -> bool {
     }
 }
 
-fn sequence_calculation(step: &Step) -> bool {
+pub(super) fn sequence_calculation(step: &Step) -> bool {
     is_call(
         step,
         &[
@@ -11326,7 +11626,7 @@ fn sequence_calculation(step: &Step) -> bool {
     )
 }
 
-fn passes_order_through(step: &Step) -> bool {
+pub(super) fn passes_order_through(step: &Step) -> bool {
     passes_rows_through(step) || sequence_calculation(step) || is_call(step, &["rdns"])
 }
 
@@ -11444,7 +11744,7 @@ fn chronological_sort(steps: &[Step], sort: usize, cap: usize, direction: &str) 
             })
 }
 
-fn default_row_cap(name: &str) -> Option<u64> {
+pub(super) fn default_row_cap(name: &str) -> Option<u64> {
     catalog::parameter_rules(name)
         .iter()
         .find(|rule| rule.name == "limit")?
@@ -12042,6 +12342,60 @@ fn retains_rows(step: &Step) -> bool {
     }
 }
 
+/// The first fields of the branches that a `;` in place of `|` split from the branch before them,
+/// where joining them leaves no branch that hides a later one.
+fn split_branches(branches: &[Pipeline], first: usize) -> Option<String> {
+    let mut assigned = BTreeSet::new();
+    let mut conditional = false;
+    let mut joins = vec![];
+    let mut kept = vec![];
+    for (index, branch) in branches.iter().enumerate() {
+        let fields: Vec<_> = (branch.steps.iter())
+            .map_while(|step| match step {
+                Step::Assign { field, .. } => Some(field),
+                _ => None,
+            })
+            .collect();
+        let only_assigns = !fields.is_empty() && fields.len() == branch.steps.len();
+        if only_assigns && conditional && fields.iter().all(|field| !assigned.contains(*field)) {
+            joins.push((field(fields[0]), index));
+        } else {
+            kept.push(retains_every_row(branch));
+            assigned.clear();
+            conditional = (branch.steps.first())
+                .is_some_and(|step| matches!(step, Step::Filter(_)) || filters_element(step, None));
+        }
+        assigned.extend(branch.steps.iter().filter_map(|step| match step {
+            Step::Assign { field, .. } => Some(field),
+            _ => None,
+        }));
+    }
+    if kept
+        .iter()
+        .position(|all| *all)
+        .is_some_and(|at| at + 1 < kept.len())
+    {
+        return None;
+    }
+    let (name, _) = joins.iter().find(|(_, index)| *index == first)?;
+    let list = |items: Vec<String>| match items.as_slice() {
+        [items @ .., last] if !items.is_empty() => format!("{} and {last}", items.join(", ")),
+        items => items.concat(),
+    };
+    Some(if joins.iter().all(|(other, _)| other == name) {
+        let branches = joins.iter().map(|(_, index)| (index + 1).to_string());
+        let word = if joins.len() == 1 {
+            "branch"
+        } else {
+            "branches"
+        };
+        format!("{name} in {word} {}", list(branches.collect()))
+    } else {
+        let named = |(name, index): &(String, usize)| format!("{name} in branch {}", index + 1);
+        list(joins.iter().map(named).collect())
+    })
+}
+
 /// Unlike a branch of `case`, an arm of `match` takes an event for good, also when its steps drop it.
 pub(super) fn catch_all_arm((pattern, _): &(Pattern, Pipeline)) -> bool {
     matches!(pattern, Pattern::Any)
@@ -12331,29 +12685,66 @@ fn valid_chart_unit(unit: &str) -> bool {
     })
 }
 
+/// How to divide the result of the function that the unit at `at` belongs to, after a chart.
+fn chart_scale(args: &BTreeMap<String, &Value>, at: usize) -> impl Fn(Option<f64>) -> String {
+    let output = match args.get("function").map(|function| function.items()) {
+        None => Some("_count".to_owned()),
+        Some(functions) => (functions.get(at).or(functions.first()))
+            .and_then(catalog::aggregate_value_outputs)
+            .and_then(|(outputs, _)| outputs.into_iter().find(|name| field(name) == *name)),
+    };
+    move |divisor| match (&output, divisor) {
+        (Some(name), Some(divisor)) => {
+            format!("calculate after the chart, such as {name} := {name} / {divisor}")
+        }
+        _ => "calculate after the chart".into(),
+    }
+}
+
 /// What a chart does with a unit whose text says something else.
-fn chart_unit_advice(function: &str, unit: &str) -> Option<String> {
+fn chart_unit_advice(
+    function: &str,
+    unit: &str,
+    listed: bool,
+    scale: &dyn Fn(Option<f64>) -> String,
+) -> Option<String> {
     let (from, to) = unit.split_once(" to ").unwrap_or(("", unit));
-    let [(from, _), (to, rate)] = [from, to].map(|side| side.split_once('/').unwrap_or((side, "")));
+    let [(from, from_rate), (to, rate)] =
+        [from, to].map(|side| side.split_once('/').unwrap_or((side, "")));
+    let per_time = |rate: &str| !matches!(rate.trim(), "" | "bucket" | "span");
     let tera = |size: &str| {
         let size = size.trim().to_ascii_lowercase();
         size.strip_prefix("tera")
             .or(size.strip_prefix('t'))
             .is_some_and(chart_measure)
     };
+    // The other units of a list still apply.
+    let without = if listed {
+        "Write a name such as \"events\" in its place"
+    } else {
+        "Leave out unit"
+    };
+    // One division gives the unit only for plain values.
+    let plain = !tera(from) && !per_time(from_rate) && chart_factor(from) == (1.0, true);
     if to != unit && [from, to].into_iter().any(tera) {
+        let advice = if per_time(rate) && !tera(from) {
+            "Use the prefix G".into()
+        } else {
+            format!("{without} and {}", scale(plain.then_some(1e12)))
+        };
         return Some(format!(
-            "{function}() does not read the prefix T, so unit=\"{unit}\" does not change the scale. Leave out unit and calculate after the chart, such as total := total / 1000000000000."
+            "{function}() does not read the prefix T, so unit=\"{unit}\" does not change the scale. {advice}."
         ));
     }
     let ((from, from_meant), (to, to_meant)) = (chart_factor(from), chart_factor(to));
     let factor = if to > from { to / from } else { from / to };
     if factor == 1.0 {
         None
-    } else if matches!(rate.trim(), "" | "bucket" | "span") {
+    } else if !per_time(rate) {
         let verb = if to > from { "multiplies" } else { "divides" };
         Some(format!(
-            "{function}() reads unit=\"{unit}\" as a conversion and {verb} every value by {factor}. unit is not a label, and it converts correctly only to a rate per time, such as \"bytes/bucket to Mbytes/hour\". Leave out unit. For another scale, calculate after the chart, such as total := total / 1000000."
+            "{function}() reads unit=\"{unit}\" as a conversion and {verb} every value by {factor}. unit is not a label, and it converts correctly only to a rate per time, such as \"bytes/bucket to Mbytes/hour\". {without}. For another scale, {}.",
+            scale((plain && to_meant).then_some(to))
         ))
     } else if !from_meant || !to_meant {
         let verb = if to > from { "divides" } else { "multiplies" };
@@ -12968,6 +13359,11 @@ fn timezone_name(zone: &str) -> bool {
 pub(crate) fn removed_field(field: &str, one_field: bool) -> String {
     let shown = super::ast::named_field(field);
     let Some(name) = field.strip_suffix("[]").filter(|_| one_field) else {
+        if field.contains("[]") {
+            return format!(
+                "{shown} is not available here; an earlier step removed it. No list of fields keeps a whole array, so read it before that step."
+            );
+        }
         return format!(
             "{shown} is not available here; an earlier step removed it. Keep it before that step, use the new name after rename, or recompute it before reading it."
         );

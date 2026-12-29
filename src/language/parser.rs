@@ -220,9 +220,19 @@ const WINDOWS_VARIABLES: [&str; 25] = [
     "WinDir",
 ];
 
+/// The filter for a `like` pattern with `%` as its wildcard.
+pub(super) fn percent_form(tested: &str, text: &str) -> String {
+    let inner = text.trim_matches('%');
+    if text.starts_with('%') && text.ends_with('%') && !inner.contains('%') {
+        format!("{tested} like {}", quote(inner))
+    } else {
+        format!("{tested}={}", quote(&text.replace('%', "*")))
+    }
+}
+
 /// Whether a percent sign in `text` belongs to an encoded byte such as `%2e` or to a variable
 /// such as `%APPDATA%`.
-fn literal_percent(text: &str) -> bool {
+pub(super) fn literal_percent(text: &str) -> bool {
     text.match_indices('%').any(|(at, _)| {
         let rest = &text[at + 1..];
         if let [a, b, tail @ ..] = rest.as_bytes()
@@ -2548,11 +2558,11 @@ impl<'a> Parser<'a> {
                         && !literal_percent(text)
                     {
                         let tested = field(&name);
-                        let inner = text.trim_matches('%');
-                        let hint = if text.starts_with('%') && text.ends_with('%') && !inner.contains('%') {
-                            format!("like already finds the text anywhere in the field: write {tested} like {}.", quote(inner))
+                        let form = percent_form(&tested, text);
+                        let hint = if form.contains(" like ") {
+                            format!("like already finds the text anywhere in the field: write {form}.")
                         } else {
-                            format!("For a wildcard, write {tested}={}.", quote(&text.replace('%', "*")))
+                            format!("For a wildcard, write {form}.")
                         };
                         let literal = quote(&format!("*{text}*"));
                         p.advise("CQL_OPERATOR_TEXT", format!("In a like filter, % is an ordinary character. {hint} To find the percent signs too, write {tested}={literal}."), false, Some(start..p.pos));
@@ -2576,6 +2586,15 @@ impl<'a> Parser<'a> {
             let quoted = p.rest().starts_with('"');
             p.advise_explicit_colon(start);
             let pattern = p.pattern(true)?;
+            if quoted
+                && let Some((end, message)) = p.probe(start, Self::json_piece)
+                && let Some(glued) = (p.advisories.last_mut())
+                    .filter(|advice| advice.code == "CQL_FILTER_GLUED_TEXT")
+                && (glued.range.as_ref()).is_some_and(|range| range.start == p.pos)
+            {
+                glued.message = message;
+                glued.range = Some(start..end);
+            }
             if quoted {
                 p.advise_quoted_pattern(None, &pattern, "", start..p.pos);
             }
@@ -2771,6 +2790,48 @@ impl<'a> Parser<'a> {
             );
         }
     }
+    /// The end of a piece of JSON such as `"name":"value"`, and how to search for it.
+    fn json_piece(&mut self) -> Option<(usize, String)> {
+        let start = self.pos;
+        let name = self.string().ok()?;
+        self.space();
+        if !self.eat(":") {
+            return None;
+        }
+        self.space();
+        let at = self.pos;
+        let value = if self.rest().starts_with('"') {
+            let text = self.string().ok()?;
+            (!text.contains('*')).then(|| quote(&text))
+        } else {
+            let input = self.input;
+            let token = input[self.pos..].split(bare_pattern_delimiter).next()?;
+            self.pos += token.len();
+            if !(matches!(token, "true" | "false" | "null") || token.parse::<f64>().is_ok()) {
+                return None;
+            }
+            (token != "null").then(|| token.to_owned())
+        };
+        let end = self.pos;
+        let ends = |ch: char| ch.is_whitespace() || matches!(ch, ')' | '|' | '}' | ';');
+        if at == end
+            || name.is_empty()
+            || name.contains('*')
+            || !self.rest().is_empty() && !self.rest().starts_with(ends)
+        {
+            return None;
+        }
+        let compare = value.map_or_else(String::new, |value| {
+            format!(" To compare the field, write {}={value}.", field(&name))
+        });
+        Some((
+            end,
+            format!(
+                "This searches for each piece of the text separately.{compare} To search for it as one text, write {}.",
+                quote(&self.input[start..end])
+            ),
+        ))
+    }
     fn advise_literal_tail(&mut self, kind: LiteralTail) -> Result<()> {
         if matches!(kind, LiteralTail::Regex) && self.rest().starts_with('[') {
             let token = self
@@ -2835,7 +2896,10 @@ impl<'a> Parser<'a> {
                     "Put it inside the double quotes to match it as part of the pattern."
                 }
                 LiteralTail::Regex => {
-                    "Put it inside the regex to match it as part of the pattern, or add a space for a separate filter."
+                    let regex = self.regexes.last().map_or(start, |range| range.start);
+                    let message = slips::regex_end(self.input, regex, start..end);
+                    self.advise("CQL_FILTER_GLUED_TEXT", message, false, Some(start..end));
+                    return Ok(());
                 }
             };
             self.advise(

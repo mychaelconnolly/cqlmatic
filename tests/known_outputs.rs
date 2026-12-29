@@ -1114,19 +1114,19 @@ fn a_missing_field_names_the_fields_that_are_there() {
         ),
         (
             "groupBy(site, function=count(as=n), limit=max) | _count > 5",
-            "Available fields are n, site. An aggregate with as= writes its result to that name only.",
+            "Available fields are n, site. count(as=n) writes its result to n, so write n.",
         ),
         (
             "groupBy(site, limit=max) | user=ann",
-            "Available fields are _count, site. To keep it, name it in the earlier select([...]) or table([...]), or add collect(user) to the functions of groupBy() or bucket(). A further key changes the groups.",
+            "Available fields are _count, site. Put the filter on user before groupBy(). To keep user in the result, write function=[count(), collect(user)] in groupBy(). A further key changes the groups.",
         ),
         (
             r#"groupBy(site, limit=max) | "user name"=ann"#,
-            r#"or add collect("user name") to the functions"#,
+            r#"write function=[count(), collect("user name")] in groupBy()"#,
         ),
         (
             "groupBy(site, limit=max) | @timestamp > 5",
-            "or add max(@timestamp, as=last_time) to the functions",
+            "write function=[count(), max(@timestamp, as=last_time)] in groupBy() and read last_time",
         ),
     ] {
         let message = message(query);

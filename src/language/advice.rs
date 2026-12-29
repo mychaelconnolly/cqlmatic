@@ -24,17 +24,20 @@ mod arguments;
 mod brackets;
 mod commands;
 pub(super) mod filter_scope;
+pub(super) mod missing_fields;
 pub(super) mod names;
 pub(super) mod operands;
 pub(super) mod quoted_patterns;
+pub(super) mod row_order;
 pub(super) mod silent_arguments;
 pub(super) mod slips;
 
 pub(super) use arguments::{ArgumentForm, argument_form};
 
 pub(super) use commands::{
-    CommandRepairs, QUOTE_COMMAND, add_example, aggregate_phrase, delta_phrase, limit_sorted_rows,
-    message as step_command, rare_phrase, recognizes_step, repair_failure, replacement_ready,
+    CommandRepairs, FILTER_STEP, QUOTE_COMMAND, QUOTE_PHRASE, add_example, aggregate_phrase,
+    delta_phrase, filter_command, limit_sorted_rows, message as step_command, rare_phrase,
+    recognizes_step, repair_failure, replacement_ready,
 };
 
 pub(super) fn amend_step_failure(input: &str, stage: usize, mut failure: Failure) -> Failure {
@@ -790,6 +793,8 @@ fn short(cql: &str) -> bool {
     !cql.is_empty() && cql.len() <= LONGEST && !cql.contains(['\n', '\r'])
 }
 
+/// One call with the order of `producer` and at most `limit` rows. `kind` is the later step that
+/// asks for them, or `last` for the last rows with the columns of a table() that `producer` is.
 pub(super) fn ordered_rows(
     producer: &Call,
     consumer: &Call,
@@ -817,7 +822,12 @@ pub(super) fn ordered_rows(
             call.args.retain(|arg| arg.name.as_deref() != Some("limit"));
             call
         }
-        "table" | "tail" => {
+        "table" | "tail" | "last" => {
+            let columns = match (kind, name) {
+                ("table", _) => Some(consumer.arguments.get("fields")?),
+                ("last", "table") => Some(args.get("fields")?),
+                _ => None,
+            };
             let key = match name {
                 "sort" => args
                     .get("field")
@@ -838,15 +848,11 @@ pub(super) fn ordered_rows(
             if !catalog::static_field_list(&key)?.into_iter().all(available) {
                 return None;
             }
-            let mut arguments = if kind == "table" {
-                vec![
-                    unnamed((*consumer.arguments.get("fields")?).clone()),
-                    named("sortby", key),
-                ]
-            } else {
-                vec![unnamed(key)]
+            let mut arguments = match columns {
+                Some(columns) => vec![unnamed((**columns).clone()), named("sortby", key)],
+                None => vec![unnamed(key)],
             };
-            let reverse = kind == "tail";
+            let reverse = kind != "table";
             if let Some(value) = args.get("reverse") {
                 if args.contains_key("order") {
                     return None;
@@ -868,7 +874,7 @@ pub(super) fn ordered_rows(
             if let Some(value) = args.get("type") {
                 arguments.push(named("type", (*value).clone()));
             }
-            Call::new(if kind == "table" { "table" } else { "sort" }, arguments)
+            Call::new(if columns.is_some() { "table" } else { "sort" }, arguments)
         }
         _ => return None,
     };
@@ -3913,6 +3919,21 @@ pub(super) fn conditional_aggregate(
     nested: bool,
     assigned: Option<&str>,
 ) -> Option<String> {
+    let cql = conditional_aggregate_form(query, call, condition, nested, assigned)?;
+    Some(if assigned.is_some() {
+        format!("To count matching events, replace the assignment with {cql}.")
+    } else {
+        format!("To count matching events, write {cql}.")
+    })
+}
+
+fn conditional_aggregate_form(
+    query: &str,
+    call: &Call,
+    condition: &Arg,
+    nested: bool,
+    assigned: Option<&str>,
+) -> Option<String> {
     let mut aggregate = call.clone();
     remove_implicit_alias(query, &mut aggregate);
     if assigned.is_some()
@@ -3994,13 +4015,7 @@ pub(super) fn conditional_aggregate(
     } else {
         (pipeline.clone(), pipeline)
     };
-    passes(&check).then(|| {
-        if assigned.is_some() {
-            format!("To count matching events, replace the assignment with {cql}.")
-        } else {
-            format!("To count matching events, write {cql}.")
-        }
-    })
+    passes(&check).then_some(cql)
 }
 
 pub(super) fn comparison_operator(op: &str) -> bool {
@@ -4054,7 +4069,7 @@ pub(super) fn bare_aggregate(name: &str, value: &Value) -> Option<String> {
 }
 
 /// `sort(-_count)`, `sort(desc(_count))`
-pub(super) fn sort_order(value: &Value) -> Option<String> {
+pub(super) fn sort_order(query: &str, call: &Call, value: &Value) -> Option<String> {
     let (key, order) = match value {
         Value::Unary { value, .. } => (value.as_ref(), "desc"),
         Value::Call(call) => (&call.args.first()?.value, call.name.as_str()),
@@ -4063,7 +4078,19 @@ pub(super) fn sort_order(value: &Value) -> Option<String> {
     let order = ["asc", "desc"]
         .into_iter()
         .find(|known| order.eq_ignore_ascii_case(known))?;
-    let own = format!("sort({}, order={order})", key.render());
+    let at = (call.args.iter()).position(|arg| std::ptr::eq(&arg.value, value))?;
+    let mut own = call.clone();
+    own.args[at].value = key.clone();
+    let order = Arg {
+        name: Some("order".into()),
+        value: Value::Word(order.into()),
+    };
+    own.args.insert(at + 1, order);
+    let own = if row_order::takes_parameters(query, [call]) {
+        String::new()
+    } else {
+        own.render()
+    };
     let cql = passing(own, "sort(_count, order=desc)");
     Some(format!(
         "sort() takes the names of fields, and the order as an argument of its own. Write {cql}."
