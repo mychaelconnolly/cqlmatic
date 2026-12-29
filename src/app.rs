@@ -1321,6 +1321,16 @@ enum ReadAdvice {
     TimeField,
     ProtocolField,
     LookupMember,
+    ArrayField(ArrayFieldUse),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ArrayFieldUse {
+    Field,
+    Filter,
+    Projection,
+    Count,
+    Drop,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -1939,6 +1949,7 @@ struct GroundingReads {
     colons: Vec<ColonRead>,
     star_probes: Vec<(language::validate::StarField, Requirement)>,
     warnings: Vec<Diagnostic>,
+    drop_advice: Vec<Requirement>,
 }
 
 struct ScannedRead {
@@ -1957,6 +1968,7 @@ struct GroundingScan<'a> {
     colon_query: Option<&'a str>,
     colons: Vec<ColonRead>,
     warnings: Vec<Diagnostic>,
+    drop_advice: Vec<Requirement>,
     query_text: &'a str,
     star_probes: Option<Vec<(language::validate::StarField, Requirement)>>,
     record_kind_context: Option<(&'a Context, Vec<&'a DecodedPack<'a>>, &'a mut Grounding)>,
@@ -2016,9 +2028,9 @@ struct Flow {
     locals: BTreeMap<String, ElementBinding>,
     available: Option<BTreeSet<String>>,
     implicit_time: bool,
-    removed: BTreeSet<String>,
-    unwritten_removals: BTreeSet<String>,
-    removing: BTreeSet<String>,
+    removed: BTreeSet<Removal>,
+    unwritten_removals: BTreeSet<Removal>,
+    removing: BTreeSet<Removal>,
     split_unknown: BTreeSet<(String, bool)>,
     unverified_fields: BTreeSet<String>,
     // Explicit input names can disambiguate literals without establishing map evidence.
@@ -2045,8 +2057,8 @@ enum Export {
         include_all_labels: BTreeSet<String>,
         branch_available: BTreeMap<String, BTreeSet<String>>,
         outputs: BTreeSet<String>,
-        removed: BTreeSet<String>,
-        removed_after: BTreeSet<String>,
+        removed: BTreeSet<Removal>,
+        removed_after: BTreeSet<Removal>,
     },
     Query(String),
 }
@@ -2057,10 +2069,48 @@ enum Exporter {
     ForeignColumns(String),
     Correlate,
 }
-fn removed_matches(removed: &BTreeSet<String>, field: &str) -> bool {
-    removed
-        .iter()
-        .any(|removed| removed == field || removed.contains("[]") && array_element(field, removed))
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Removal {
+    Field(String),
+    Array(String),
+    FlatArray(String),
+}
+
+impl Removal {
+    fn name(&self) -> &str {
+        match self {
+            Self::Field(name) | Self::Array(name) | Self::FlatArray(name) => name,
+        }
+    }
+
+    fn qualified(&self, label: &str) -> Self {
+        let name = format!("{label}.{}", self.name());
+        match self {
+            Self::Field(_) => Self::Field(name),
+            Self::Array(_) => Self::Array(name),
+            Self::FlatArray(_) => Self::FlatArray(name),
+        }
+    }
+
+    fn matches_field(&self, field: &str) -> bool {
+        match self {
+            Self::Field(name) => field == name,
+            Self::Array(name) => array_element(field, name),
+            Self::FlatArray(name) => array_drop_matches(name, field),
+        }
+    }
+
+    fn covers_array(&self, array: &str, flat: bool) -> bool {
+        match self {
+            Self::Field(_) => false,
+            Self::Array(name) => array_covers(name, array),
+            Self::FlatArray(name) => flat && name == array,
+        }
+    }
+}
+
+fn removed_matches(removed: &BTreeSet<Removal>, field: &str) -> bool {
+    removed.iter().any(|removed| removed.matches_field(field))
 }
 impl Flow {
     fn set_in_clause(&self, field: &str) -> bool {
@@ -2118,17 +2168,17 @@ impl Flow {
             return false;
         }
         self.conditional.contains(field)
-            || !self.removed.contains(field)
-                && self
-                    .conditional_arrays
-                    .iter()
-                    .any(|a| array_element(field, a))
+            || self
+                .conditional_arrays
+                .iter()
+                .any(|a| array_element(field, a))
+                && !self.removed.contains(&Removal::Field(field.into()))
     }
     fn produces(&self, field: &str) -> bool {
         !self.conditional(field)
             && (self.derived.contains(field)
-                || !self.removed.contains(field)
-                    && self.arrays.iter().any(|a| array_element(field, a)))
+                || self.arrays.iter().any(|a| array_element(field, a))
+                    && !self.removed.contains(&Removal::Field(field.into())))
     }
     fn unverified(&self, field: &str) -> bool {
         (self.unverified_fields.contains(field)
@@ -2154,13 +2204,16 @@ impl Flow {
         if field == crate::catalog::SELECT_IMPLICIT_TIMESTAMP {
             self.implicit_time = false;
         }
+        self.record_removal(Removal::Field(field));
+    }
+    fn record_removal(&mut self, removal: Removal) {
         self.named_inputs
-            .retain(|name| !field_change_covers(&field, name));
-        self.removing.insert(field.clone());
+            .retain(|name| !removal.matches_field(name));
+        self.removing.insert(removal.clone());
         if let Some(Export::Correlate { removed_after, .. }) = &mut self.export {
-            removed_after.insert(field.clone());
+            removed_after.insert(removal.clone());
         }
-        self.removed.insert(field);
+        self.removed.insert(removal);
     }
     fn drop_field(&mut self, field: String, names: &crate::catalog::ProjectionNames<'_>) {
         self.definite.remove(&field);
@@ -2181,14 +2234,25 @@ impl Flow {
                     .iter()
                     .any(|member| array_element(member, &array) && !self.absent(member))
             {
-                self.remove(array);
+                self.record_removal(Removal::Array(array));
             }
         }
     }
-    fn removed_in(&self, removed: &BTreeSet<String>, field: &str) -> bool {
-        removed.iter().any(|removed| {
-            removed == field || removed.contains("[]") && array_element(field, removed)
-        }) && !self.produces(field)
+    fn drop_flat_array(&mut self, array: &str) {
+        let keep = |field: &String| !array_drop_matches(array, field);
+        self.derived.retain(keep);
+        self.conditional.retain(keep);
+        self.definite.retain(keep);
+        self.arrays.remove(array);
+        self.conditional_arrays.remove(array);
+        if let Some(fields) = &mut self.available {
+            fields.retain(keep);
+        }
+        self.record_removal(Removal::FlatArray(array.into()));
+    }
+    fn removed_in(&self, removed: &BTreeSet<Removal>, field: &str) -> bool {
+        removed_matches(removed, field)
+            && !self.produces(field)
             && !self.conditional.contains(field)
     }
     fn absent(&self, field: &str) -> bool {
@@ -2209,25 +2273,39 @@ impl Flow {
     fn stays_removed(&self, field: &str) -> bool {
         self.removed_in(&self.removed, field) && self.removed_in(&self.unwritten_removals, field)
     }
-    fn array_absent(&self, array: &str) -> bool {
+    fn array_absent(&self, array: &str, flat: bool) -> bool {
+        if flat
+            && self.removed.contains(&Removal::FlatArray(array.into()))
+            && !self.arrays.contains(array)
+            && !self.conditional_arrays.contains(array)
+            && !self
+                .derived
+                .iter()
+                .chain(&self.conditional)
+                .any(|f| array_drop_matches(array, f))
+        {
+            return true;
+        }
         !self.array_produces(array)
             && !element_written(&self.derived, array)
             && !element_written(&self.conditional, array)
-            && (self.removed.iter().any(|removed| {
-                removed == array || removed.contains("[]") && array_covers(removed, array)
-            }) || !self.unknown_namespace(array)
-                && !self
-                    .split_unknown
-                    .iter()
-                    .any(|(prefix, strip)| *strip || path_contains(prefix, array))
-                && !self
-                    .arrays
-                    .iter()
-                    .chain(&self.conditional_arrays)
-                    .any(|a| array_covers(a, array) || array_covers(array, a))
-                && self.available.as_ref().is_some_and(|fields| {
-                    !fields.iter().any(|f| indexed_member(f, array).is_some())
-                }))
+            && (self
+                .removed
+                .iter()
+                .any(|removed| removed.covers_array(array, false))
+                || !self.unknown_namespace(array)
+                    && !self
+                        .split_unknown
+                        .iter()
+                        .any(|(prefix, strip)| *strip || path_contains(prefix, array))
+                    && !self
+                        .arrays
+                        .iter()
+                        .chain(&self.conditional_arrays)
+                        .any(|a| array_covers(a, array) || array_covers(array, a))
+                    && self.available.as_ref().is_some_and(|fields| {
+                        !fields.iter().any(|f| indexed_member(f, array).is_some())
+                    }))
     }
     fn array_produces(&self, array: &str) -> bool {
         if self.arrays.iter().any(|a| array_covers(a, array)) {
@@ -2302,6 +2380,10 @@ fn indexed_member<'a>(field: &'a str, pattern: &str) -> Option<&'a str> {
     (indexed && (tail.is_empty() || tail.starts_with('.') || tail.starts_with('['))).then_some(tail)
 }
 
+pub(crate) fn array_drop_matches(array: &str, field: &str) -> bool {
+    indexed_member(field, array) == Some("")
+}
+
 pub(crate) fn array_covers(array: &str, field: &str) -> bool {
     if array.ends_with("[]") {
         path_contains(array, field) || indexed_member(field, array).is_some()
@@ -2340,7 +2422,7 @@ fn query_context(state: &Flow, args: &BTreeMap<String, &Value>) -> Flow {
 fn define(state: &mut Flow, field: String) {
     state.conditional.remove(&field);
     state.unverified_fields.remove(&field);
-    state.removed.remove(&field);
+    state.removed.remove(&Removal::Field(field.clone()));
     if let Some(available) = &mut state.available {
         available.insert(field.clone());
     }
@@ -2359,7 +2441,7 @@ fn write(state: &mut Flow, field: String, definite: bool) {
         define(state, field);
     } else {
         state.derived.remove(&field);
-        state.removed.remove(&field);
+        state.removed.remove(&Removal::Field(field.clone()));
         if let Some(available) = &mut state.available {
             available.insert(field.clone());
         }
@@ -2374,13 +2456,15 @@ fn write_array(state: &mut Flow, array: String) {
     let removed = state
         .removed
         .iter()
-        .filter(|field| array_element(field, &array))
-        .cloned()
+        .filter_map(|removed| match removed {
+            Removal::Field(field) if array_element(field, &array) => Some(field.clone()),
+            _ => None,
+        })
         .collect::<Vec<_>>();
     for field in removed {
         define(state, field);
     }
-    let produced = state.array_produces(&array) || state.array_absent(&array);
+    let produced = state.array_produces(&array) || state.array_absent(&array, true);
     state.arrays.remove(&array);
     state.conditional_arrays.remove(&array);
     if produced {
@@ -2486,13 +2570,15 @@ fn project_patterns(
     let Some(names) = names.get() else { return };
     for field in names {
         if !matches(field) {
-            if (state.available.is_none() || state.unverified(field))
-                && !(field.contains("[]")
-                    && names.iter().any(|member| {
-                        array_element(member, field) && matches(member) && !state.absent(member)
-                    }))
-            {
+            if state.available.is_none() || state.unverified(field) {
                 state.remove(field.clone());
+                if field.contains("[]")
+                    && !names.iter().any(|member| {
+                        array_element(member, field) && matches(member) && !state.absent(member)
+                    })
+                {
+                    state.record_removal(Removal::Array(field.clone()));
+                }
             }
             continue;
         }
@@ -2510,17 +2596,25 @@ fn project_patterns(
             available.insert(field.clone());
         }
     }
-    let mut dropped = Vec::new();
-    for set in [
-        &mut state.derived,
-        &mut state.conditional,
-        &mut state.arrays,
-        &mut state.conditional_arrays,
-    ] {
-        dropped.extend(set.extract_if(.., |field| !matches(field)));
-    }
+    let dropped: Vec<_> = state
+        .derived
+        .extract_if(.., |field| !matches(field))
+        .chain(state.conditional.extract_if(.., |field| !matches(field)))
+        .collect();
     for field in dropped {
         state.remove(field);
+    }
+    let arrays: Vec<_> = state
+        .arrays
+        .extract_if(.., |field| !matches(field))
+        .chain(
+            state
+                .conditional_arrays
+                .extract_if(.., |field| !matches(field)),
+        )
+        .collect();
+    for array in arrays {
+        state.record_removal(Removal::Array(array));
     }
     state.definite.retain(|field| matches(field));
     state.unverified_fields.retain(|field| matches(field));
@@ -2671,6 +2765,7 @@ fn requirements<'a>(
         colon_query: (!packs.is_empty()).then_some(query),
         colons: Vec::new(),
         warnings: Vec::new(),
+        drop_advice: Vec::new(),
         query_text: query,
         star_probes: (!packs.is_empty()).then(Vec::new),
         record_kind_context: (!packs.is_empty()).then(|| (context, packs.to_vec(), grounding)),
@@ -2710,6 +2805,7 @@ fn requirements<'a>(
         comparisons,
         colons: out.colons,
         warnings: out.warnings,
+        drop_advice: out.drop_advice,
         star_probes: out.star_probes.unwrap_or_default(),
     }
 }
@@ -2758,7 +2854,15 @@ fn add_read(
     out: &mut GroundingScan<'_>,
 ) {
     out.requirements.push(ScannedRead {
-        requirement: named_read(state, field, case_literals, sought, out, false),
+        requirement: named_read(
+            state,
+            field,
+            case_literals,
+            sought,
+            out,
+            false,
+            Some(ArrayFieldUse::Field),
+        ),
         comparison: None,
     });
 }
@@ -2772,6 +2876,7 @@ fn named_read(
     sought: bool,
     out: &GroundingScan<'_>,
     in_filter: bool,
+    use_: Option<ArrayFieldUse>,
 ) -> Requirement {
     let mut read = read_requirement(
         state,
@@ -2780,6 +2885,14 @@ fn named_read(
         out.stage_range,
         Some(in_filter),
     );
+    if field.ends_with("[]")
+        && !read.derived
+        && !read.conditional
+        && !state.named_inputs.contains(field)
+        && let Some(use_) = use_
+    {
+        read.advice = Some(ReadAdvice::ArrayField(use_));
+    }
     if sought {
         read.sought = Some(
             read.case_literals
@@ -2812,7 +2925,7 @@ fn read_requirement(
         let array = &local.array;
         let suffix = &field[binding.len()..];
         let mapped = format!("{array}{suffix}");
-        let unavailable = state.array_absent(array)
+        let unavailable = state.array_absent(array, !local.structured)
             || !suffix.is_empty()
                 && !state.unknown_namespace(&mapped)
                 && state.available.as_ref().is_some_and(|fields| {
@@ -2882,7 +2995,6 @@ fn read_requirement(
             unexported_by: unavailable.then(|| state.unexported_by(&mapped)).flatten(),
         };
     }
-    let array = field.ends_with("[]");
     let missing_lookup_member = state.available.as_ref().is_some_and(|available| {
         if available.contains(field)
             || state.unverified_fields.contains(field)
@@ -2908,12 +3020,8 @@ fn read_requirement(
     });
     let unavailable = state.absent(field) || missing_lookup_member;
     let removed = state.stays_removed(field);
-    let derived = state.produces(field)
-        || array && state.array_produces(field)
-        || element_written(&state.derived, field);
-    let conditional = state.conditional(field)
-        || array && state.array_conditional(field)
-        || element_written(&state.conditional, field);
+    let derived = state.produces(field);
+    let conditional = state.conditional(field);
     let incoming = !derived && !conditional && !removed && !state.unverified(field);
     let clause_only = if incoming && let Some(in_filter) = event_read {
         let mut event_reads = state.event_reads.borrow_mut();
@@ -2958,12 +3066,10 @@ fn read_requirement(
 fn element_written(fields: &BTreeSet<String>, array: &str) -> bool {
     array.ends_with("[]") && fields.iter().any(|field| array_element(field, array))
 }
-fn add_array(state: &Flow, array: &str, out: &mut GroundingScan<'_>) {
+fn add_array(state: &Flow, array: &str, flat: bool, out: &mut GroundingScan<'_>) {
     let field = local_field(state, array);
-    let unavailable = state.array_absent(&field);
-    let covers_array = |removed: &String| {
-        removed == &field || removed.ends_with("[]") && array_covers(removed, &field)
-    };
+    let unavailable = state.array_absent(&field, flat);
+    let covers_array = |removed: &Removal| removed.covers_array(&field, flat);
     let removed = unavailable
         && !state.unverified(&field)
         && (!state.removed.iter().any(covers_array)
@@ -3088,6 +3194,52 @@ fn probe_star_fields(
         }
     }
 }
+fn array_field_message(field: &str, use_: ArrayFieldUse) -> String {
+    use language::ast::{field as render_field, quote};
+    let array = field.strip_suffix("[]").unwrap_or(field);
+    let index = |i| {
+        if field.contains("[]") {
+            render_field(&field.replace("[]", &format!("[{i}]")))
+        } else {
+            render_field(&format!("{field}[{i}]"))
+        }
+    };
+    let first = index(0);
+    let second = index(1);
+    let quoted = quote(field);
+    let array_path = language::validate::suffixed_array_path(&format!("{array}[]"));
+    let prefix = render_field(array);
+    let repair = match (use_, array_path.as_deref().map(quote)) {
+        (ArrayFieldUse::Filter, Some(array_path)) => {
+            format!("To match an element, use array:contains({array_path}, value=…).")
+        }
+        (ArrayFieldUse::Projection, _) => format!(
+            "To show or group all elements as one text, run concatArray({prefix}, as=array_text) first."
+        ),
+        (ArrayFieldUse::Count, Some(array_path)) => {
+            format!("To count elements in each event, use array:length({array_path}).")
+        }
+        (ArrayFieldUse::Drop, _) if field.contains("[]") && !field.ends_with("[]") => {
+            let glob = quote(&field.replace("[]", "[*]"));
+            format!("To remove these indexed fields, use drop({glob}, mode=glob).")
+        }
+        (ArrayFieldUse::Drop, Some(array_path)) => {
+            format!("To remove the array elements, use array:drop({array_path}).")
+        }
+        _ => {
+            format!("Read an indexed field or use split({prefix}) for one row per element.")
+        }
+    };
+    let action = if use_ == ArrayFieldUse::Drop {
+        "drop() removes only the exact field"
+    } else {
+        "This reads the exact field"
+    };
+    format!(
+        "{action} {quoted}. Array elements are stored in fields such as {first} and {second}. {repair}"
+    )
+}
+
 fn unit_read_advice(name: &str) -> Option<ReadAdvice> {
     if !name.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
@@ -3475,6 +3627,7 @@ fn correlation_inputs(
         colon_query: None,
         colons: Vec::new(),
         warnings: Vec::new(),
+        drop_advice: Vec::new(),
         query_text: out.query_text,
         star_probes: None,
         record_kind_context: None,
@@ -3659,14 +3812,18 @@ fn scan_call(
             .collect();
         let (mut outputs, unknown_prefixes) =
             crate::catalog::correlation_outputs(&resolved.arguments, &queries, &columns);
-        let labelled = |fields: fn(&Flow) -> &BTreeSet<String>| -> BTreeSet<String> {
+        let labelled_removals = |removals: fn(&Flow) -> &BTreeSet<Removal>| {
             contexts
                 .iter()
-                .flat_map(|(name, flow)| fields(flow).iter().map(move |f| format!("{name}.{f}")))
-                .collect()
+                .flat_map(|(name, flow)| {
+                    removals(flow)
+                        .iter()
+                        .map(move |removal| removal.qualified(name))
+                })
+                .collect::<BTreeSet<_>>()
         };
-        let removed = labelled(|flow| &flow.removed);
-        let unwritten_removals = labelled(|flow| &flow.unwritten_removals);
+        let removed = labelled_removals(|flow| &flow.removed);
+        let unwritten_removals = labelled_removals(|flow| &flow.unwritten_removals);
         outputs.retain(|f| {
             f.split_once('.').map_or_else(
                 || !removed_matches(&removed, f),
@@ -3739,7 +3896,7 @@ fn scan_call(
         if field.starts_with('<') {
             add_unknown(state, field, out);
         } else if resolved.function.name == "split" {
-            add_array(state, field, out);
+            add_array(state, field, false, out);
         } else if resolved.function.name != "sort"
             || state.produces(field)
             || state.conditional(field)
@@ -3982,12 +4139,17 @@ fn scan_call(
                 }
                 if resolved.function.name != "default" || !state.absent(&field) {
                     if resolved.function.name == "split" && name == "field" {
-                        add_array(state, &format!("{field}[]"), out);
+                        add_array(state, &format!("{field}[]"), false, out);
                     } else if matches!(resolved.function.argument_kind(name), Some("y" | "z"))
                         || name == "array"
                             && (field.ends_with("[]") || function.starts_with("array:"))
                     {
-                        add_array(state, &format!("{}[]", field.trim_end_matches("[]")), out);
+                        add_array(
+                            state,
+                            &format!("{}[]", field.trim_end_matches("[]")),
+                            !function.starts_with("objectArray:"),
+                            out,
+                        );
                     } else {
                         if function == "in"
                             && name == "field"
@@ -4009,7 +4171,15 @@ fn scan_call(
                                     .collect(),
                                 _ => Vec::new(),
                             };
-                            let mut read = named_read(state, &field, literals, false, out, false);
+                            let mut read = named_read(
+                                state,
+                                &field,
+                                literals,
+                                false,
+                                out,
+                                false,
+                                Some(ArrayFieldUse::Filter),
+                            );
                             if filtering && !negated {
                                 read.sought = ignore_case
                                     .filter(|_| {
@@ -4024,7 +4194,27 @@ fn scan_call(
                                 comparison: None,
                             });
                         } else {
-                            add(state, &field, out);
+                            let use_ = match function {
+                                "default" => None,
+                                "count" | "length" => Some(ArrayFieldUse::Count),
+                                "table" | "select" | "groupBy" | "top" | "timeChart"
+                                | "collect" => Some(ArrayFieldUse::Projection),
+                                "regex" => Some(ArrayFieldUse::Filter),
+                                _ if filtering => Some(ArrayFieldUse::Filter),
+                                _ => Some(ArrayFieldUse::Field),
+                            };
+                            out.requirements.push(ScannedRead {
+                                requirement: named_read(
+                                    state,
+                                    &field,
+                                    Vec::new(),
+                                    false,
+                                    out,
+                                    false,
+                                    use_,
+                                ),
+                                comparison: None,
+                            });
                         }
                         if name == "field"
                             && value
@@ -4362,7 +4552,15 @@ fn scan_filter_branch(
                 state
             };
             let sought = negated == (op == "!=");
-            let mut requirement = named_read(state, field, literals, sought, out, true);
+            let mut requirement = named_read(
+                state,
+                field,
+                literals,
+                sought,
+                out,
+                true,
+                Some(ArrayFieldUse::Filter),
+            );
             if sought && (*parameterized || !matches!(value, Pattern::Text(_))) {
                 requirement.sought = None;
             }
@@ -4549,7 +4747,7 @@ fn merge_branches(incoming: &Flow, branches: Vec<Flow>, ignore_event: bool) -> F
     for array in arrays {
         if branches
             .iter()
-            .all(|b| b.array_produces(&array) || b.array_absent(&array))
+            .all(|b| b.array_produces(&array) || b.array_absent(&array, false))
         {
             merged.arrays.insert(array);
         } else {
@@ -4602,12 +4800,10 @@ fn merge_branches(incoming: &Flow, branches: Vec<Flow>, ignore_event: bool) -> F
     merged.removed = candidate_removed
         .into_iter()
         .filter(|field| {
-            branches.iter().all(|branch| {
-                if field.ends_with("[]") {
-                    branch.array_absent(field)
-                } else {
-                    branch.absent(field)
-                }
+            branches.iter().all(|branch| match field {
+                Removal::Field(name) => branch.absent(name),
+                Removal::Array(name) => branch.array_absent(name, false),
+                Removal::FlatArray(name) => branch.array_absent(name, true),
             })
         })
         .collect();
@@ -4615,13 +4811,18 @@ fn merge_branches(incoming: &Flow, branches: Vec<Flow>, ignore_event: bool) -> F
         .iter()
         .flat_map(|branch| branch.unwritten_removals.iter().cloned())
         .filter(|field| {
-            branches.iter().all(|branch| {
-                branch.stays_removed(field)
-                    || if field.ends_with("[]") {
-                        !branch.removed.contains(field) && branch.array_absent(field)
-                    } else {
-                        branch.projected_out(field)
-                    }
+            branches.iter().all(|branch| match field {
+                Removal::Field(name) => branch.stays_removed(name) || branch.projected_out(name),
+                Removal::Array(name) => {
+                    branch.array_absent(name, false)
+                        && (!branch.removed.contains(field)
+                            || branch.unwritten_removals.contains(field))
+                }
+                Removal::FlatArray(name) => {
+                    branch.array_absent(name, true)
+                        && (!branch.removed.contains(field)
+                            || branch.unwritten_removals.contains(field))
+                }
             })
         })
         .collect();
@@ -5190,9 +5391,11 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                         || !outputs.is_subset(&state.unverified_fields)) =>
             {
                 out.lookup_input = Some(Rc::new(state.clone()));
-                state.removed.retain(|field| {
-                    !outputs.contains(field)
-                        && !outputs.iter().any(|array| array_covers(array, field))
+                state.removed.retain(|removed| {
+                    !outputs.contains(removed.name())
+                        && !outputs
+                            .iter()
+                            .any(|array| array_covers(array, removed.name()))
                 });
                 state.unverified_fields.extend(outputs);
             }
@@ -5243,7 +5446,15 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                     Pattern::Text(_) => !tag,
                     _ => true,
                 }) {
-                    let mut read = named_read(&state, field, Vec::new(), false, out, false);
+                    let mut read = named_read(
+                        &state,
+                        field,
+                        Vec::new(),
+                        false,
+                        out,
+                        false,
+                        Some(ArrayFieldUse::Filter),
+                    );
                     read.alternative_read = arms
                         .iter()
                         .any(|(pattern, _)| matches!(pattern, Pattern::Any));
@@ -5437,7 +5648,7 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                         for member in members {
                             let known_lookup = spec.name == "matchAsArray"
                                 && state.available.is_some()
-                                && state.array_absent(&member);
+                                && state.array_absent(&member, false);
                             if spec.name == "array:append" {
                                 state.arrays.insert(member.clone());
                             }
@@ -5597,36 +5808,39 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                                         state.derived.remove(&old);
                                         state.definite.remove(&old);
                                         state.conditional.insert(old.clone());
-                                        state.removed.remove(&old);
+                                        state.removed.remove(&Removal::Field(old.clone()));
                                         state.unverified_fields.insert(old.clone());
                                     }
                                     write(&mut state, field, false);
                                 }
                             }
                         }
-                        "array:drop" | "array:rename" => {
+                        "array:drop" => {
                             if let Some(array) =
                                 resolved.arguments.get("array").and_then(|v| v.text())
                             {
-                                if spec.name == "array:rename"
-                                    && resolved.arguments.get("asArray").and_then(|v| v.text())
-                                        == Some(array)
+                                state.drop_flat_array(array);
+                            }
+                        }
+                        "array:rename" => {
+                            if let Some(array) =
+                                resolved.arguments.get("array").and_then(|v| v.text())
+                            {
+                                if resolved.arguments.get("asArray").and_then(|v| v.text())
+                                    == Some(array)
                                 {
                                     continue;
                                 }
                                 let prefix = array.trim_end_matches("[]");
-                                state.remove(array.into());
-                                state.derived.retain(|field| !path_contains(prefix, field));
-                                state
-                                    .conditional
-                                    .retain(|field| !path_contains(prefix, field));
-                                state.definite.retain(|field| !path_contains(prefix, field));
-                                state.arrays.retain(|field| !path_contains(prefix, field));
-                                state
-                                    .conditional_arrays
-                                    .retain(|field| !path_contains(prefix, field));
+                                let keep = |field: &String| !path_contains(prefix, field);
+                                state.record_removal(Removal::Array(array.into()));
+                                state.derived.retain(keep);
+                                state.conditional.retain(keep);
+                                state.definite.retain(keep);
+                                state.arrays.retain(keep);
+                                state.conditional_arrays.retain(keep);
                                 if let Some(fields) = &mut state.available {
-                                    fields.retain(|field| !path_contains(prefix, field));
+                                    fields.retain(keep);
                                 }
                             }
                         }
@@ -5670,10 +5884,47 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                         }
                         "drop" => {
                             let drops = crate::catalog::Drops::new(&resolved.arguments);
+                            if let Some(fields) = drops.exact_names() {
+                                for field in fields {
+                                    let is_array_prefix = || {
+                                        let array = format!("{field}[]");
+                                        state.arrays.contains(&array)
+                                            || state.conditional_arrays.contains(&array)
+                                            || element_written(&state.derived, &array)
+                                            || element_written(&state.conditional, &array)
+                                    };
+                                    if !state.derived.contains(field)
+                                        && !state.conditional.contains(field)
+                                        && !state.named_inputs.contains(field)
+                                        && (field.contains("[]")
+                                            || !state.unverified(field) && is_array_prefix())
+                                    {
+                                        let mut read = read_requirement(
+                                            &state,
+                                            field,
+                                            Vec::new(),
+                                            out.stage_range,
+                                            None,
+                                        );
+                                        read.advice =
+                                            Some(ReadAdvice::ArrayField(ArrayFieldUse::Drop));
+                                        out.drop_advice.push(read);
+                                    }
+                                }
+                            }
                             for field in
                                 drops.removed(|| out.projection_names.get().into_iter().flatten())
                             {
                                 state.drop_field(field, &out.projection_names);
+                            }
+                            if drops.exact_names().is_none()
+                                && let Some(names) = out.projection_names.expanded()
+                            {
+                                for array in
+                                    names.iter().filter(|name| drops.takes_flat_array(name))
+                                {
+                                    state.drop_flat_array(array);
+                                }
                             }
                         }
                         _ if spec.resolved_effect(&resolved.arguments)
@@ -5747,7 +5998,7 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
         }
         state
             .unwritten_removals
-            .retain(|field| !may_write_unnamed(step, field));
+            .retain(|field| !may_write_unnamed(step, field.name()));
         let removing = std::mem::take(&mut state.removing);
         state.unwritten_removals.extend(removing);
     }
@@ -6668,6 +6919,7 @@ fn ground(
         colons,
         star_probes,
         warnings: array_warnings,
+        drop_advice,
     } = {
         let kind_decoded: Vec<&DecodedPack<'_>> =
             kind_indices.iter().map(|&idx| &decoded[idx]).collect();
@@ -6702,12 +6954,16 @@ fn ground(
         || !bare_comparisons.is_empty()
         || !colons.is_empty()
         || !star_probes.is_empty()
+        || !drop_advice.is_empty()
     {
         let filter = FieldFilter::new(
             &reads,
             &bare_comparisons,
             &colons,
-            star_probes.iter().map(|(_, r)| r.field.as_str()),
+            star_probes
+                .iter()
+                .map(|(_, r)| r.field.as_str())
+                .chain(drop_advice.iter().map(|r| r.field.as_str())),
             lenient,
         );
         for d in &mut decoded {
@@ -6988,14 +7244,15 @@ fn ground(
     let mut warned = BTreeSet::new();
     let mut quoted_fields: BTreeMap<_, Vec<String>> = BTreeMap::new();
     let mut lookup_members = BTreeMap::new();
-    for r in &reads {
+    for r in reads.iter().chain(&drop_advice) {
         let Some(advice) = &r.advice else { continue };
+        let array_field = matches!(advice, ReadAdvice::ArrayField(_));
         if *advice != ReadAdvice::LookupMember
             && (context.confirmed_fields.contains(&r.field)
                 || *advice == ReadAdvice::QuotedField
                     && !r.unavailable
                     && matches!(r.origin, Origin::External | Origin::Mixed)
-                || !r.unavailable && map_lists(r, &r.field, false))
+                || !r.unavailable && map_lists(r, &r.field, array_field))
         {
             continue;
         }
@@ -7072,6 +7329,10 @@ fn ground(
                 format!(
                     "communityId() reads {quoted} as a field name. Assign the protocol with p := {quoted}, then pass proto=p."
                 ),
+            ),
+            ReadAdvice::ArrayField(use_) => (
+                "CQL_ARRAY_PROJECTION_LITERAL",
+                array_field_message(&r.field, *use_),
             ),
             ReadAdvice::LookupMember => {
                 lookup_members.entry(r.field.clone()).or_insert_with(|| {

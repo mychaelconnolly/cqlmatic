@@ -684,8 +684,13 @@ impl Outputs {
         }
         if spec.name == "array:drop" || spec.name == "array:rename" {
             if let Some(array) = text("array") {
-                self.facts
-                    .retain(|name, _| !crate::app::array_covers(array, name));
+                self.facts.retain(|name, _| {
+                    if spec.name == "array:drop" {
+                        !crate::app::array_drop_matches(array, name)
+                    } else {
+                        !crate::app::array_covers(array, name)
+                    }
+                });
             } else {
                 self.facts.clear();
             }
@@ -1227,19 +1232,6 @@ impl Checker<'_> {
                     }) =>
             {
                 self.emit("CQL_PARSEINT_RADIX", "parseInt() reads hexadecimal unless radix is set, so 443 becomes 1091. Write radix=10 for decimal numbers or radix=16 for hexadecimal.", Some(call), true);
-            }
-            "length" if input().is_some_and(|field| field.ends_with("[]")) => {
-                let mut replacement = call.clone();
-                replacement.name = "array:length".into();
-                self.emit(
-                    "CQL_ARRAY_NO_OUTPUT",
-                    format!(
-                        "length() reads one field and writes no length for an array name. Use {}.",
-                        replacement.render()
-                    ),
-                    Some(call),
-                    true,
-                );
             }
             "setField"
                 if let Some(Value::Word(target)) = value("target")

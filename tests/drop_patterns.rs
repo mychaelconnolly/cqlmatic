@@ -342,6 +342,7 @@ fn array_drop_removes_only_direct_indexed_fields() {
         r#""labels[]" := 5 | array:drop("labels[]") | "labels[]"=*"#,
         r#"labels := 5 | array:drop("labels[]") | labels=*"#,
         r#"records[0].name := 5 | array:drop("records[]") | lower(records[0].name)"#,
+        r#"select([records[0].name]) | array:drop("records[]") | records[0].name=*"#,
         r#"records[0].name := 5 | array:drop("records[]") | objectArray:eval("records[]", asArray="names[]", function={ names := records.name })"#,
         r#"case { status=1 | array:drop("records[]"); * | array:drop("records[]") } | records[0].name=*"#,
     ] {
@@ -364,6 +365,8 @@ fn exact_drop_keeps_every_field_except_the_named_field() {
         r#"drop(["records[].name"]) | records[0].name=*"#,
         r#"drop(["buckets[]"]) | "buckets[0][0]"=*"#,
         r#"drop(["labels[]"]) | split(labels)"#,
+        r#"select([labels[0]]) | drop(["labels[]"]) | labels[0]=*"#,
+        r#"drop("labels[0]*", mode=glob) | concatArray(labels)"#,
     ] {
         let result = check(query);
         assert_eq!(
@@ -379,6 +382,9 @@ fn exact_drop_keeps_every_field_except_the_named_field() {
         r#"drop(["records[0].name"]) | records[0].name=*"#,
         r#"drop("labels*", mode=glob) | labels[0]=*"#,
         r#"drop("labels[*", mode=glob) | labels[0]=*"#,
+        r#"drop("labels[*", mode=glob) | concatArray(labels)"#,
+        r#"labels[42] := 1 | drop("labels[*", mode=glob) | concatArray(labels)"#,
+        r#"splitString(user, by=",", as=labels) | drop("labels[*]", mode=glob) | array:length("labels[]")"#,
         r#""labels[]" := 5 | drop(["labels[]"]) | "labels[]"=*"#,
     ] {
         assert_eq!(removed(query).len(), 1, "{query}");
@@ -413,6 +419,10 @@ fn whole_array_names_in_field_positions_warn_with_a_repair() {
         (r#"sort("labels[]")"#, "labels[0]"),
         (r#"drop(["labels[]"])"#, r#"array:drop("labels[]")"#),
         (
+            r#"splitString(user, by=",", as=labels) | drop(["labels"])"#,
+            r#"array:drop("labels[]")"#,
+        ),
+        (
             r#"labels[0] := 1 | drop(["labels"])"#,
             r#"array:drop("labels[]")"#,
         ),
@@ -445,6 +455,7 @@ fn array_arguments_and_known_literal_field_names_do_not_warn() {
     for query in [
         r#""labels[]" := 1 | "labels[]"=1 | select(["labels[]"])"#,
         r#"default(field="labels[]", value=0) | count("labels[]")"#,
+        r#""labels[]" := "abc" | length("labels[]")"#,
         r#""labels[]" := 1 | drop(["labels[]"])"#,
         r#"labels := 1 | labels[0] := 2 | drop(["labels"])"#,
         r#"labels[0] := 1 | parseJson() | drop(["labels"])"#,
@@ -457,7 +468,7 @@ fn array_arguments_and_known_literal_field_names_do_not_warn() {
         r#"split("labels[]")"#,
         r#"concatArray("labels[]")"#,
         r#"table([labels[0]])"#,
-        r#"regex("labels[]", field=message)"#,
+        r#"in(message, values=["labels[]"])"#,
         r#"drop("labels[*", mode=glob)"#,
     ] {
         let result = check(query);

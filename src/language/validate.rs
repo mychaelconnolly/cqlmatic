@@ -6015,7 +6015,6 @@ impl Checker<'_> {
             }
         }
         match spec.name {
-            "select" if args.get("fields").is_some_and(|v|catalog::fields(v).iter().any(|field|field.ends_with("[]"))) => self.emit("CQL_ARRAY_PROJECTION_LITERAL", "The profile requires explicit indexed projection fields; a trailing [] does not establish whole-array selection.", Some(c), true),
             "concatArray" | "split"
                 if args
                     .get("field")
@@ -10195,12 +10194,29 @@ impl<'a> LiteralScan<'a> {
                                     live.project(fields);
                                 }
                             }
-                            "array:drop" | "array:rename" => {
+                            "array:drop" => {
+                                events.clear();
+                                if let Some(array) = args.get("array").and_then(|v| v.text()) {
+                                    let fields = live
+                                        .written
+                                        .iter()
+                                        .chain(live.projected.iter().flatten())
+                                        .chain(self.bare.iter().map(|(_, bare)| &bare.word));
+                                    let removed: BTreeSet<_> = fields
+                                        .filter(|field| {
+                                            crate::app::array_drop_matches(array, field)
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    for field in removed {
+                                        live.remove(&field);
+                                    }
+                                }
+                            }
+                            "array:rename" => {
                                 events.clear();
                                 if let Some(array) = args.get("array").and_then(|v| v.text())
-                                    && (spec.name == "array:drop"
-                                        || args.get("asArray").and_then(|v| v.text())
-                                            != Some(array))
+                                    && args.get("asArray").and_then(|v| v.text()) != Some(array)
                                 {
                                     live.remove_prefix(array.trim_end_matches("[]"));
                                 }
@@ -12844,7 +12860,7 @@ fn array_path_spelling(path: &str) -> Option<String> {
     }
 }
 
-pub(super) fn suffixed_array_path(spelling: &str) -> Option<String> {
+pub(crate) fn suffixed_array_path(spelling: &str) -> Option<String> {
     let path = if let Some(name) = spelling.strip_suffix("[]`") {
         format!("{name}`[]")
     } else if spelling.ends_with("[]") {
@@ -13561,7 +13577,11 @@ fn ordered_comparison_after(mut joined: BTreeSet<String>, steps: &[Step]) -> Opt
                             .any(|name| catalog::projection_matches(name, field))
                 });
             }
-            "array:drop" | "array:rename" => {
+            "array:drop" => {
+                let array = args.get("array")?.text()?;
+                joined.retain(|field| !crate::app::array_drop_matches(array, field));
+            }
+            "array:rename" => {
                 let path = |name: &str| format!("{}[]", name.trim_end_matches("[]"));
                 let array = path(args.get("array")?.text()?);
                 let alias = args.get("asArray").and_then(|value| value.text()).map(path);

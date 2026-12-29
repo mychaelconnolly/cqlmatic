@@ -1,0 +1,2 @@
+- Warn when a query uses a whole-array name like `"tags[]"` as a field, and suggest an indexed field or an array operation.
+- Track exact `drop()` names separately from `array:drop()`, so the checker keeps scalar fields, object members and nested elements that the query leaves in place.
