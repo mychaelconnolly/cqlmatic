@@ -370,7 +370,9 @@ kind=a | sort(score) | head(3)
 
 ## Function contracts
 
-The executable catalog has bounded contracts for the 199 Query candidate names in [the function scope ledger](../data/function-scope.json). The official page enumeration reviewed on 2026-12-25 contains 201 names: 198 current Query candidates, deprecated Query use of `lowercase`, parser-only `copyEvent`, and unreleased `math:spherical2cartesian`. Deprecation is separate from availability: `lowercase` retains its own contract and is not an alias for `lower`.
+The executable catalog has bounded contracts for the 199 Query candidate names in [the function scope ledger](../data/function-scope.json). The official page enumeration reviewed on 2026-12-25 contains 201 names: 198 current Query candidates, deprecated Query use of `lowercase`, `copyEvent` for parser use, and unreleased `math:spherical2cartesian`. Deprecation is separate from availability: `lowercase` retains its own contract and is not an alias for `lower`.
+
+`copyEvent()` is meant for parsers. A search that uses it returns every event twice, which doubles counts. The checker refuses it in searches.
 
 ```sh
 cqlmatic catalog --functions --limit 250

@@ -959,7 +959,7 @@ impl Checker<'_> {
 
     fn unknown_function(&self, call: &Call, scalar: bool) -> String {
         if call.name.eq_ignore_ascii_case("copyEvent") {
-            "copyEvent() works only in a parser, not in a search.".into()
+            "copyEvent() returns every event twice in a search, so counts double. It is meant for a parser.".into()
         } else if self.advises {
             advice::names::unknown(&self.function_site(call, scalar), call)
         } else {
