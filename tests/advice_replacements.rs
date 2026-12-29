@@ -880,6 +880,42 @@ fn a_result_is_read_under_the_name_it_has() {
             "kind=ship | [count(as=total), avg(size, as=mean)] | share := mean / total",
         ),
         (
+            "kind=ship | total := count() | lost := count(status=500) | share := lost / total",
+            DROPPED,
+            "Put both in one step: write [count(as=total), {status=500 | count(as=lost)}].",
+            "kind=ship | [count(as=total), {status=500 | count(as=lost)}] | share := lost / total",
+        ),
+        (
+            "kind=ship | total := count() | lost := count(level=ERROR) | share := lost / total",
+            DROPPED,
+            r#"Put both in one step: write [count(as=total), {level="ERROR" | count(as=lost)}]."#,
+            r#"kind=ship | [count(as=total), {level="ERROR" | count(as=lost)}] | share := lost / total"#,
+        ),
+        (
+            "kind=ship | total := count() | lost := count(status < 400) | big := max(size) | share := lost / total",
+            DROPPED,
+            "Put all in one step: write [count(as=total), {status<400 | count(as=lost)}, max(size, as=big)].",
+            "kind=ship | [count(as=total), {status<400 | count(as=lost)}, max(size, as=big)] | share := lost / total",
+        ),
+        (
+            "kind=ship | count() | groupBy(user, limit=max)",
+            DROPPED,
+            "count() returns only its result. Leave it out, or put it in function= of groupBy().",
+            "kind=ship | groupBy(user, limit=max)",
+        ),
+        (
+            "kind=ship | sum(size) | top(user)",
+            DROPPED,
+            "sum() returns only its result. Leave it out.",
+            "kind=ship | top(user)",
+        ),
+        (
+            "kind=ship | total := count() | groupBy(user, function=max(total), limit=max)",
+            DROPPED,
+            "To keep user, write groupBy([user], function=count(as=total), limit=max) in place of count().",
+            "kind=ship | groupBy([user], function=count(as=total), limit=max) | groupBy(user, function=max(total), limit=max)",
+        ),
+        (
             "kind=ship | groupBy([@timestamp, user], limit=max) | sort(timestamp, limit=5)",
             DROPPED,
             "Write @timestamp.",
@@ -958,15 +994,181 @@ fn a_bucket_that_should_round_the_time_is_replaced() {
         "bucket() already groups by time, so leave out field. Write bucket(span=1h).",
         "kind=ship | bucket(span=1h) | sort(_count, limit=5)",
     )]);
-    // Without a fixed span there is no width to name, and another field is a real series.
-    for query in [
-        "kind=ship | bucket(field=@timestamp) | groupBy([_bucket, host], limit=max)",
-        "kind=ship | bucket(field=user, span=1h) | groupBy([_bucket, host], limit=max)",
+    follows(&[
+        (
+            "kind=ship | bucket(span=1h) | groupBy([_bucket, host], limit=max)",
+            DROPPED,
+            r#"To keep host, write hour := formatTime("%F %H:00", field=@timestamp) | groupBy([hour, host], limit=max) in place of both steps."#,
+            r#"kind=ship | hour := formatTime("%F %H:00", field=@timestamp) | groupBy([hour, host], limit=max)"#,
+        ),
+        (
+            "kind=ship | bucket(field=@timestamp, span=1h) | groupBy([@timestamp_bucket, host], limit=max)",
+            DROPPED,
+            r#"To keep host, write hour := formatTime("%F %H:00", field=@timestamp) | groupBy([hour, host], limit=max) in place of both steps."#,
+            r#"kind=ship | hour := formatTime("%F %H:00", field=@timestamp) | groupBy([hour, host], limit=max)"#,
+        ),
+        (
+            "kind=ship | bucket(@timestamp, span=1h, as=at) | groupBy([host, at], limit=max)",
+            DROPPED,
+            r#"To keep host, write at := formatTime("%F %H:00", field=@timestamp) | groupBy([host, at], limit=max) in place of both steps."#,
+            r#"kind=ship | at := formatTime("%F %H:00", field=@timestamp) | groupBy([host, at], limit=max)"#,
+        ),
+        (
+            "kind=ship | bucket(span=1d, as=day) | groupBy(day, limit=max)",
+            DROPPED,
+            r#"bucket() is an aggregate and drops the other fields. Write day := formatTime("%F", field=@timestamp) | groupBy(day, limit=max) in place of both steps."#,
+            r#"kind=ship | day := formatTime("%F", field=@timestamp) | groupBy(day, limit=max)"#,
+        ),
+        // A later step reads the time as a number.
+        (
+            "kind=ship | bucket(span=1h) | groupBy([_bucket, host], limit=max) | sort(_bucket, limit=max)",
+            DROPPED,
+            "write t := @timestamp - (@timestamp % 3600000) in its place and use t for _bucket.",
+            "kind=ship | t := @timestamp - (@timestamp % 3600000) | groupBy([t, host], limit=max) | sort(t, limit=max)",
+        ),
+        (
+            "kind=ship | bucket(span=1d, as=day) | groupBy([day, host], limit=max) | sort(day, limit=max)",
+            DROPPED,
+            "write day := @timestamp - (@timestamp % 86400000) | groupBy([day, host], limit=max) in place of both steps.",
+            "kind=ship | day := @timestamp - (@timestamp % 86400000) | groupBy([day, host], limit=max) | sort(day, limit=max)",
+        ),
+        (
+            "kind=ship | bucket(span=1d, timezone=\"Europe/Oslo\") | groupBy([_bucket, host], limit=max)",
+            DROPPED,
+            r#"write day := formatTime("%F", field=@timestamp, timezone="Europe/Oslo") | groupBy([day, host], limit=max) in place of both steps."#,
+            r#"kind=ship | day := formatTime("%F", field=@timestamp, timezone="Europe/Oslo") | groupBy([day, host], limit=max)"#,
+        ),
+        (
+            "kind=ship | bucket(span=1h) | groupBy([_bucket, host], function=sum(_count), limit=max)",
+            DROPPED,
+            "in its place and use hour for _bucket. In the next step, use function=count().",
+            r#"kind=ship | hour := formatTime("%F %H:00", field=@timestamp) | groupBy([hour, host], function=count(), limit=max)"#,
+        ),
+        // The usual name is a field of the events.
+        (
+            "kind=ship hour=9 | bucket(span=1h) | groupBy([_bucket, host], limit=max)",
+            DROPPED,
+            r#"write t := formatTime("%F %H:00", field=@timestamp) | groupBy([t, host], limit=max) in place of both steps."#,
+            r#"kind=ship hour=9 | t := formatTime("%F %H:00", field=@timestamp) | groupBy([t, host], limit=max)"#,
+        ),
+        // A step that does not group reads the result of bucket().
+        (
+            "kind=ship | bucket(span=1h, as=hour) | sort(hour, limit=max)",
+            DROPPED,
+            "bucket() writes the time to _bucket, so write _bucket.",
+            "kind=ship | bucket(span=1h) | sort(_bucket, limit=max)",
+        ),
+    ]);
+}
+
+#[test]
+fn a_group_key_of_a_later_step_is_a_key_of_the_earlier_one() {
+    follows(&[
+        (
+            "kind=ship | groupBy(user, limit=max) | groupBy([user, host], limit=max)",
+            DROPPED,
+            "To keep host, write field=[user, host] in groupBy(). A further key changes the groups.",
+            "kind=ship | groupBy(field=[user, host], limit=max) | groupBy([user, host], limit=max)",
+        ),
+        // Without a fixed span there is no width to name, and another field is a real series.
+        (
+            "kind=ship | bucket(field=@timestamp) | groupBy([_bucket, host], limit=max)",
+            DROPPED,
+            "To keep host, write field=[host] and limit=500 in bucket().",
+            "kind=ship | bucket(field=[host], limit=500) | groupBy([_bucket, host], limit=max)",
+        ),
+        (
+            "kind=ship | bucket(field=user, span=1h) | groupBy([_bucket, host], limit=max)",
+            DROPPED,
+            "To keep host, write field=[user, host] and limit=500 in bucket().",
+            "kind=ship | bucket(field=[user, host], limit=500, span=1h) | groupBy([_bucket, host], limit=max)",
+        ),
+        (
+            "kind=ship | bucket(field=user, span=1h, limit=50) | groupBy([_bucket, host], limit=max)",
+            DROPPED,
+            "To keep host, write field=[user, host] in bucket().",
+            "kind=ship | bucket(field=[user, host], span=1h, limit=50) | groupBy([_bucket, host], limit=max)",
+        ),
+        (
+            "kind=ship | top(user) | groupBy(host, limit=max)",
+            DROPPED,
+            "To keep host, write field=[user, host] in top().",
+            "kind=ship | top(field=[user, host]) | groupBy(host, limit=max)",
+        ),
+        (
+            "kind=ship | timeChart(span=1h) | groupBy(host, limit=max)",
+            DROPPED,
+            "To keep host, use bucket() with field=[host] and limit=500 in place of timeChart().",
+            "kind=ship | bucket(span=1h, field=[host], limit=500) | groupBy(host, limit=max)",
+        ),
+        // The later step adds up partial sums.
+        (
+            "kind=ship | groupBy(user, limit=max) | [sum(size), max(age), collect(host)]",
+            DROPPED,
+            "To keep age, host and size, write function=[count(), max(age, as=age), sum(size, as=size), collect(host)] in groupBy().",
+            "kind=ship | groupBy(user, function=[count(), max(age, as=age), sum(size, as=size), collect(host)], limit=max) | [sum(size), max(age), collect(host)]",
+        ),
+    ]);
+    // The number of each host needs its own form.
+    for advice in [
+        "To keep host, write field=[user, host] in groupBy().",
+        "To keep size, write function=[count(), sum(size, as=size)] in groupBy().",
     ] {
         advises(
-            query,
+            "kind=ship | groupBy(user, limit=max) | groupBy(host, function=sum(size), limit=max)",
             DROPPED,
-            "To keep host, write function=[count(), collect(host)] in bucket().",
+            advice,
+        );
+    }
+}
+
+#[test]
+fn a_result_name_goes_where_the_platform_reads_it() {
+    follows(&[
+        (
+            "kind=ship | groupBy(user, function=count(), as=starts, limit=max) | starts > 5",
+            DROPPED,
+            "To name the result, write function=count(as=starts) in groupBy().",
+            "kind=ship | groupBy(user, function=count(as=starts), limit=max) | starts > 5",
+        ),
+        (
+            "kind=ship | groupBy(user, as=starts, limit=max) | starts > 5",
+            DROPPED,
+            "To name the result, write function=count(as=starts) in groupBy().",
+            "kind=ship | groupBy(user, function=count(as=starts), limit=max) | starts > 5",
+        ),
+        (
+            "kind=ship | groupBy(user, function=sum(paid, as=p), function=sum(due, as=d), limit=max) | d > 5",
+            DROPPED,
+            "Put the functions in one list: write function=[sum(paid, as=p), sum(due, as=d)] in groupBy().",
+            "kind=ship | groupBy(user, function=[sum(paid, as=p), sum(due, as=d)], limit=max) | d > 5",
+        ),
+        (
+            "kind=ship | groupBy(user, function=[count(), selectLast([program.name], as=program)], limit=max) | program=ssh",
+            DROPPED,
+            "selectLast() keeps the name program.name, so write program.name.",
+            "kind=ship | groupBy(user, function=[count(), selectLast([program.name])], limit=max) | program.name=ssh",
+        ),
+    ]);
+    // Which result the name belongs to is open, or the step gives its result no name.
+    for (query, message) in [
+        (
+            "kind=ship | groupBy(user, function=[count(), sum(size)], as=total, limit=max) | total > 5",
+            "'total' is not among the known projected/aggregate outputs. Available fields are _count, _sum, user.",
+        ),
+        (
+            "kind=ship | groupBy(user, function=selectLast([name, path], as=program), limit=max) | program=ssh",
+            "'program' is not among the known projected/aggregate outputs. Available fields are name, path, user.",
+        ),
+        (
+            "kind=ship | stats(count(), as=total) | total > 5",
+            "'total' is not among the known projected/aggregate outputs. Available fields are _count.",
+        ),
+    ] {
+        let found = check(query).diagnostics;
+        assert!(
+            (found.iter()).any(|found| found.code == DROPPED && found.message == message),
+            "{query}: {found:?}"
         );
     }
 }

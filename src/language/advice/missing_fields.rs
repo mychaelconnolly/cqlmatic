@@ -203,15 +203,32 @@ impl MissingRead<'_> {
         }
     }
 
-    /// The `bucket(field=@timestamp)` that should only have rounded the time for this step.
+    /// The `bucket()` that should only have rounded the time for this step.
     pub fn rounding_bucket(&self, missing: &str) -> Option<Range<usize>> {
         let step = &self.passed[left_out(self.passed, missing)?];
         let call = step.call.as_ref()?;
+        let mut times = (self.reads.iter()).filter(|name| is_bucket_time(call, name));
+        let rounds = if catalog::resolve(call)?.arguments.contains_key("field") {
+            by_event_time(call) && times.next().is_some()
+        } else {
+            times.any(|name| self.groups_by(name))
+        };
         (is_named(step, "bucket")
-            && by_event_time(call)
-            && rounded_event_time(call).is_some()
+            && rounds
+            && bucket_millis(call).is_some()
             && !self.filters_earlier(missing, call))
         .then(|| step.range.clone())
+    }
+
+    /// Whether this step has the field among its group keys.
+    fn groups_by(&self, name: &str) -> bool {
+        self.call
+            .and_then(catalog::resolve)
+            .is_some_and(|resolved| {
+                matches!(resolved.function.name, "groupBy" | "bucket" | "top")
+                    && (resolved.arguments.get("field"))
+                        .is_some_and(|keys| catalog::fields(keys).contains(name))
+            })
     }
 
     /// How to use the field although the step at `at` left it out.
@@ -221,32 +238,21 @@ impl MissingRead<'_> {
         let shown = self.shown(at)?;
         let name = field(missing);
         let moves = self.filters_earlier(missing, call);
-        let one_row =
-            validate::single_aggregate(&Value::Call(call.clone())) && selector(call).is_none();
+        let rounds = self.rounding_bucket(missing).is_some();
+        if !rounds && let Some(text) = misplaced_name(call, missing, &shown) {
+            return Some(text);
+        }
+        let one_row = single(call) && selector(call).is_none();
         if let Some(text) = self.input_of_result(at, missing, moves) {
             return Some(text);
         }
-        let single = |call: &Call| validate::single_aggregate(&Value::Call(call.clone()));
-        let pair = if !moves && one_row && self.call.is_some_and(single) {
-            Some((call, self.call?))
-        } else if one_row
-            && let Some(earlier) = at
-                .checked_sub(1)
-                .and_then(|at| self.passed[at].call.as_ref())
-            && single(earlier)
+        if one_row
+            && let Some(text) =
+                (self.one_step(at, moves)).or_else(|| self.without_row(&shown).filter(|_| !moves))
         {
-            Some((earlier, call))
-        } else {
-            None
-        };
-        if let Some((first, second)) = pair {
-            let list = [functions(first), functions(second)].concat();
-            return Some(format!(
-                "An aggregate passes on only its result. Put both in one step: write {}.",
-                render_within(&Value::Array(list))?
-            ));
+            return Some(text);
         }
-        let together: Vec<&str> = (self.missing.iter().copied())
+        let mut together: Vec<&str> = (self.missing.iter().copied())
             .filter(|other| {
                 *other == missing
                     || left_out(self.passed, other) == Some(at)
@@ -255,9 +261,14 @@ impl MissingRead<'_> {
                                 && self.aggregate_output(other).is_none())
             })
             .collect();
-        if self.rounding_bucket(missing).is_some() {
+        if rounds {
             return self.rounded_time(at, call, &together);
         }
+        together.retain(|other| {
+            *other == missing
+                || misplaced_name(call, other, &shown).is_none()
+                    && self.groups_by(other) == self.groups_by(missing)
+        });
         if moves && one_row {
             return Some(format!("Put the filter on {name} before {shown}."));
         }
@@ -275,6 +286,53 @@ impl MissingRead<'_> {
             message.push_str(&format!(" To keep {name} in the result, {form}.{note}"));
         }
         Some(message)
+    }
+
+    /// Steps that each return one row, as one list of functions.
+    fn one_step(&self, at: usize, moves: bool) -> Option<String> {
+        let gives_missing = |at: &usize| {
+            (self.passed[*at].call.as_ref()).is_some_and(|call| {
+                let outputs = catalog::aggregate_value_outputs(&Value::Call(call.clone()));
+                single(call)
+                    && outputs.is_some_and(|(outputs, _)| {
+                        self.missing.iter().any(|name| outputs.contains(*name))
+                    })
+            })
+        };
+        let (from, reader) = match (0..at).rev().take_while(gives_missing).last() {
+            Some(from) => (from, None),
+            None => (at, Some(self.call.filter(|_| !moves)?)),
+        };
+        let steps = self.passed[from..].iter().filter(|step| step.closes);
+        let mut list: Vec<String> = vec![];
+        for call in steps.map(|step| step.call.as_ref()).chain(reader.map(Some)) {
+            for function in functions(call.filter(|call| single(call))?) {
+                let form = conditional_count(&function).unwrap_or_else(|| render(&function));
+                if !list.contains(&form) {
+                    list.push(form);
+                }
+            }
+        }
+        let all = if list.len() > 2 { "all" } else { "both" };
+        let form = format!("[{}]", list.join(", "));
+        (list.len() > 1 && form.len() <= MAX_FORM && super::ready(&form)).then(|| {
+            format!("An aggregate passes on only its result. Put {all} in one step: write {form}.")
+        })
+    }
+
+    /// This step groups, and reads nothing of the one row that it gets.
+    fn without_row(&self, shown: &str) -> Option<String> {
+        let reader = catalog::function(&self.call?.name)?;
+        let unread = (self.reads.iter()).all(|name| self.missing.contains(&name.as_str()));
+        let start = format!("{shown} returns only its result. Leave it out");
+        match reader.name {
+            "groupBy" | "bucket" | "timeChart" if unread => Some(format!(
+                "{start}, or put it in function= of {}().",
+                reader.name
+            )),
+            "top" if unread => Some(format!("{start}.")),
+            _ => None,
+        }
     }
 
     /// The step reads `size` after `sum(size)`, whose result has another name.
@@ -358,6 +416,23 @@ impl MissingRead<'_> {
         let args = &resolved.arguments;
         let shown = self.shown(at)?;
         let name = resolved.function.name;
+        // collect() writes one text, which is no key for a second grouping.
+        let keys = names.iter().all(|name| self.groups_by(name));
+        if keys && matches!(name, "groupBy" | "bucket" | "top" | "timeChart") {
+            let none = Value::Array(vec![]);
+            let old = (args.get("field").copied()).filter(|_| !by_event_time(call));
+            let mut list = format!("field={}", extended(old.unwrap_or(&none), names)?);
+            let chart = name == "timeChart";
+            if chart || name == "bucket" && !args.contains_key("limit") {
+                list += " and limit=500";
+            }
+            let form = if chart {
+                format!("use bucket() with {list} in place of {shown}")
+            } else {
+                format!("write {list} in {shown}")
+            };
+            return Some((form, " A further key changes the groups."));
+        }
         if let Some(argument) = list_argument(name) {
             let list = extended(args.get(argument)?, names)?;
             let argument = if argument == "include" {
@@ -380,12 +455,18 @@ impl MissingRead<'_> {
                 "",
             ));
         }
-        let mut collected: Vec<_> = (names.iter().copied())
+        let (totals, others): (Vec<_>, Vec<_>) = (names.iter().copied())
             .filter(|name| *name != "@timestamp")
-            .map(element)
+            .map(|name| (name, self.partial_result(name)))
+            .partition(|(_, partial)| partial.is_some());
+        let mut collected: Vec<_> = (others.iter())
+            .map(|(name, _)| element(name))
             .collect::<Option<_>>()?;
         let time = names.contains(&"@timestamp");
-        let mut added = vec![];
+        let mut added: Vec<_> = totals
+            .into_iter()
+            .filter_map(|(_, partial)| partial)
+            .collect();
         match collected.as_mut_slice() {
             [] => {}
             [only] => added.push(format!("collect({})", only.render())),
@@ -443,41 +524,103 @@ impl MissingRead<'_> {
         }
     }
 
-    /// `bucket(field=@timestamp)` followed by a step that wants the events with a rounded time.
+    /// This step adds up `size`, so the earlier one passes on partial sums. A list of the
+    /// numbers in one text has no sum.
+    fn partial_result(&self, name: &str) -> Option<String> {
+        functions(self.call?).iter().find_map(|function| {
+            let Value::Call(call) = function else {
+                return None;
+            };
+            let resolved = catalog::resolve(call)?;
+            let function = resolved.function.name;
+            let input = catalog::static_field_name(resolved.arguments.get("field")?);
+            let name = field(name);
+            (matches!(function, "sum" | "min" | "max") && input.map(field).as_ref() == Some(&name))
+                .then(|| format!("{function}({name}, as={name})"))
+        })
+    }
+
+    /// `bucket()` followed by a step that wants the events with a rounded time.
     fn rounded_time(&self, at: usize, call: &Call, missing: &[&str]) -> Option<String> {
-        let (name, assignment) = rounded_event_time(call)?;
-        let names: Vec<_> = missing.iter().map(|name| field(name)).collect();
-        let start = "bucket() is an aggregate and drops the other fields.";
+        let own = output_name(call);
+        let rest = self.query.get(self.range.end..)?;
+        let mut times: Vec<_> = (self.reads.iter().map(String::as_str))
+            .filter(|name| is_bucket_time(call, name))
+            .collect();
+        let later = (times.iter().chain(&["_bucket"])).any(|name| whole(rest, name).count() > 0);
+        let (name, assignment) = self.rounded_event_time(call, own, later)?;
+        let names: Vec<_> = (missing.iter().copied())
+            .filter(|name| !is_bucket_time(call, name))
+            .map(field)
+            .collect();
+        let mut start = "bucket() is an aggregate and drops the other fields. ".to_owned();
+        start += &match names.as_slice() {
+            [] => "Write".into(),
+            names => format!("To keep {}, write", listed(names)),
+        };
         let step = &self.passed[at];
         let outputs = catalog::aggregate_value_outputs(&Value::Call(call.clone()))?.0;
         let reads_result = (self.reads.iter()).any(|read| {
-            outputs.contains(read) && !matches!(read.as_str(), "_bucket" | "@timestamp")
+            outputs.contains(read) && read != "@timestamp" && !is_bucket_time(call, read)
         });
         let between = self.query.get(step.range.end..self.range.start)?;
         let reader = self.query.get(self.range.clone())?.trim();
-        let rest = self.query.get(self.range.end..)?;
         if !reads_result
             && between.trim() == "|"
-            && reader.matches("_bucket").count() == 1
-            && !rest.contains("_bucket")
-            && !self.query.contains(&format!("{name} :="))
             && reader.len() <= MAX_FORM
+            && let [time] = times[..]
+            && (!later || time == name)
+            && let mut places = whole(reader, time)
+            && let (Some(place), None) = (places.next(), places.next())
         {
-            let reader = reader.replace("_bucket", name);
+            let (before, after) = (&reader[..place], &reader[place + time.len()..]);
             return Some(format!(
-                "{start} To keep {}, write {assignment} | {reader} in place of both steps.",
-                listed(&names)
+                "{start} {assignment} | {before}{name}{after} in place of both steps."
             ));
         }
-        let functions = functions_value(call)
-            .filter(|_| reads_result)
-            .and_then(render_within)
-            .map(|functions| format!(" In the next step, use function={functions}."))
-            .unwrap_or_default();
-        Some(format!(
-            "{start} To keep {}, write {assignment} in its place and use {name} for _bucket.{functions}",
-            listed(&names)
-        ))
+        let mut message = format!("{start} {assignment} in its place");
+        times.retain(|time| *time != name);
+        if let Some(time) = times.first() {
+            message += &format!(" and use {} for {}", field(&name), field(time));
+        }
+        message.push('.');
+        if reads_result {
+            let functions =
+                functions_value(call).map_or_else(|| Some("count()".into()), render_within)?;
+            message += &format!(" In the next step, use function={functions}.");
+        }
+        Some(message)
+    }
+
+    /// A name for the rounded time and the step that writes it. A time that a later step reads
+    /// stays a number.
+    fn rounded_event_time(
+        &self,
+        bucket: &Call,
+        own: Option<&str>,
+        number: bool,
+    ) -> Option<(String, String)> {
+        let millis = bucket_millis(bucket)?;
+        let zone = (catalog::resolve(bucket)?.arguments.get("timezone").copied())
+            .map(|zone| format!(", timezone={}", zone.render()));
+        let (usual, format) = match millis {
+            3_600_000 if !number => ("hour", Some("%F %H:00")),
+            86_400_000 if !number || zone.is_some() => ("day", Some("%F")),
+            _ => ("t", None),
+        };
+        let name = match own {
+            Some(own) => own,
+            None => ([usual, "t", "rounded_time"].into_iter())
+                .find(|name| whole(self.query, name).count() == 0)?,
+        };
+        let time = match format {
+            Some(format) => format!(
+                r#"formatTime("{format}", field=@timestamp{})"#,
+                zone.unwrap_or_default()
+            ),
+            None => format!("@timestamp - (@timestamp % {millis})"),
+        };
+        Some((name.into(), format!("{} := {time}", field(name))))
     }
 
     /// The function of the step at `at`, with its arguments where another step has the same one.
@@ -509,18 +652,117 @@ fn left_out(passed: &[Rc<Passed>], name: &str) -> Option<usize> {
     })
 }
 
-/// A time that `bucket(field=@timestamp)` was meant to round, as an assignment with its field.
-pub(in crate::language) fn rounded_event_time(call: &Call) -> Option<(&'static str, String)> {
-    let resolved = catalog::resolve(call)?;
-    let span = resolved.arguments.get("span")?.text()?;
-    let millis = super::super::plan::duration_millis(span).filter(|millis| *millis > 0)?;
-    Some(if millis == 3_600_000 {
-        (
-            "hour",
-            r#"hour := formatTime("%F %H:00", field=@timestamp)"#.into(),
-        )
-    } else {
-        ("t", format!("t := @timestamp - (@timestamp % {millis})"))
+/// The fixed width of a `bucket()`.
+fn bucket_millis(call: &Call) -> Option<u64> {
+    (call.args.iter())
+        .filter(|arg| arg.name.as_deref().is_none_or(|name| name == "span"))
+        .find_map(|arg| super::super::plan::duration_millis(arg.value.text()?))
+        .filter(|millis| *millis > 0)
+}
+
+/// Whether a name stands for the time that a `bucket()` writes to `_bucket`.
+fn is_bucket_time(call: &Call, name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with("bucket") || output_name(call) == Some(name)
+}
+
+/// The name that the call itself has in `as`.
+fn output_name(call: &Call) -> Option<&str> {
+    (call.args.iter())
+        .find(|arg| arg.name.as_deref() == Some("as"))
+        .and_then(|arg| catalog::static_field_name(&arg.value))
+}
+
+/// The step gives a result this name, but in a place where the platform does not read it. The
+/// text is empty where no form is certain.
+fn misplaced_name(call: &Call, missing: &str, shown: &str) -> Option<String> {
+    let spec = catalog::function(&call.name)?;
+    if spec.name == "bucket" && is_bucket_time(call, missing) {
+        return Some("bucket() writes the time to _bucket, so write _bucket.".into());
+    }
+    let named = |call: &Call| output_name(call) == Some(missing);
+    let takes_name = |call: &Call| {
+        catalog::function(&call.name).is_some_and(|spec| spec.argument_kind("as").is_some())
+    };
+    let lists: Vec<_> = (call.args.iter())
+        .filter(|arg| arg.name.as_deref() == Some("function"))
+        .map(|arg| arg.value.items())
+        .collect();
+    let functions = lists.concat();
+    if named(call) && spec.argument_kind("as").is_none() {
+        let mut function = match functions.as_slice() {
+            _ if !matches!(spec.name, "groupBy" | "timeChart") => return Some(String::new()),
+            [] => Call::new("count", vec![]),
+            [Value::Call(function)] => function.clone(),
+            _ => return Some(String::new()),
+        };
+        if output_name(&function).is_some() || !takes_name(&function) {
+            return Some(String::new());
+        }
+        function.args.push(Arg {
+            name: Some("as".into()),
+            value: element(missing)?,
+        });
+        let form = render_within(&Value::Call(function))?;
+        return Some(format!(
+            "To name the result, write function={form} in {shown}."
+        ));
+    }
+    let function = functions.iter().find_map(|function| match function {
+        Value::Call(function) if named(function) => Some(function),
+        _ => None,
+    })?;
+    if lists.len() > 1 {
+        let form = render_within(&Value::Array(functions.clone()))?;
+        return Some(format!(
+            "Put the functions in one list: write function={form} in {shown}."
+        ));
+    }
+    if takes_name(function) {
+        return None;
+    }
+    let (_, argument) = selector(function)?;
+    let kept = catalog::fields(catalog::resolve(function)?.arguments.get(argument)?);
+    let mut kept = kept.iter().map(|name| field(name));
+    Some(match (kept.next(), kept.next()) {
+        (Some(only), None) => {
+            format!(
+                "{}() keeps the name {only}, so write {only}.",
+                function.name
+            )
+        }
+        _ => String::new(),
+    })
+}
+
+fn single(call: &Call) -> bool {
+    validate::single_aggregate(&Value::Call(call.clone()))
+}
+
+/// `count(status=500, as=n)` counts the matching events as `{status=500 | count(as=n)}`.
+fn conditional_count(function: &Value) -> Option<String> {
+    let Value::Call(call) = function else {
+        return None;
+    };
+    let spec = catalog::function(&call.name).filter(|spec| spec.name == "count")?;
+    let mut call = call.clone();
+    // The whole call is shown, so its `as` stays.
+    (call.start, call.end) = (0, 0);
+    plain_output_name(&mut call);
+    let at = call.args.iter().position(|arg| match arg.name.as_deref() {
+        None | Some("field") => matches!(arg.value, Value::Binary { .. }),
+        Some(name) => spec.argument_kind(name).is_none(),
+    })?;
+    if let Value::Word(text) = &call.args[at].value {
+        call.args[at].value = Value::String(text.clone());
+    }
+    super::conditional_aggregate_form("", &call, &call.args[at], true, None)
+}
+
+/// The places where a text has the name as a whole.
+fn whole<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let part = |c: char| c.is_alphanumeric() || "_.@#".contains(c);
+    text.match_indices(name).filter_map(move |(at, _)| {
+        (!text[..at].ends_with(part) && !text[at + name.len()..].starts_with(part)).then_some(at)
     })
 }
 
@@ -640,20 +882,20 @@ fn render(value: &Value) -> String {
         item => std::slice::from_mut(item),
     } {
         if let Value::Call(call) = item {
-            for arg in call
-                .args
-                .iter_mut()
-                .filter(|arg| arg.name.as_deref() == Some("as"))
-            {
-                if let Value::String(name) = &arg.value
-                    && let Some(plain) = element(name)
-                {
-                    arg.value = plain;
-                }
-            }
+            plain_output_name(call);
         }
     }
     value.render()
+}
+
+fn plain_output_name(call: &mut Call) {
+    for arg in (call.args.iter_mut()).filter(|arg| arg.name.as_deref() == Some("as")) {
+        if let Value::String(name) = &arg.value
+            && let Some(plain) = element(name)
+        {
+            arg.value = plain;
+        }
+    }
 }
 
 fn render_within(value: &Value) -> Option<String> {

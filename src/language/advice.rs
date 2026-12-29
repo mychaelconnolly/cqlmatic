@@ -3919,6 +3919,21 @@ pub(super) fn conditional_aggregate(
     nested: bool,
     assigned: Option<&str>,
 ) -> Option<String> {
+    let cql = conditional_aggregate_form(query, call, condition, nested, assigned)?;
+    Some(if assigned.is_some() {
+        format!("To count matching events, replace the assignment with {cql}.")
+    } else {
+        format!("To count matching events, write {cql}.")
+    })
+}
+
+fn conditional_aggregate_form(
+    query: &str,
+    call: &Call,
+    condition: &Arg,
+    nested: bool,
+    assigned: Option<&str>,
+) -> Option<String> {
     let mut aggregate = call.clone();
     remove_implicit_alias(query, &mut aggregate);
     if assigned.is_some()
@@ -4000,13 +4015,7 @@ pub(super) fn conditional_aggregate(
     } else {
         (pipeline.clone(), pipeline)
     };
-    passes(&check).then(|| {
-        if assigned.is_some() {
-            format!("To count matching events, replace the assignment with {cql}.")
-        } else {
-            format!("To count matching events, write {cql}.")
-        }
-    })
+    passes(&check).then_some(cql)
 }
 
 pub(super) fn comparison_operator(op: &str) -> bool {

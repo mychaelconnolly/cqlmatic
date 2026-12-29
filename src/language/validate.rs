@@ -1786,6 +1786,8 @@ impl Checker<'_> {
                             "{shown}{MISSING_OUTPUT}.{} {advice}",
                             available_fields(available),
                         )
+                        .trim_end()
+                        .to_owned()
                     }
                 }
             };
