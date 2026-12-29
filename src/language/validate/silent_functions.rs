@@ -570,6 +570,12 @@ impl Outputs {
                 unknown_writes: self.unknown_writes + 1,
                 ..Self::default()
             };
+            if args
+                .get("rawstring")
+                .is_some_and(|value| self.gives_pipe(value))
+            {
+                self.pipes.insert("@rawstring".into());
+            }
             self.raw_json = args.get("rawstring").and_then(|value| {
                 value
                     .items()
@@ -630,6 +636,16 @@ impl Outputs {
                         let kept = passed_on(call);
                         self.facts.retain(|name, _| kept.contains(name));
                     }
+                }
+                if spec.name == "top"
+                    && text("rest").is_some_and(|rest| rest.contains('|'))
+                    && let Some(fields) = args
+                        .get("field")
+                        .and_then(|v| catalog::static_field_list(v))
+                    && let [name] = fields.as_slice()
+                    && !catalog::top_value_fields(args).contains(*name)
+                {
+                    self.pipes.insert((*name).into());
                 }
                 // Group keys keep their text. Each function inside writes its own.
                 for inner in aggregates(call) {
@@ -963,20 +979,33 @@ fn literal_kv_keys(value: &Value) -> Option<BTreeSet<String>> {
     Some(keys)
 }
 
-fn unpadded_decimal(text: &str) -> Option<String> {
+fn computed_number_text(number: f64) -> String {
+    let magnitude = number.abs();
+    if number.fract() == 0.0 && magnitude < (1_u64 << 63) as f64 {
+        return (number as i64).to_string();
+    }
+    if (0.001..10_000_000.0).contains(&magnitude) {
+        return number.to_string();
+    }
+    let scientific = format!("{number:E}");
+    if scientific.contains('.') {
+        scientific
+    } else {
+        format!("{number:.1E}")
+    }
+}
+
+fn different_number_text(text: &str, ignore_case: bool) -> Option<String> {
+    // Leave high-precision literals alone rather than assume they are rounded to f64.
+    if text.bytes().filter(u8::is_ascii_digit).count() > 15 {
+        return None;
+    }
     let number = text
         .parse::<f64>()
         .ok()
         .filter(|number| number.is_finite())?;
-    // At larger magnitudes or very small fractions the representation may use
-    // an exponent. Leave those and high-precision literals alone.
-    if text.bytes().filter(u8::is_ascii_digit).count() > 15
-        || number != 0.0 && !(0.001..1e15).contains(&number.abs())
-    {
-        return None;
-    }
-    let plain = number.to_string();
-    (plain != text && plain.bytes().filter(u8::is_ascii_digit).count() <= 15).then_some(plain)
+    let written = computed_number_text(number);
+    (written != text && !(ignore_case && written.eq_ignore_ascii_case(text))).then_some(written)
 }
 
 fn json_fact(value: &serde_json::Value) -> Option<Output> {
@@ -1021,6 +1050,15 @@ fn call_fact(resolved: &catalog::ResolvedCall<'_>) -> Option<Output> {
         "unit:convert" if args.get("keepUnit").and_then(|v| v.boolean()) == Some(true) => {
             Output::Text(name)
         }
+        "unit:convert"
+            if args
+                .get("keepUnit")
+                .is_none_or(|v| v.boolean() == Some(false)) =>
+        {
+            Output::Number {
+                epoch_seconds: false,
+            }
+        }
         "subnet" => Output::Subnet,
         "text:positionOf" => Output::Position,
         "text:editDistance" => Output::Distance(long_literal(args.get("maxDistance")?)?),
@@ -1058,7 +1096,7 @@ fn nonnumeric_time_format(mut format: &str) -> bool {
 }
 
 fn format_output(mut format: &str) -> Option<Output> {
-    if format_field_count(format).is_err() {
+    if parse_format_fields(format).is_err() {
         return None;
     }
     let mut literals = String::new();
@@ -1138,11 +1176,20 @@ impl Checker<'_> {
                 .iter()
                 .filter_map(Value::string_value)
                 .collect::<Vec<_>>();
-            if let Some((text, plain)) = texts.iter().find_map(|text| {
-                let plain = unpadded_decimal(text)?;
-                (!texts.contains(&plain)).then_some((text, plain))
+            let ignore_case = value("ignoreCase").and_then(Value::boolean) == Some(true);
+            if let Some((text, written)) = texts.iter().find_map(|text| {
+                let written = different_number_text(text, ignore_case)?;
+                (!texts.iter().any(|candidate| {
+                    candidate == &written || ignore_case && written.eq_ignore_ascii_case(candidate)
+                }))
+                .then_some((text, written))
             }) {
-                self.emit("CQL_TEXT_NEVER_WRITTEN", format!("Computed numbers are written without trailing zeros, so {} cannot match {text} in values=. Write {plain} in values=.", field(name)), Some(call), true);
+                let replacement = if written.contains('E') {
+                    quote(&written)
+                } else {
+                    written.clone()
+                };
+                self.emit("CQL_TEXT_NEVER_WRITTEN", format!("Computed numbers use {written}, so {} cannot match {text} in values=. Write {replacement} in values=.", field(name)), Some(call), true);
             }
         }
         if spec.name == "in"
@@ -1672,7 +1719,7 @@ impl Checker<'_> {
         if !matches!(op, "=" | "!=") || !self.number_field(input) {
             return false;
         }
-        let Some(plain) = unpadded_decimal(text) else {
+        let Some(written) = different_number_text(text, false) else {
             return false;
         };
         let name = field(input);
@@ -1681,7 +1728,30 @@ impl Checker<'_> {
         } else {
             "keeps every row"
         };
-        self.emit("CQL_TEXT_NEVER_WRITTEN", format!("Computed numbers are written without trailing zeros, so {name}{op}{text} {effect}. Write {name}{op}{plain}."), None, true);
+        let replacement = if written.contains('E') {
+            let operand = if name == input {
+                name.clone()
+            } else {
+                format!("getField({})", quote(input))
+            };
+            let test_op = if op == "=" { "==" } else { "!=" };
+            let number = if text.contains(['e', 'E']) {
+                &written
+            } else {
+                text
+            };
+            format!("test({operand} {test_op} {number})")
+        } else {
+            format!("{name}{op}{written}")
+        };
+        self.emit(
+            "CQL_TEXT_NEVER_WRITTEN",
+            format!(
+                "Computed numbers use {written}, so {name}{op}{text} {effect}. Write {replacement}."
+            ),
+            None,
+            true,
+        );
         true
     }
 
@@ -1922,6 +1992,45 @@ impl<'a> UnusedOutput<'a> {
             } else {
                 checker.info(code, message, Some(call));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::computed_number_text;
+
+    #[test]
+    fn computed_numbers_have_one_text() {
+        for (number, text) in [
+            (0.0, "0"),
+            (-0.0, "0"),
+            (100.0, "100"),
+            (-100.0, "-100"),
+            (20_000_000.0, "20000000"),
+            (1e18, "1000000000000000000"),
+            (9_223_372_036_854_774_784.0, "9223372036854774784"),
+            (9_223_372_036_854_775_808.0, "9.223372036854776E18"),
+            (0.30000000000000004, "0.30000000000000004"),
+            (0.001, "0.001"),
+            (-0.001, "-0.001"),
+            (0.00123, "0.00123"),
+            (9_999_999.5, "9999999.5"),
+            (9_999_999.999_99, "9999999.99999"),
+            (10_000_000.0, "10000000"),
+            (10_000_000.5, "1.00000005E7"),
+            (123_456_789.125, "1.23456789125E8"),
+            (-20_000_001.5, "-2.00000015E7"),
+            (0.00099999999, "9.9999999E-4"),
+            (0.0009999, "9.999E-4"),
+            (-0.0005, "-5.0E-4"),
+            (1e19, "1.0E19"),
+            (1e21, "1.0E21"),
+            (1.5e300, "1.5E300"),
+            (1.0 / 3_000_000.0, "3.3333333333333335E-7"),
+            (99_999_999_999_999.5, "9.99999999999995E13"),
+        ] {
+            assert_eq!(computed_number_text(number), text);
         }
     }
 }

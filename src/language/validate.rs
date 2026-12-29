@@ -4446,7 +4446,7 @@ impl Checker<'_> {
                         && let Some(intent) = self.quoted_intent(Some(field), pattern)
                     {
                         let form = intent.term(Some(field), op == "!=", false);
-                        self.emit("CQL_PATTERN_AS_TEXT", quoted_patterns::message(Some(&form), false), Some(call), true);
+                        self.quoted_pattern(Some(&form), intent.mixed_pipe_parts(), call);
                         reported_pattern = true;
                     } else if pattern.contains('*') {
                         self.info(
@@ -7490,6 +7490,7 @@ impl Checker<'_> {
             && let Some(values) = args.get("values")
         {
             let mut pattern = false;
+            let mut mixed_pipe = false;
             let mut piped = true;
             let ignore_case = args.get("ignoreCase").and_then(|v| v.boolean()) == Some(true);
             let terms = values
@@ -7499,16 +7500,20 @@ impl Checker<'_> {
                     if let Value::String(text) = value
                         && let Some(intent) = self.quoted_intent(Some(name), text)
                     {
-                        pattern = true;
-                        piped &= quoted_patterns::holds_pipe(Some(name), text);
-                        Some(intent.term(Some(name), negative, ignore_case))
-                    } else if ignore_case {
-                        None
-                    } else {
-                        let text = value.string_value()?;
-                        let op = if negative { "!=" } else { "=" };
-                        Some(format!("{}{op}{}", field(name), quote(&text)))
+                        if intent.mixed_pipe_parts() {
+                            mixed_pipe = true;
+                        } else {
+                            pattern = true;
+                            piped &= quoted_patterns::holds_pipe(Some(name), text);
+                            return Some(intent.term(Some(name), negative, ignore_case));
+                        }
                     }
+                    if ignore_case {
+                        return None;
+                    }
+                    let text = value.string_value()?;
+                    let op = if negative { "!=" } else { "=" };
+                    Some(format!("{}{op}{}", field(name), quote(&text)))
                 })
                 .collect::<Vec<_>>();
             if pattern {
@@ -7517,6 +7522,8 @@ impl Checker<'_> {
                     .collect::<Option<Vec<_>>>()
                     .map(|terms| terms.join(if negative { " " } else { " or " }));
                 self.quoted_pattern(form.as_deref(), piped, call);
+            } else if mixed_pipe {
+                self.quoted_pattern(None, true, call);
             }
         }
         if function == "wildcard"
@@ -7537,7 +7544,7 @@ impl Checker<'_> {
                 // An explicit glob can use a star where a regex has no preceding atom.
                 let ignore_case = args.get("ignoreCase").and_then(|v| v.boolean()) == Some(true);
                 let form = name.map(|name| intent.term(Some(name), negative, ignore_case));
-                let piped = quoted_patterns::holds_pipe(name, pattern);
+                let piped = intent.mixed_pipe_parts() || quoted_patterns::holds_pipe(name, pattern);
                 self.quoted_pattern(form.as_deref(), piped, call);
             }
         }
@@ -7557,7 +7564,7 @@ impl Checker<'_> {
                     _ => ("", ""),
                 };
                 let form = name.map(|name| intent.term_between(ends, Some(name), negative, false));
-                self.quoted_pattern(form.as_deref(), false, call);
+                self.quoted_pattern(form.as_deref(), intent.mixed_pipe_parts(), call);
             } else if let Some((message, blocks)) =
                 quoted_patterns::wildcard_substring(text, name, function)
             {
@@ -7645,8 +7652,8 @@ impl Checker<'_> {
         }
         let format = args.get("format").and_then(|value| value.text());
         let message = match (function, format) {
-            ("format", Some(format)) => match format_field_count(format) {
-                Ok((_, true)) => {
+            ("format", Some(format)) => match parse_format_fields(format) {
+                Ok(fields) if fields.precision_exceeded => {
                     self.emit(
                         "CQL_ARGUMENT_RANGE",
                         "Format precision must be at most 19 for conversions other than %s. Reduce the number after the decimal point.",
@@ -7655,22 +7662,31 @@ impl Checker<'_> {
                     );
                     return;
                 }
-                Ok((count, false)) => {
+                Ok(format) => {
                     let fields = args
                         .get("field")
                         .and_then(|v| catalog::static_field_list(v));
                     if let Some(fields) = fields
-                        && count != fields.len()
+                        && format.count != fields.len()
                     {
                         self.emit(
                             "CQL_ARGUMENT_VALUE",
                             format!(
-                                "Format references {count} fields, but field supplies {}.",
+                                "Format references {} fields, but field supplies {}.",
+                                format.count,
                                 fields.len()
                             ),
                             Some(call),
                             false,
                         );
+                    } else {
+                        for (directive, flags_and_width) in format.whole_floats {
+                            self.info(
+                                "CQL_FORMAT_SCIENTIFIC",
+                                format!("Format conversion %{directive} uses scientific notation for numbers above 1,000,000,000 or below -1,000,000,000. Use %{flags_and_width}d to round and write every digit."),
+                                Some(call),
+                            );
+                        }
                     }
                     return;
                 }
@@ -12395,11 +12411,18 @@ fn timestamp_pattern_replacement(mut format: &str) -> Option<String> {
 
 const FORMAT_CONVERSIONS: &[u8] = b"bBcCdieEfFgGosxX";
 
-fn format_field_count(mut format: &str) -> Result<(usize, bool), String> {
+struct FormatFields<'a> {
+    count: usize,
+    precision_exceeded: bool,
+    whole_floats: Vec<(&'a str, &'a str)>,
+}
+
+fn parse_format_fields(mut format: &str) -> Result<FormatFields<'_>, String> {
     let mut implicit = 0;
     let mut previous = None;
     let mut highest = 0;
     let mut precision_exceeded = false;
+    let mut whole_floats = Vec::new();
     while let Some((_, suffix)) = format.split_once('%') {
         let directive = suffix;
         let invalid = |rest: &str| {
@@ -12451,6 +12474,14 @@ fn format_field_count(mut format: &str) -> Result<(usize, bool), String> {
                 let rest = s.trim_start_matches(|c: char| c.is_ascii_digit());
                 (&s[..s.len() - rest.len()], rest)
             });
+        if suffix.starts_with('f')
+            && !precision.is_empty()
+            && precision.trim_start_matches('0').is_empty()
+        {
+            let conversion = &directive[..directive.len() - suffix.len() + 1];
+            let flags_and_width = &directive[..directive.len() - after_width.len()];
+            whole_floats.push((conversion, flags_and_width));
+        }
         let suffix = suffix.strip_prefix('h').unwrap_or(suffix);
         let mut chars = suffix.chars();
         let kind = chars.next().ok_or_else(|| invalid(suffix))?;
@@ -12488,7 +12519,11 @@ fn format_field_count(mut format: &str) -> Result<(usize, bool), String> {
         previous = Some(index);
         highest = highest.max(index);
     }
-    Ok((highest, precision_exceeded))
+    Ok(FormatFields {
+        count: highest,
+        precision_exceeded,
+        whole_floats,
+    })
 }
 
 fn epoch_format(format: &str) -> bool {

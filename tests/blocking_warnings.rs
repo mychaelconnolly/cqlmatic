@@ -2432,6 +2432,56 @@ fn computed_number_filters_use_unpadded_decimal_text() {
 }
 
 #[test]
+fn computed_number_filters_use_the_platform_spelling() {
+    for (query, hint) in [
+        (
+            "avg(weight, as=n) | n=20000001.5",
+            "Write test(n == 20000001.5).",
+        ),
+        (
+            "n := size / 1000 | n!=1798472869.549",
+            "Write test(n != 1798472869.549).",
+        ),
+        (
+            r#"n := size / 1000 | n="1.798472869549e9""#,
+            "1.798472869549E9",
+        ),
+        ("n := size / 1000 | n=-0.0005", "Write test(n == -0.0005)."),
+        ("n := size / 1000 | n=1E18", "Write n=1000000000000000000."),
+        (
+            r#"unit:convert(size, from="B", to="B", as=n) | n=0.50"#,
+            "Write n=0.5.",
+        ),
+        (
+            "n := size / 1000 | in(n, values=[-0.0005, 0.5])",
+            r#"Write "-5.0E-4" in values="#,
+        ),
+        (
+            "n := size / 1000 | in(n, values=[0.50])",
+            "Write 0.5 in values=",
+        ),
+    ] {
+        silent_warning(query, "CQL_TEXT_NEVER_WRITTEN", hint);
+    }
+    silent_ready(&[
+        r#"n := size / 1000 | n="1.798472869549E9""#,
+        "n := size / 1000 | n=1.798472869549E9",
+        "n := size / 1000 | n=-5.0E-4",
+        r#"n := size / 1000 | in(n, values=["-5.0E-4", 0.5])"#,
+        r#"n := size / 1000 | in(n, values=["1.798472869549e9"], ignoreCase=true)"#,
+        r#"n := size / 1000 | in(n, values=[-0.0005, "-5.0E-4"])"#,
+        "n := size / 1000 | test(n == 1798472869.549)",
+        r#"n := size / 1000 | test(n == "1798472869.549")"#,
+        "n := size / 1000 | n>1798472869",
+        "n := size / 1000 | n=1000000000000000000",
+        "n := size / 1000 | n=0.30000000000000004",
+        "n=1798472869.549",
+        r#"unit:convert(size, from="B", to="B", as=n) | n=0.5"#,
+        r#"unit:convert(size, from="B", to="B", keepUnit=true, as=n) | n="0.5 B""#,
+    ]);
+}
+
+#[test]
 fn facts_reach_the_rows_of_an_aggregate() {
     let assigned = "flag := level > 3";
     for step in [

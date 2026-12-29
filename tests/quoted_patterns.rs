@@ -283,6 +283,74 @@ fn pipes_that_belong_to_the_text_stay_quiet() {
 }
 
 #[test]
+fn pipes_between_numeric_and_text_parts_are_informational() {
+    for query in [
+        r#"build="marked|7""#,
+        r#"build="7|Acme|edge""#,
+        r#"build!="7|edge|9""#,
+        r#"in(build, values=["marked|7"])"#,
+        r#"test(build == "marked|7")"#,
+        r#"text:contains(build, substring="marked|7")"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_PATTERN_AS_TEXT"
+                    && d.severity == Severity::Info
+                    && d.message.contains("a pipe between its parts")),
+            "{query}: {result:?}"
+        );
+    }
+    for (query, hint) in [
+        (r#"build="oak|pine""#, "build=/^(?:oak|pine)$/"),
+        (r#"build="97|85""#, "build=/^(?:97|85)$/"),
+        (
+            r#"build="owl.exe|newt.exe""#,
+            r"build=/^(?:owl\.exe|newt\.exe)$/",
+        ),
+        (r#"build="^edge|7$""#, "build=/^edge|7$/"),
+        (
+            r#"in(build, values=["marked|7","oak|pine"])"#,
+            r#"build="marked|7" or build=/^(?:oak|pine)$/"#,
+        ),
+    ] {
+        warns(query, "CQL_PATTERN_AS_TEXT", hint);
+    }
+}
+
+#[test]
+fn query_written_pipes_are_literal_in_raw_events_and_top_labels() {
+    for query in [
+        r#"createEvents(["owl|pine"]) | parseCsv(columns=[bird,tree], delimiter="|") | @rawstring="owl|pine""#,
+        r#"top(bird, rest="owl|pine", limit=1) | bird="owl|pine""#,
+        r#"pair := format("%s|%s", field=[bird, tree]) | pair="owl|pine""#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_PATTERN_AS_TEXT"),
+            "{query}: {result:?}"
+        );
+    }
+    warns(
+        r#"createEvents(["oak|pine"]) | note := "oak" | note="owl|pine""#,
+        "CQL_PATTERN_AS_TEXT",
+        "note=/^(?:owl|pine)$/",
+    );
+    warns(
+        r#"top(bird, rest="owl|pine", limit=1) | _count="owl|pine""#,
+        "CQL_PATTERN_AS_TEXT",
+        "_count=/^(?:owl|pine)$/",
+    );
+}
+
+#[test]
 fn a_pipe_of_the_query_counts_only_for_the_field_that_gets_it() {
     let pair = r#"pair := format("%s|%s", field=[bird, tree]) | "#;
     for rest in [

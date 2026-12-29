@@ -73,6 +73,17 @@ pub(in crate::language) fn intent(text: &str, free_text: bool) -> Option<Intent<
 }
 
 impl Intent<'_> {
+    pub(in crate::language) fn mixed_pipe_parts(self) -> bool {
+        let Self::Alternatives(text) = self else {
+            return false;
+        };
+        let Some((first, rest)) = text.split_once('|') else {
+            return false;
+        };
+        let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+        rest.split('|').any(|part| digits(part) != digits(first))
+    }
+
     pub(in crate::language) fn term(
         self,
         name: Option<&str>,
@@ -188,7 +199,13 @@ pub(in crate::language) fn message(replacement: Option<&str>, piped: bool) -> St
                 .is_some_and(|q| !q.steps.is_empty() && validate::ready_for_advice(&q, form))
         })
         .map_or_else(
-            || format!("{explanation} Use a /…/ regex literal for the pattern."),
+            || {
+                if piped {
+                    explanation.into()
+                } else {
+                    format!("{explanation} Use a /…/ regex literal for the pattern.")
+                }
+            },
             |form| format!("{explanation} To match {purpose}, write {form}."),
         )
 }
