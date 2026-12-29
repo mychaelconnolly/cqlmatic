@@ -1101,3 +1101,36 @@ fn table_after_a_sorted_sequence_advises_on_its_own_order_and_limit() {
         "{query}"
     );
 }
+
+#[test]
+fn tail_without_event_time_gets_one_ordering_remedy() {
+    let query = "kind=sample | groupBy(device) | sort(_count, order=desc, limit=30) | tail(6)";
+    let result = check(query);
+    assert_eq!(result.outcome, Outcome::NeedsFix, "{result:?}");
+    let blocking: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| app::is_unanswered_blocking(d))
+        .collect();
+    assert_eq!(blocking.len(), 1, "{result:?}");
+    let warning = blocking[0];
+    assert_eq!(warning.code, "CQL_TAIL_WITHOUT_TIMESTAMP", "{result:?}");
+    assert!(warning.message.contains("returns no events"), "{warning:?}");
+    assert!(
+        warning
+            .message
+            .contains("sort(_count, order=asc, limit=6) in place of tail()"),
+        "{warning:?}"
+    );
+
+    let result = check("groupBy(device) | tail(6)");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_TAIL_WITHOUT_TIMESTAMP"
+                && d.message.contains("Keep or restore @timestamp")),
+        "{result:?}"
+    );
+    assert!(sort_head_message("sort(amount, limit=30) | tail(6)").contains("other end"));
+}

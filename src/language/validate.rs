@@ -2491,14 +2491,14 @@ impl Checker<'_> {
                         && projected
                             .as_ref()
                             .is_none_or(|fields| fields.contains("@timestamp"));
-                    if matches!(spec.name, "head" | "tail")
-                        && let Some((order, producer)) = order_ignored_by_row_cap(
-                            &p.steps,
-                            index,
-                            c,
-                            spec.name,
-                            has_original_time,
-                        )
+                    let row_cap_order = if matches!(spec.name, "head" | "tail") {
+                        order_ignored_by_row_cap(&p.steps, index, c, spec.name, has_original_time)
+                    } else {
+                        None
+                    };
+                    let tail_lacks_time = spec.name == "tail" && self.known_absent("@timestamp");
+                    if let Some((order, producer)) = row_cap_order
+                        && !tail_lacks_time
                     {
                         let mut message = format!(
                             "{} after {producer} does not keep its order and can return rows from the other end.",
@@ -2734,6 +2734,7 @@ impl Checker<'_> {
                                 });
                         }
                     }
+                    let before_reads = self.diagnostics.len();
                     self.projected_reads(
                         previous,
                         projected.as_ref(),
@@ -2741,6 +2742,20 @@ impl Checker<'_> {
                         &removed,
                         Some(c),
                     );
+                    if tail_lacks_time
+                        && let Some((order, _)) = row_cap_order
+                        && let Some(diagnostic) = self.diagnostics[before_reads..]
+                            .iter()
+                            .position(|d| d.code == "CQL_TAIL_WITHOUT_TIMESTAMP")
+                    {
+                        let replacement = self.ordering_advice(&p.steps[order..index], c, "tail");
+                        let message = &mut self.diagnostics[before_reads + diagnostic].message;
+                        if let Some(call) = replacement {
+                            message.push_str(&format!(" To select the last rows of the ordered result without event time, keep the preceding row cap and use {call} in place of tail()."));
+                        } else {
+                            message.push_str(" To select the last rows of the ordered result without event time, keep the preceding row cap and use a sort with the opposite order and the intended limit in place of tail().");
+                        }
+                    }
                     let effect = spec.resolved_effect(&args);
                     if spec.name == "correlate" {
                         let resolved = catalog::resolve(c).expect("known function");
@@ -9136,7 +9151,7 @@ fn missing_default_code(read: &DefaultRead) -> &'static str {
 
 fn missing_default_field(read: &DefaultRead, available: Option<&BTreeSet<String>>) -> String {
     if read.function == "tail" {
-        return "tail requires @timestamp; the preceding steps removed it, so tail returns no events.".into();
+        return "tail requires @timestamp. The preceding steps leave it unavailable, so tail returns no events. Keep or restore @timestamp before tail().".into();
     }
     if read.function == "parseTimestamp" {
         return "The pattern has no time zone, so parseTimestamp() reads @timezone, which is not available here, and writes no time. Add timezone=\"UTC\", or the zone in which the text was written.".into();
