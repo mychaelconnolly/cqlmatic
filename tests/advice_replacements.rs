@@ -507,6 +507,12 @@ fn a_borrowed_filter_step_is_replaced_as_a_whole() {
             "dock=/a/i",
         ),
         (
+            "kind=ship | where left >= due and left <= due + 5s",
+            "CQL_NUMERIC_FILTER",
+            "where left >= due and left <= due + 5s",
+            "test(left >= due) | test(left <= due + duration(\"5s\"))",
+        ),
+        (
             "kind=ship | filter dock matches /a/",
             "CQL_OPERATOR_TEXT",
             "filter dock matches /a/",

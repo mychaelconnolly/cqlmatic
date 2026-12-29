@@ -283,9 +283,19 @@ fn where_term(body: &str) -> Option<Condition> {
                 && matches!(call.args.as_slice(), [Arg { name: None, value: Value::Binary { op, .. } }]
                 if matches!(op.as_str(), "==" | "!=" | ">" | "<" | ">=" | "<=")) =>
         {
-            Some(Condition::stage(cql))
+            name_durations(&call.args[0].value, cql).map(Condition::stage)
         }
         _ => None,
+    }
+}
+
+/// An expression reads `5s` as a field. Puts it into `duration()` in the written form.
+fn name_durations(value: &Value, form: String) -> Option<String> {
+    match value {
+        Value::Binary { left, right, .. } => name_durations(right, name_durations(left, form)?),
+        Value::Word(text) if is_duration(value) => (form.matches(text.as_str()).count() == 1)
+            .then(|| form.replace(text.as_str(), &format!("duration({})", quote(text)))),
+        _ => Some(form),
     }
 }
 
