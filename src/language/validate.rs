@@ -1,6 +1,6 @@
 use super::{
     advice,
-    advice::row_order::RowOrder,
+    advice::row_order::{RowOrder, asked_rows, takes_parameters},
     advice::{
         missing_fields::{MissingRead, Passed, by_event_time},
         quoted_patterns, silent_arguments,
@@ -1050,10 +1050,11 @@ impl Checker<'_> {
         };
         let between = &steps[order + 1..index];
         let ordering = RowOrder::until(steps, order)?;
-        if advice::row_order::takes_parameters(self.query, ordering.calls().chain([consumer])) {
+        let (mut limit, cut) = asked_rows(steps, index)?;
+        let calls = ordering.calls().chain([consumer]).chain(cut);
+        if takes_parameters(self.query, calls) {
             return None;
         }
-        let mut limit = row_cap(consumer, default_row_cap(kind))?;
         let own_limit = row_cap(last, Some(u64::MAX))?;
         if between.is_empty() && kind == "table" && last.name.eq_ignore_ascii_case("sort") {
             limit = limit.min(own_limit);
@@ -2828,9 +2829,12 @@ impl Checker<'_> {
                             && numeric_order_is(&table.arguments, "descending")
                             && chronological_sort(&p.steps, order, index, "descending"))
                     {
-                        let limit = row_cap(c, Some(DEFAULT_ROW_LIMIT)).map_or_else(
+                        let asked = asked_rows(&p.steps, index).filter(|(_, cut)| {
+                            !takes_parameters(self.query, [c].into_iter().chain(*cut))
+                        });
+                        let limit = asked.map_or_else(
                             || "N".into(),
-                            |limit| {
+                            |(limit, _)| {
                                 if limit == u64::MAX {
                                     "max".into()
                                 } else {
@@ -2855,8 +2859,12 @@ impl Checker<'_> {
                                     )
                                 });
                             let after_top = if producer == "top" { " after top" } else { "" };
+                            let place = match asked {
+                                Some((_, Some(_))) => " in place of table() and head()",
+                                _ => "",
+                            };
                             let advice = format!(
-                                " Use {call}{after_top} to set its order, or set the intended limit in {producer} and use select([...])."
+                                " Use {call}{after_top}{place} to set its order, or set the intended limit in {producer} and use select([...])."
                             );
                             if !row_cap_covers(&p.steps[..index], c, "table") {
                                 self.emit("CQL_SORT_HEAD", format!("table after {producer} does not keep its order and can return rows from the other end.{advice}"), Some(c), true);
@@ -7625,10 +7633,9 @@ impl Checker<'_> {
     }
 
     fn chart_units(&mut self, call: &Call, function: &str, args: &BTreeMap<String, &Value>) {
-        let units = args
-            .get("unit")
-            .into_iter()
-            .flat_map(|units| units.items())
+        let items = args.get("unit").map_or(&[][..], |units| units.items());
+        let units = items
+            .iter()
             .enumerate()
             .filter(|(_, unit)| !has_parameter(unit))
             .filter_map(|(at, unit)| Some((at, unit.text()?)));
@@ -7639,10 +7646,9 @@ impl Checker<'_> {
                 Some(call),
                 false,
             );
-        } else if let Some(advice) = units
-            .into_iter()
-            .find_map(|(at, unit)| chart_unit_advice(function, unit, &chart_scale(args, at)))
-        {
+        } else if let Some(advice) = units.into_iter().find_map(|(at, unit)| {
+            chart_unit_advice(function, unit, items.len() > 1, &chart_scale(args, at))
+        }) {
             self.emit("CQL_CHART_UNIT", advice, Some(call), true);
         }
     }
@@ -12680,46 +12686,65 @@ fn valid_chart_unit(unit: &str) -> bool {
 }
 
 /// How to divide the result of the function that the unit at `at` belongs to, after a chart.
-fn chart_scale(args: &BTreeMap<String, &Value>, at: usize) -> impl Fn(&str) -> String {
+fn chart_scale(args: &BTreeMap<String, &Value>, at: usize) -> impl Fn(Option<f64>) -> String {
     let output = match args.get("function").map(|function| function.items()) {
         None => Some("_count".to_owned()),
         Some(functions) => (functions.get(at).or(functions.first()))
             .and_then(catalog::aggregate_value_outputs)
             .and_then(|(outputs, _)| outputs.into_iter().find(|name| field(name) == *name)),
     };
-    move |divisor| match &output {
-        Some(name) => {
+    move |divisor| match (&output, divisor) {
+        (Some(name), Some(divisor)) => {
             format!("calculate after the chart, such as {name} := {name} / {divisor}")
         }
-        None => "calculate after the chart".into(),
+        _ => "calculate after the chart".into(),
     }
 }
 
 /// What a chart does with a unit whose text says something else.
-fn chart_unit_advice(function: &str, unit: &str, scale: &dyn Fn(&str) -> String) -> Option<String> {
+fn chart_unit_advice(
+    function: &str,
+    unit: &str,
+    listed: bool,
+    scale: &dyn Fn(Option<f64>) -> String,
+) -> Option<String> {
     let (from, to) = unit.split_once(" to ").unwrap_or(("", unit));
-    let [(from, _), (to, rate)] = [from, to].map(|side| side.split_once('/').unwrap_or((side, "")));
+    let [(from, from_rate), (to, rate)] =
+        [from, to].map(|side| side.split_once('/').unwrap_or((side, "")));
+    let per_time = |rate: &str| !matches!(rate.trim(), "" | "bucket" | "span");
     let tera = |size: &str| {
         let size = size.trim().to_ascii_lowercase();
         size.strip_prefix("tera")
             .or(size.strip_prefix('t'))
             .is_some_and(chart_measure)
     };
+    // The other units of a list still apply.
+    let without = if listed {
+        "Write a name such as \"events\" in its place"
+    } else {
+        "Leave out unit"
+    };
+    // One division gives the unit only for plain values.
+    let plain = !tera(from) && !per_time(from_rate) && chart_factor(from) == (1.0, true);
     if to != unit && [from, to].into_iter().any(tera) {
+        let advice = if per_time(rate) && !tera(from) {
+            "Use the prefix G".into()
+        } else {
+            format!("{without} and {}", scale(plain.then_some(1e12)))
+        };
         return Some(format!(
-            "{function}() does not read the prefix T, so unit=\"{unit}\" does not change the scale. Leave out unit and {}.",
-            scale("1000000000000")
+            "{function}() does not read the prefix T, so unit=\"{unit}\" does not change the scale. {advice}."
         ));
     }
     let ((from, from_meant), (to, to_meant)) = (chart_factor(from), chart_factor(to));
     let factor = if to > from { to / from } else { from / to };
     if factor == 1.0 {
         None
-    } else if matches!(rate.trim(), "" | "bucket" | "span") {
+    } else if !per_time(rate) {
         let verb = if to > from { "multiplies" } else { "divides" };
         Some(format!(
-            "{function}() reads unit=\"{unit}\" as a conversion and {verb} every value by {factor}. unit is not a label, and it converts correctly only to a rate per time, such as \"bytes/bucket to Mbytes/hour\". Leave out unit. For another scale, {}.",
-            scale("1000000")
+            "{function}() reads unit=\"{unit}\" as a conversion and {verb} every value by {factor}. unit is not a label, and it converts correctly only to a rate per time, such as \"bytes/bucket to Mbytes/hour\". {without}. For another scale, {}.",
+            scale((plain && to_meant).then_some(to))
         ))
     } else if !from_meant || !to_meant {
         let verb = if to > from { "divides" } else { "multiplies" };
@@ -13334,6 +13359,11 @@ fn timezone_name(zone: &str) -> bool {
 pub(crate) fn removed_field(field: &str, one_field: bool) -> String {
     let shown = super::ast::named_field(field);
     let Some(name) = field.strip_suffix("[]").filter(|_| one_field) else {
+        if field.contains("[]") {
+            return format!(
+                "{shown} is not available here; an earlier step removed it. No list of fields keeps a whole array, so put this step before that one."
+            );
+        }
         return format!(
             "{shown} is not available here; an earlier step removed it. Keep it before that step, use the new name after rename, or recompute it before reading it."
         );

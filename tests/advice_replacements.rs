@@ -729,12 +729,11 @@ fn a_condition_that_cannot_move_only_keeps_its_field() {
         // The step also writes a field.
         r"kind=ship | groupBy(user, limit=max) | port=/(?<first>\d)/",
         "kind=ship | groupBy(user, limit=max) | web := port",
-        "kind=ship | groupBy(user, limit=max) | table([user, port], limit=max)",
     ] {
         advises(
             query,
             DROPPED,
-            "Available fields are _count, user. To keep port, write function=[count(), collect(port)] in groupBy(). A further key changes the groups.",
+            "Available fields are _count, user. To keep one value of port for each group, write function=[count(), selectLast([port])] in groupBy(). For a number, sum(port, as=port) or max(port, as=port) can take the place of selectLast(). For a row for each value, write field=[user, port] in groupBy().",
         );
     }
     // The group key has another value before the aggregate.
@@ -746,7 +745,7 @@ fn a_condition_that_cannot_move_only_keeps_its_field() {
         advises(
             &format!("kind=ship | groupBy(user, limit=max) | {change} | test(owner == user)"),
             DROPPED,
-            "o keep owner, write function=[count(), collect(owner)] in groupBy().",
+            "o keep one value of owner for each group, write function=[count(), selectLast([owner])] in groupBy().",
         );
     }
     // Here the filter belongs to one count, not to the whole query.
@@ -874,6 +873,43 @@ fn a_result_is_read_under_the_name_it_has() {
             DROPPED,
             "max(size, as=top) writes its result to top, so write top.",
             "kind=ship | groupBy(user, function=[max(size, as=top), count()], limit=max) | top > 5",
+        ),
+        // A later step reads the name that the function gives.
+        (
+            "kind=ship | groupBy(user, function=sum(size), limit=max) | sort(size, limit=5) | table([user, _sum], limit=max)",
+            DROPPED,
+            "sum(size) writes its result to _sum, so write _sum.",
+            "kind=ship | groupBy(user, function=sum(size), limit=max) | sort(_sum, limit=5) | table([user, _sum], limit=max)",
+        ),
+        (
+            "kind=ship | groupBy(user, function=avg(size), limit=max) | avg_size > 5",
+            DROPPED,
+            "avg(size) writes its result to _avg. To read it as avg_size, write avg(size, as=avg_size).",
+            "kind=ship | groupBy(user, function=avg(size, as=avg_size), limit=max) | avg_size > 5",
+        ),
+        (
+            "kind=ship | groupBy(user, function=[count(), sum(BytesOut)], limit=max) | sort(sum_BytesOut, limit=5)",
+            DROPPED,
+            "To read it as sum_BytesOut, write sum(BytesOut, as=sum_BytesOut).",
+            "kind=ship | groupBy(user, function=[count(), sum(BytesOut, as=sum_BytesOut)], limit=max) | sort(sum_BytesOut, limit=5)",
+        ),
+        (
+            "kind=ship | groupBy(user, function=collect(port, as=ports), limit=max) | ports=*",
+            DROPPED,
+            "collect() keeps the name port, so write port.",
+            "kind=ship | groupBy(user, function=collect(port), limit=max) | port=*",
+        ),
+        (
+            "kind=ship | groupBy(user, function=count(port, distinct=true, as=uniquePorts), limit=max) | uniquePrts > 5",
+            DROPPED,
+            "Available fields are uniquePorts, user. Write uniquePorts.",
+            "kind=ship | groupBy(user, function=count(port, distinct=true, as=uniquePorts), limit=max) | uniquePorts > 5",
+        ),
+        (
+            "kind=ship | groupBy(user, function=count(port, distinct=true, as=uniquePorts), limit=max) | sort(uniqueProts, limit=5)",
+            DROPPED,
+            "Available fields are uniquePorts, user. Write uniquePorts.",
+            "kind=ship | groupBy(user, function=count(port, distinct=true, as=uniquePorts), limit=max) | sort(uniquePorts, limit=5)",
         ),
         (
             "kind=ship | groupBy(user, function=sum(size), limit=max) | _count > 5",
@@ -1004,7 +1040,7 @@ fn a_result_is_read_under_the_name_it_has() {
     advises(
         "kind=ship | groupBy(user, function=count(), limit=max) | _max > 5",
         DROPPED,
-        "No earlier max() writes _max.",
+        "No earlier max() writes _max. Add max() of a field to the aggregate functions before this step.",
     );
     // A field of the events can have the name of a function, or nearly the name of another field.
     for (query, advice) in [
@@ -1019,6 +1055,19 @@ fn a_result_is_read_under_the_name_it_has() {
         (
             "kind=ship | select([user, statuscode, status_code]) | groupBy(status_code, limit=max) | statuscode=200",
             "Put the filter on statuscode before groupBy().",
+        ),
+        // A short name, a name with another number and a name of the events are no misspelling.
+        (
+            "kind=ship | groupBy(user, function=count(as=hits), limit=max) | hit=5",
+            "Put the filter on hit before groupBy().",
+        ),
+        (
+            "kind=ship | groupBy(user, function=max(size, as=window10), limit=max) | window11=5",
+            "Put the filter on window11 before groupBy().",
+        ),
+        (
+            "kind=ship | uniquePrts=* | groupBy(user, function=count(as=uniquePorts), limit=max) | uniquePrts=5",
+            "Put the filter on uniquePrts before groupBy().",
         ),
     ] {
         advises(query, DROPPED, advice);
@@ -1045,8 +1094,8 @@ fn a_bucket_that_should_round_the_time_is_replaced() {
             (
                 "kind=ship | bucket(field=@timestamp, span=1d, function=count(as=n)) | groupBy([_bucket, host], function=sum(n), limit=max) | sort(_bucket, limit=max)",
                 code,
-                "write t := @timestamp - (@timestamp % 86400000) in its place and use t for _bucket. In the next step, use function=count(as=n).",
-                "kind=ship | t := @timestamp - (@timestamp % 86400000) | groupBy([t, host], function=count(as=n), limit=max) | sort(t, limit=max)",
+                "write t := @timestamp - (@timestamp % 86400000) in its place and use t for _bucket. In the next step, use function=count().",
+                "kind=ship | t := @timestamp - (@timestamp % 86400000) | groupBy([t, host], function=count(), limit=max) | sort(t, limit=max)",
             ),
         ]);
     }
@@ -1100,18 +1149,63 @@ fn a_bucket_that_should_round_the_time_is_replaced() {
             r#"write day := formatTime("%F", field=@timestamp, timezone="Europe/Oslo") | groupBy([day, host], limit=max) in place of both steps."#,
             r#"kind=ship | day := formatTime("%F", field=@timestamp, timezone="Europe/Oslo") | groupBy([day, host], limit=max)"#,
         ),
-        // The numbers of @timestamp have no days in a time zone, so this stays a text.
+        // The numbers of @timestamp have no days in a time zone, and a later step reads the time.
         (
             "kind=ship | bucket(span=1d, timezone=\"Europe/Oslo\") | groupBy([_bucket, host], limit=max) | sort(_bucket, limit=max)",
             DROPPED,
-            r#"write day := formatTime("%F", field=@timestamp, timezone="Europe/Oslo") in its place and use day for _bucket."#,
-            r#"kind=ship | day := formatTime("%F", field=@timestamp, timezone="Europe/Oslo") | groupBy([day, host], limit=max) | sort(day, limit=max)"#,
+            "To keep host, write field=[host] and limit=500 in bucket().",
+            "kind=ship | bucket(field=[host], limit=500, span=1d, timezone=\"Europe/Oslo\") | groupBy([_bucket, host], limit=max) | sort(_bucket, limit=max)",
+        ),
+        // Spans from six hours on follow the time zone, shorter ones do not.
+        (
+            "kind=ship | bucket(span=6h, timezone=\"Europe/Oslo\") | groupBy([_bucket, host], limit=max)",
+            DROPPED,
+            "To keep host, write field=[host] and limit=500 in bucket().",
+            "kind=ship | bucket(field=[host], limit=500, span=6h, timezone=\"Europe/Oslo\") | groupBy([_bucket, host], limit=max)",
+        ),
+        (
+            "kind=ship | bucket(span=2h, timezone=\"Europe/Oslo\") | groupBy([_bucket, host], limit=max)",
+            DROPPED,
+            "write t := @timestamp - (@timestamp % 7200000) | groupBy([t, host], limit=max) in place of both steps.",
+            "kind=ship | t := @timestamp - (@timestamp % 7200000) | groupBy([t, host], limit=max)",
         ),
         (
             "kind=ship | bucket(span=1h) | groupBy([_bucket, host], function=sum(_count), limit=max)",
             DROPPED,
             "in its place and use hour for _bucket. In the next step, use function=count().",
             r#"kind=ship | hour := formatTime("%F %H:00", field=@timestamp) | groupBy([hour, host], function=count(), limit=max)"#,
+        ),
+        // Every result keeps its name, or the name under which a later step reads it.
+        (
+            "kind=ship | bucket(span=1h) | groupBy([_bucket, host], function=[sum(_count, as=n), max(size, as=peak)], limit=max) | n > 5",
+            DROPPED,
+            "in its place and use hour for _bucket. In the next step, use function=[count(as=n), max(size, as=peak)].",
+            r#"kind=ship | hour := formatTime("%F %H:00", field=@timestamp) | groupBy([hour, host], function=[count(as=n), max(size, as=peak)], limit=max) | n > 5"#,
+        ),
+        (
+            "kind=ship | bucket(span=1h, function=[count(as=n), sum(size, as=part)]) | groupBy([_bucket, host], function=[sum(n), sum(part, as=whole), collect(user)], limit=max) | sort(_sum, limit=5)",
+            DROPPED,
+            "In the next step, use function=[count(as=_sum), sum(size, as=whole), collect(user)].",
+            r#"kind=ship | hour := formatTime("%F %H:00", field=@timestamp) | groupBy([hour, host], function=[count(as=_sum), sum(size, as=whole), collect(user)], limit=max) | sort(_sum, limit=5)"#,
+        ),
+        // The events have no other result of bucket(), so the step stays.
+        (
+            "kind=ship | bucket(span=1h) | _count > 10 | groupBy([_bucket, host], limit=max)",
+            DROPPED,
+            "To keep host, write field=[host] and limit=500 in bucket().",
+            "kind=ship | bucket(field=[host], limit=500, span=1h) | _count > 10 | groupBy([_bucket, host], limit=max)",
+        ),
+        (
+            "kind=ship | bucket(span=1h, function=count(as=n)) | groupBy([_bucket, n, host], limit=max)",
+            DROPPED,
+            "To keep host, write field=[host] and limit=500 in bucket().",
+            "kind=ship | bucket(field=[host], limit=500, span=1h, function=count(as=n)) | groupBy([_bucket, n, host], limit=max)",
+        ),
+        (
+            "kind=ship | bucket(span=1h) | groupBy([_bucket, host], function=avg(_count), limit=max)",
+            DROPPED,
+            "To keep host, write field=[host] and limit=500 in bucket().",
+            "kind=ship | bucket(field=[host], limit=500, span=1h) | groupBy([_bucket, host], function=avg(_count), limit=max)",
         ),
         // This bucket is a field of the events, not a time.
         (
@@ -1157,7 +1251,7 @@ fn a_group_key_of_a_later_step_is_a_key_of_the_earlier_one() {
         (
             "kind=ship | groupBy(user, limit=max) | groupBy([user, host], limit=max)",
             DROPPED,
-            "To keep host, write field=[user, host] in groupBy(). A further key changes the groups.",
+            "To keep host, write field=[user, host] in the earlier groupBy(). A further key changes the groups.",
             "kind=ship | groupBy(field=[user, host], limit=max) | groupBy([user, host], limit=max)",
         ),
         // Without a fixed span there is no width to name, and another field is a real series.
@@ -1204,6 +1298,12 @@ fn a_group_key_of_a_later_step_is_a_key_of_the_earlier_one() {
             "To keep host, use bucket() with field=[host] and limit=500 in place of timeChart().",
             "kind=ship | bucket(span=1h, field=[host], limit=500) | groupBy(host, limit=max)",
         ),
+        (
+            "kind=ship | timeChart(span=1h, series=dock) | groupBy([_bucket, dock, host], limit=max)",
+            DROPPED,
+            "To keep host, use bucket() with field=[dock, host] and limit=500 in place of timeChart().",
+            "kind=ship | bucket(span=1h, field=[dock, host], limit=500) | groupBy([_bucket, dock, host], limit=max)",
+        ),
         // The later step adds up partial sums.
         (
             "kind=ship | groupBy(user, limit=max) | [sum(size), max(age), collect(host)]",
@@ -1214,8 +1314,8 @@ fn a_group_key_of_a_later_step_is_a_key_of_the_earlier_one() {
     ]);
     // The number of each host needs its own form.
     for advice in [
-        "To keep host, write field=[user, host] in groupBy().",
-        "To keep size, write function=[count(), sum(size, as=size)] in groupBy().",
+        "To keep host, write field=[user, host] in the earlier groupBy().",
+        "To keep size, write function=[count(), sum(size, as=size)] in the earlier groupBy().",
     ] {
         advises(
             "kind=ship | groupBy(user, limit=max) | groupBy(host, function=sum(size), limit=max)",
@@ -1223,6 +1323,203 @@ fn a_group_key_of_a_later_step_is_a_key_of_the_earlier_one() {
             advice,
         );
     }
+}
+
+/// A step that shows a field can read the list of its values. A step that calculates, compares or
+/// sorts needs one value in each row.
+#[test]
+fn what_keeps_a_lost_field_follows_from_how_it_is_read() {
+    for step in [
+        "sort(size, limit=5)",
+        "share := size / _count",
+        "table([user, size], sortby=size, limit=max)",
+        "format(\"%.2f\", field=[size], as=text)",
+        "case { size > 5 | big := 1; * }",
+        "size > 5 or _count > 5",
+    ] {
+        for keep in [
+            "groupBy(user, function=[count(), selectLast([size])], limit=max)",
+            "groupBy(user, function=[count(), sum(size, as=size)], limit=max)",
+            "groupBy(user, function=[count(), max(size, as=size)], limit=max)",
+            "groupBy(field=[user, size], limit=max)",
+        ] {
+            follows(&[(
+                &format!("kind=ship | groupBy(user, limit=max) | {step}"),
+                DROPPED,
+                "To keep one value of size for each group, write function=[count(), selectLast([size])] in groupBy(). For a number, sum(size, as=size) or max(size, as=size) can take the place of selectLast(). For a row for each value, write field=[user, size] in groupBy().",
+                &format!("kind=ship | {keep} | {step}"),
+            )]);
+        }
+    }
+    follows(&[
+        // An address has no sum.
+        (
+            "kind=ship | groupBy(user, limit=max) | ipLocation(ip)",
+            DROPPED,
+            "To keep one value of ip for each group, write function=[count(), selectLast([ip])] in groupBy(). For a row for each value, write field=[user, ip] in groupBy().",
+            "kind=ship | groupBy(user, function=[count(), selectLast([ip])], limit=max) | ipLocation(ip)",
+        ),
+        (
+            "kind=ship | count() | share := size / _count",
+            DROPPED,
+            "To keep one value of size, write [count(), selectLast([size])] in place of count().",
+            "kind=ship | [count(), selectLast([size])] | share := size / _count",
+        ),
+        (
+            "kind=ship | count() | share := size / _count",
+            DROPPED,
+            "For a row for each value, write groupBy([size], function=count(), limit=max) in place of count().",
+            "kind=ship | groupBy([size], function=count(), limit=max) | share := size / _count",
+        ),
+        (
+            "kind=ship | top(user) | sort(size, limit=5)",
+            DROPPED,
+            "To keep one value of size for each group, use groupBy() with selectLast([size]) among its functions in place of top().",
+            "kind=ship | groupBy(user, function=[count(), selectLast([size])], limit=max) | sort(size, limit=5)",
+        ),
+        (
+            "kind=ship | timeChart(span=1h) | sort(size, limit=5)",
+            DROPPED,
+            "use bucket() with selectLast([size]) among its functions in place of timeChart().",
+            "kind=ship | bucket(span=1h, function=[count(), selectLast([size])]) | sort(size, limit=5)",
+        ),
+        (
+            "kind=ship | groupBy(user, limit=max) | select([user, _count]) | sort(size, limit=5)",
+            DROPPED,
+            "write function=[count(), selectLast([size])] in groupBy() and [user, _count, size] in select().",
+            "kind=ship | groupBy(user, function=[count(), selectLast([size])], limit=max) | select([user, _count, size]) | sort(size, limit=5)",
+        ),
+        (
+            "kind=ship | groupBy(user, limit=max) | select([user, _count]) | sort(size, limit=5)",
+            DROPPED,
+            "For a row for each value, write field=[user, size] in groupBy() and [user, _count, size] in select().",
+            "kind=ship | groupBy(field=[user, size], limit=max) | select([user, _count, size]) | sort(size, limit=5)",
+        ),
+        // The fields of one calculation go into one list.
+        (
+            "kind=ship | groupBy(user, limit=max) | limit := usual + 3 * spread",
+            DROPPED,
+            "To keep one value of spread and usual for each group, write function=[count(), selectLast([spread, usual])] in groupBy(). For a number, sum(spread, as=spread) or max(spread, as=spread) can take the place of selectLast(). For a row for each value, write field=[user, spread, usual] in groupBy().",
+            "kind=ship | groupBy(user, function=[count(), selectLast([spread, usual])], limit=max) | limit := usual + 3 * spread",
+        ),
+        // The filter on the port still belongs in front of the aggregate.
+        (
+            "kind=ship | groupBy(user, limit=max) | port=443 and (size > 5 or _count > 5)",
+            DROPPED,
+            "To keep one value of size for each group, write function=[count(), selectLast([size])] in groupBy().",
+            "kind=ship | port=443 | groupBy(user, function=[count(), selectLast([size])], limit=max) | size > 5 or _count > 5",
+        ),
+        // These steps show the values.
+        (
+            "kind=ship | groupBy(user, limit=max) | table([user, port], limit=max)",
+            DROPPED,
+            "Available fields are _count, user. To keep port, write function=[count(), collect(port)] in groupBy(). A further key changes the groups.",
+            "kind=ship | groupBy(user, function=[count(), collect(port)], limit=max) | table([user, port], limit=max)",
+        ),
+        (
+            "kind=ship | groupBy(user, limit=max) | format(\"%s on %s\", field=[user, port], as=line)",
+            DROPPED,
+            "To keep port, write function=[count(), collect(port)] in groupBy().",
+            "kind=ship | groupBy(user, function=[count(), collect(port)], limit=max) | format(\"%s on %s\", field=[user, port], as=line)",
+        ),
+        // A list of fields only needs the name.
+        (
+            "kind=ship | groupBy(user, function=selectLast([port]), limit=max) | groupBy([port, dock], limit=max)",
+            DROPPED,
+            "To keep dock, write [port, dock] in selectLast().",
+            "kind=ship | groupBy(user, function=selectLast([port, dock]), limit=max) | groupBy([port, dock], limit=max)",
+        ),
+        (
+            "kind=ship | selfJoin(user, where=[{port=1}, {port=2}], collect=[port]) | table([user, size], limit=max)",
+            DROPPED,
+            "To keep size, write collect=[port, size] in selfJoin().",
+            "kind=ship | selfJoin(user, where=[{port=1}, {port=2}], collect=[port, size]) | table([user, size], limit=max)",
+        ),
+        (
+            "kind=ship | series(collect=[port], separator=\",\") | table([port, size], limit=max)",
+            DROPPED,
+            "To keep size, write collect=[port, size] in series().",
+            "kind=ship | series(collect=[port, size], separator=\",\") | table([port, size], limit=max)",
+        ),
+        // The earliest time stays the earliest one.
+        (
+            "kind=ship | groupBy(user, limit=max) | min(@timestamp, as=start)",
+            DROPPED,
+            "write function=[count(), min(@timestamp, as=first_time)] in groupBy() and read first_time.",
+            "kind=ship | groupBy(user, function=[count(), min(@timestamp, as=first_time)], limit=max) | min(first_time, as=start)",
+        ),
+        (
+            "kind=ship | groupBy(user, function=max(seen, as=last_time), limit=max) | table([user, last_time, @timestamp], limit=max)",
+            DROPPED,
+            "write function=[max(seen, as=last_time), max(@timestamp, as=last_seen)] in groupBy() and read last_seen.",
+            "kind=ship | groupBy(user, function=[max(seen, as=last_time), max(@timestamp, as=last_seen)], limit=max) | table([user, last_time, last_seen], limit=max)",
+        ),
+        // The table keeps three rows, so a filter in front of it would choose others.
+        (
+            "kind=ship | table([user], sortby=size, limit=3) | port=443",
+            DROPPED,
+            "Available fields are user. To keep port, write [user, port] in table().",
+            "kind=ship | table([user, port], sortby=size, limit=3) | port=443",
+        ),
+        (
+            "kind=ship | groupBy([user, port], limit=max) | table([user, port, _count], sortby=_count, limit=3) | dock=west",
+            DROPPED,
+            "To keep one value of dock for each group, write function=[count(), selectLast([dock])] in groupBy() and [user, port, _count, dock] in table().",
+            "kind=ship | groupBy([user, port], function=[count(), selectLast([dock])], limit=max) | table([user, port, _count, dock], sortby=_count, limit=3) | dock=west",
+        ),
+        // One element of an array is a field like others. A whole array is none.
+        (
+            "kind=ship | groupBy(user, limit=max) | rename(field=\"stops[0]\", as=first)",
+            DROPPED,
+            "To keep stops[0], write function=[count(), collect(stops[0])] in groupBy().",
+            "kind=ship | groupBy(user, function=[count(), collect(stops[0])], limit=max) | rename(field=\"stops[0]\", as=first)",
+        ),
+        (
+            "kind=ship | groupBy(user, limit=max) | sort(stops[0], limit=5)",
+            DROPPED,
+            "write function=[count(), selectLast([stops[0]])] in groupBy().",
+            "kind=ship | groupBy(user, function=[count(), selectLast([stops[0]])], limit=max) | sort(stops[0], limit=5)",
+        ),
+        (
+            "kind=ship | groupBy(user, limit=max) | array:contains(\"stops[]\", value=west)",
+            DROPPED,
+            "\"stops[]\" is not available here; an earlier step removed it. No list of fields keeps a whole array, so put this step before that one.",
+            "kind=ship | array:contains(\"stops[]\", value=west) | groupBy(user, limit=max)",
+        ),
+        (
+            "kind=ship | select([user]) | array:length(array=\"stops[]\", as=n, value=west)",
+            DROPPED,
+            "No list of fields keeps a whole array, so put this step before select().",
+            "kind=ship | array:length(\"stops[]\", as=n) | select([user, n])",
+        ),
+        // The other half of the condition needs the aggregate.
+        (
+            "kind=ship | groupBy(user, limit=max) | select([user]) | port=443 or _count > 5",
+            DROPPED,
+            "Available fields are user. To keep one value of port for each group, write function=[count(), selectLast([port])] in groupBy() and [user, port] in select().",
+            "kind=ship | groupBy(user, function=[count(), selectLast([port])], limit=max) | select([user, port, _count]) | port=443 or _count > 5",
+        ),
+        // The fields of the events in the query of join() are not known, so both ways stay open.
+        (
+            "kind=ship | groupBy(user, limit=max) | join({kind=dock}, field=user) | table([user, site], limit=max)",
+            DROPPED,
+            "If the query in join() has site, write include=[site] in join(). Otherwise, to keep site, write function=[count(), collect(site)] in groupBy().",
+            "kind=ship | groupBy(user, limit=max) | join({kind=dock}, field=user, include=[site]) | table([user, site], limit=max)",
+        ),
+        (
+            "kind=ship | session(maxpause=1h) | groupBy(user, limit=max)",
+            DROPPED,
+            "session() returns only its result. Leave it out, or put it in function= of groupBy().",
+            "kind=ship | groupBy(user, function=session(maxpause=1h), limit=max)",
+        ),
+        // The second function reads the result of the first one, so one list cannot hold both.
+        (
+            "kind=ship | count(as=n) | sum(n, as=total) | table([n, total])",
+            DROPPED,
+            "Available fields are total. To keep n, write [sum(n, as=total), collect(n)] in place of sum().",
+            "kind=ship | count(as=n) | [sum(n, as=total), collect(n)] | table([n, total])",
+        ),
+    ]);
 }
 
 /// A list of the numbers in one text has no average, and a number that many events share is one key.
@@ -1247,7 +1544,7 @@ fn a_calculation_needs_each_value() {
         (
             "kind=ship | groupBy(user, limit=max) | groupBy(host, function=count(port, distinct=true), limit=max)",
             DROPPED,
-            "To calculate count(port, distinct=true) from all events, leave groupBy() out.",
+            "The earlier groupBy() does not pass on each value of port. For a result in each group, put count(port, distinct=true) in its functions. To calculate count(port, distinct=true) from all events, leave the earlier groupBy() out.",
             "kind=ship | groupBy(host, function=count(port, distinct=true), limit=max)",
         ),
         (
@@ -1259,8 +1556,27 @@ fn a_calculation_needs_each_value() {
         (
             "kind=ship | avg(size, as=mean) | avg(size, as=mean)",
             DROPPED,
-            "avg() does not pass on each value of size. To calculate avg(size, as=mean) from all events, leave avg() out.",
+            "The earlier avg() does not pass on each value of size. To calculate avg(size, as=mean) from all events, leave the earlier avg() out.",
             "kind=ship | avg(size, as=mean)",
+        ),
+        // One value for each group cannot give the sum and the largest value of all events.
+        (
+            "kind=ship | groupBy(user, limit=max) | [sum(size), max(size)]",
+            DROPPED,
+            "groupBy() does not pass on each value of size. For a result in each group, put [sum(size), max(size)] in its functions. To calculate [sum(size), max(size)] from all events, leave groupBy() out.",
+            "kind=ship | groupBy(user, function=[sum(size), max(size)], limit=max)",
+        ),
+        (
+            "kind=ship | groupBy(user, limit=max) | [min(@timestamp), max(@timestamp)]",
+            DROPPED,
+            "To calculate [min(@timestamp), max(@timestamp)] from all events, leave groupBy() out.",
+            "kind=ship | [min(@timestamp), max(@timestamp)]",
+        ),
+        (
+            "kind=ship | select([user]) | groupBy(user, limit=max) | count(port, distinct=true)",
+            DROPPED,
+            "Write [user, port] in select(). groupBy() does not pass on each value of port.",
+            "kind=ship | select([user, port]) | count(port, distinct=true)",
         ),
         (
             "kind=ship | select([user]) | avg(size)",
@@ -1318,7 +1634,7 @@ fn a_calculation_needs_each_value() {
     advises(
         "kind=ship | groupBy(user, limit=max) | groupBy(user, function=[avg(size), collect(host)], limit=max)",
         DROPPED,
-        "To keep host, write function=[count(), collect(host)] in groupBy().",
+        "To keep host, write function=[count(), collect(host)] in the earlier groupBy().",
     );
 }
 
@@ -1629,7 +1945,12 @@ fn advice_about_a_step_with_a_parameter_leaves_the_parameter_alone() {
         (
             "kind=ship | table([user, ?{column=host}], limit=max) | sum(size)",
             DROPPED,
-            "To keep it, name it in the earlier select([...]) or table([...]), or add collect(size) to the functions of groupBy() or bucket(). A further key changes the groups.",
+            "To keep it, name it in the earlier select([...]) or table([...]), or add sum(size, as=size) to the functions of groupBy() or bucket(). A further key changes the groups.",
+        ),
+        (
+            "kind=ship | sort(size) | table([port, size]) | head(?{rows=500})",
+            "CQL_SORT_HEAD",
+            "Use table([...], sortby=FIELD, order=ORDER, limit=N) to set its order, or set the intended limit in sort and use select([...]).",
         ),
         (
             "kind=ship | groupBy(?{key=user}, limit=max) | avg(size)",
@@ -1681,6 +2002,37 @@ fn a_sort_and_the_table_after_it_are_one_step() {
             DEFAULT_LIMIT,
             "Write sort(size, limit=1000) in place of sort() and select([port]) in place of table().",
             "kind=ship | sort(size, limit=1000) | drop(size) | select([port])",
+        ),
+        // The head() after the table says how many rows are asked for.
+        (
+            "kind=ship | sort(size) | table([port, size]) | head(500)",
+            DEFAULT_LIMIT,
+            "table() has its own order, so write table([port, size], sortby=size, order=desc, limit=500) in place of sort(), table() and head().",
+            "kind=ship | table([port, size], sortby=size, order=desc, limit=500)",
+        ),
+        (
+            "kind=ship | sort(size, limit=1000) | table([port, size]) | head(500)",
+            SORT_HEAD,
+            "Use table([port, size], sortby=size, order=desc, limit=500) in place of table() and head() to set its order",
+            "kind=ship | table([port, size], sortby=size, order=desc, limit=500)",
+        ),
+        (
+            "kind=ship | sort(size) | table([port, size], limit=20) | head(500)",
+            DEFAULT_LIMIT,
+            "so write table([port, size], sortby=size, order=desc, limit=20) in place of sort(), table() and head().",
+            "kind=ship | table([port, size], sortby=size, order=desc, limit=20)",
+        ),
+        (
+            "kind=ship | sort(size) | port=west | table([port, size]) | head(500)",
+            DEFAULT_LIMIT,
+            "Write table([port, size], sortby=size, order=desc, limit=500) in place of table() and head(), and leave sort() out.",
+            "kind=ship | port=west | table([port, size], sortby=size, order=desc, limit=500)",
+        ),
+        (
+            "kind=ship | sort(size) | drop(size) | table([port]) | head(500)",
+            DEFAULT_LIMIT,
+            "Write sort(size, limit=500) in place of sort() and select([port]) in place of table() and head().",
+            "kind=ship | sort(size, limit=500) | drop(size) | select([port])",
         ),
     ]);
     advises(
@@ -1742,6 +2094,12 @@ fn sorts_in_a_row_are_one_sort_with_several_keys() {
             "so write table([port, size], sortby=[port, size], order=[desc, asc], limit=500) in place of both sorts and table().",
             "kind=ship | table([port, size], sortby=[port, size], order=[desc, asc], limit=500)",
         ),
+        (
+            "kind=ship | sort(size, order=asc) | sort(port) | table([port, size]) | head(500)",
+            DEFAULT_LIMIT,
+            "so write table([port, size], sortby=[port, size], order=[desc, asc], limit=500) in place of both sorts, table() and head().",
+            "kind=ship | table([port, size], sortby=[port, size], order=[desc, asc], limit=500)",
+        ),
     ]);
     // The first sort cuts the rows, so the second one orders fewer of them.
     advises(
@@ -1749,29 +2107,35 @@ fn sorts_in_a_row_are_one_sort_with_several_keys() {
         SORT_HEAD,
         "Use sort(port, limit=3)",
     );
+    // The first sort tells 1 from 01, so one key cannot stand for both sorts.
+    advises(
+        "kind=ship | sort([size, port], type=string) | sort(size) | head(3)",
+        SORT_HEAD,
+        "Use sort(size, limit=3)",
+    );
 }
 
 #[test]
 fn a_chart_is_scaled_on_the_field_it_returns() {
     const UNIT: &str = "CQL_CHART_UNIT";
-    for (function, unit, field) in [
-        ("function=count(as=hits), ", r#""MB""#, "hits"),
-        ("function=count(), ", r#""MB""#, "_count"),
-        ("", r#""MB""#, "_count"),
-        ("function=sum(size), ", r#""ms""#, "_sum"),
-        ("function=[sum(size), count()], ", r#""MB""#, "_sum"),
-        // The second unit belongs to the second function.
+    for (function, unit, field, divisor) in [
+        ("function=count(as=hits), ", "MB", "hits", "1000000"),
+        ("function=count(), ", "MB", "_count", "1000000"),
+        ("", "MB", "_count", "1000000"),
+        ("function=sum(size), ", "GB", "_sum", "1000000000"),
         (
-            "function=[count(), max(size)], ",
-            r#"["events", "MB"]"#,
-            "_max",
+            "function=sum(size), ",
+            "bytes/bucket to Ki bytes/bucket",
+            "_sum",
+            "1024",
         ),
-        ("function=selectLast([size]), ", r#""MB""#, "size"),
+        ("function=[sum(size), count()], ", "MB", "_sum", "1000000"),
+        ("function=selectLast([size]), ", "MB", "size", "1000000"),
     ] {
         for chart in ["timeChart", "bucket"] {
-            let scaled = format!("{field} := {field} / 1000000");
+            let scaled = format!("{field} := {field} / {divisor}");
             follows(&[(
-                &format!("kind=ship | {chart}({function}span=1d, unit={unit})"),
+                &format!("kind=ship | {chart}({function}span=1d, unit=\"{unit}\")"),
                 UNIT,
                 &format!(
                     "Leave out unit. For another scale, calculate after the chart, such as {scaled}."
@@ -1780,17 +2144,64 @@ fn a_chart_is_scaled_on_the_field_it_returns() {
             )]);
         }
     }
-    follows(&[(
-        r#"kind=ship | timeChart(function=sum(size, as=load), span=1d, unit="bytes to TB/day")"#,
-        UNIT,
-        "Leave out unit and calculate after the chart, such as load := load / 1000000000000.",
-        "kind=ship | timeChart(function=sum(size, as=load), span=1d) | load := load / 1000000000000",
-    )]);
-    advises(
-        r#"kind=ship | timeChart(function=sum(size, as="all loads"), span=1d, unit="MB")"#,
-        UNIT,
-        "For another scale, calculate after the chart.",
-    );
+    follows(&[
+        (
+            r#"kind=ship | timeChart(function=sum(size, as=load), span=1d, unit="bytes to TB")"#,
+            UNIT,
+            "Leave out unit and calculate after the chart, such as load := load / 1000000000000.",
+            "kind=ship | timeChart(function=sum(size, as=load), span=1d) | load := load / 1000000000000",
+        ),
+        // A rate per time also depends on the span, and the chart reads G.
+        (
+            r#"kind=ship | timeChart(function=sum(size, as=load), span=1h, unit="bytes to TB/day")"#,
+            UNIT,
+            "does not change the scale. Use the prefix G.",
+            r#"kind=ship | timeChart(function=sum(size, as=load), span=1h, unit="bytes to GB/day")"#,
+        ),
+        // The unit belongs to the second function, and the first one keeps its own.
+        (
+            r#"kind=ship | timeChart(function=[sum(size), max(size)], span=1h, unit=["bytes/bucket to Mbytes/day", "MB"])"#,
+            UNIT,
+            r#"Write a name such as "events" in its place. For another scale, calculate after the chart, such as _max := _max / 1000000."#,
+            r#"kind=ship | timeChart(function=[sum(size), max(size)], span=1h, unit=["bytes/bucket to Mbytes/day", "events"]) | _max := _max / 1000000"#,
+        ),
+    ]);
+    for (function, unit, advice) in [
+        // This name has no plain form in a calculation.
+        (
+            r#"sum(size, as="all loads")"#,
+            "MB",
+            "Leave out unit. For another scale, calculate after the chart.",
+        ),
+        // The chart takes the first letter for a prefix, but the name says nothing about a scale.
+        (
+            "sum(size)",
+            "ms",
+            "Leave out unit. For another scale, calculate after the chart.",
+        ),
+        // One division by the size of the prefix does not convert these.
+        (
+            "sum(size)",
+            "KB to MB",
+            "Leave out unit. For another scale, calculate after the chart.",
+        ),
+        (
+            "sum(size)",
+            "events/s to K events",
+            "Leave out unit. For another scale, calculate after the chart.",
+        ),
+        (
+            "sum(size)",
+            "TB to bytes",
+            "Leave out unit and calculate after the chart.",
+        ),
+    ] {
+        advises(
+            &format!("kind=ship | timeChart(function={function}, span=1d, unit=\"{unit}\")"),
+            UNIT,
+            advice,
+        );
+    }
 }
 
 #[test]
@@ -1864,6 +2275,30 @@ fn a_sql_statement_gives_its_own_columns_and_keys() {
             let repaired = check(&format!("{before}{form}"));
             assert_eq!(repaired.outcome, Outcome::Ready, "{form}: {repaired:?}");
         }
+    }
+    // SQL reads a word without quotes as a column.
+    for (condition, note) in [
+        (
+            "dock = pier",
+            "Write dock=pier | select([crew]). This compares with the text pier. For a field of that name, write test(dock == pier) as a step of its own.",
+        ),
+        (
+            "dock != pier AND load = 5",
+            "Write dock != pier AND load = 5 | select([crew]). This compares with the text pier. For a field of that name, write test(dock != pier) as a step of its own.",
+        ),
+        (
+            "dock = pier OR load = 5",
+            "Write (dock = pier OR load = 5) | select([crew]). This compares with the text pier.",
+        ),
+        ("dock = \"pier\"", "Write dock=\"pier\" | select([crew])."),
+        ("open = true", "Write open=true | select([crew])."),
+    ] {
+        let statement = format!("SELECT crew FROM ships WHERE {condition}");
+        let found = check(&statement).diagnostics;
+        assert!(
+            found.iter().any(|found| found.message.ends_with(note)),
+            "{statement}: {found:?}"
+        );
     }
     for (statement, advice) in [
         (

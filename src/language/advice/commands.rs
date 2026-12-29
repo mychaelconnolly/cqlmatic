@@ -113,7 +113,13 @@ pub(in crate::language) fn message(
             .zip(advice.intro)
             .find_map(|(form, intro)| {
                 let form = form.filter(|form| replacement_ready(query, range.clone(), form))?;
-                Some(format!("{intro} Write {form}.{}", folded_text_note(&form)))
+                // SQL reads a word without quotes as a column.
+                let note = if command.eq_ignore_ascii_case("select") {
+                    compared_word(&form).unwrap_or_default()
+                } else {
+                    folded_text_note(&form)
+                };
+                Some(format!("{intro} Write {form}.{note}"))
             })
             .unwrap_or_else(|| advice.why.into()),
     )
@@ -131,28 +137,47 @@ fn where_message(query: &str, range: Range<usize>, form: String) -> Option<Strin
     }
     let mut message = format!("Use a field comparison. Write {form}.");
     let pipeline = parser::read_query(&form)?;
-    if let Some((node, bare)) = parser::bare_comparisons(&pipeline, &form).first() {
-        let op = if bare.op == "=" { "==" } else { "!=" };
-        let word = &bare.word;
-        let test = format!("test({} {op} {word})", super::field_operand(&bare.field));
-        match pipeline.steps.as_slice() {
-            [Step::Filter(Filter::Compare { .. })] => {
-                if super::checked_filter_edit(query, range, &test) {
-                    message.push_str(&format!(" For the field {word}, write {test}."));
-                }
-            }
-            // Every term of an `and` can move into a step of its own, a term of an `or` cannot.
-            [Step::Filter(Filter::And(terms))]
-                if terms.iter().any(|term| std::ptr::eq(term, *node)) =>
-            {
-                message.push_str(&format!(
-                    " This compares with the text {word}. For a field of that name, write {test} as a step of its own."
-                ));
-            }
-            _ => message.push_str(&format!(" This compares with the text {word}.")),
+    if let [Step::Filter(Filter::Compare { .. })] = pipeline.steps.as_slice() {
+        if let Some((_, bare)) = parser::bare_comparisons(&pipeline, &form).first()
+            && let test = field_comparison(bare)
+            && super::checked_filter_edit(query, range, &test)
+        {
+            message.push_str(&format!(" For the field {}, write {test}.", bare.word));
         }
+    } else {
+        message.push_str(&compared_word(&form).unwrap_or_default());
     }
     Some(message)
+}
+
+fn field_comparison(bare: &parser::BareComparison) -> String {
+    let op = if bare.op == "=" { "==" } else { "!=" };
+    format!(
+        "test({} {op} {})",
+        super::field_operand(&bare.field),
+        bare.word
+    )
+}
+
+/// What the first step of `form` compares with, where that is a word that can also be a field.
+fn compared_word(form: &str) -> Option<String> {
+    let pipeline = parser::read_query(form)?;
+    let compared = parser::bare_comparisons(&pipeline, form);
+    let (node, bare) = compared.first()?;
+    let terms = match pipeline.steps.first()? {
+        // Every term of an `and` can move into a step of its own, a term of an `or` cannot.
+        Step::Filter(Filter::And(terms)) => terms.as_slice(),
+        Step::Filter(term) => std::slice::from_ref(term),
+        _ => &[],
+    };
+    let mut note = format!(" This compares with the text {}.", bare.word);
+    if terms.iter().any(|term| std::ptr::eq(term, *node)) {
+        note.push_str(&format!(
+            " For a field of that name, write {} as a step of its own.",
+            field_comparison(bare)
+        ));
+    }
+    Some(note)
 }
 
 pub(in crate::language) fn recognizes_step(query: &str, range: Range<usize>) -> bool {

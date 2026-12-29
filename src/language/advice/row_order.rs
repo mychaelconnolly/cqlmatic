@@ -115,10 +115,11 @@ impl<'a> RowOrder<'a> {
         {
             return None;
         }
-        let limit = row_cap(consumer, default_row_cap(kind))?.min(own_limit);
+        let (rows, cut) = asked_rows(steps, at)?;
+        let limit = rows.min(own_limit);
         let merged = self.merged()?;
         // The value of a parameter can change, so a limit from one has no form.
-        if takes_parameters(query, [consumer]) {
+        if takes_parameters(query, [consumer].into_iter().chain(cut)) {
             return None;
         }
         if takes_parameters(query, self.calls()) {
@@ -131,6 +132,11 @@ impl<'a> RowOrder<'a> {
                 None => self.limit_only(kind, limit, keeps_rows),
             };
         }
+        let (write, sorts) = (self.write(), self.shown());
+        let (joint, later, end) = match cut {
+            Some(_) => (",", "table() and head()".into(), ","),
+            None => (" and", format!("{kind}()"), ""),
+        };
         let resolved = catalog::resolve(&merged)?;
         let keys = match resolved.arguments.get("field") {
             Some(keys) => catalog::static_field_list(keys)?,
@@ -139,19 +145,19 @@ impl<'a> RowOrder<'a> {
         let kept = (keys.into_iter()).all(|key| between.iter().all(|step| leaves_value(step, key)));
         if kept && let Some(call) = ordered_rows(&merged, consumer, kind, limit, |_| true) {
             if !between.is_empty() {
-                let (write, sorts) = (self.write(), self.shown());
                 let rows = last_rows(kind);
                 return Some(format!(
-                    "{write} {call} in place of {kind}() and leave {sorts} out{rows}."
+                    "{write} {call} in place of {later}{end} and leave {sorts} out{rows}."
                 ));
             }
-            return Some(if self.several() {
-                self.replaced(&call, kind, between)
+            let write = if self.several() {
+                write
             } else {
-                format!(
-                    "table() has its own order, so write {call} in place of sort() and table()."
-                )
-            });
+                "table() has its own order, so write"
+            };
+            return Some(format!(
+                "{write} {call} in place of {sorts}{joint} {later}."
+            ));
         }
         if kind == "table" && keeps_rows {
             let call = ordered_rows(&merged, consumer, "head", limit, |_| true)?;
@@ -159,11 +165,7 @@ impl<'a> RowOrder<'a> {
             let columns = (*table.arguments.get("fields")?).clone();
             let select = Call::new("select", vec![unnamed(columns)]).render();
             return ready(&select).then(|| {
-                format!(
-                    "{} {call} in place of {} and {select} in place of table().",
-                    self.write(),
-                    self.shown()
-                )
+                format!("{write} {call} in place of {sorts} and {select} in place of {later}.")
             });
         }
         None
@@ -205,6 +207,19 @@ impl<'a> RowOrder<'a> {
             && ready(&format!("{name}([a], limit={limit})")))
         .then(|| format!("Set limit={limit} in {name}() and leave head() out."))
     }
+}
+
+/// The rows that the step at `at` asks for, together with a head() directly after a table().
+pub(in crate::language) fn asked_rows(steps: &[Step], at: usize) -> Option<(u64, Option<&Call>)> {
+    let (call, kind) = named(steps, at)?;
+    let cut = named(steps, at + 1)
+        .filter(|(_, next)| kind == "table" && *next == "head")
+        .map(|(head, _)| head);
+    let rows = match cut {
+        Some(head) => row_cap(call, Some(u64::MAX))?.min(row_cap(head, default_row_cap("head"))?),
+        None => row_cap(call, default_row_cap(kind))?,
+    };
+    Some((rows, cut))
 }
 
 fn last_rows(kind: &str) -> &'static str {
@@ -274,8 +289,13 @@ fn one_sort(sorts: &[&Call]) -> Option<Call> {
                 values => values.get(at).cloned(),
             };
             let name = catalog::static_field_name(key)?;
-            if !(keys.iter()).any(|[known, ..]| catalog::static_field_name(known) == Some(name)) {
-                keys.push([key.clone(), own(&order)?, own(&kind)?]);
+            let kind = own(&kind)?;
+            match (keys.iter()).find(|[known, ..]| catalog::static_field_name(known) == Some(name))
+            {
+                // Texts of the same number can differ, such as 1 and 01.
+                Some([.., known]) if known.text() != kind.text() => return None,
+                Some(_) => {}
+                None => keys.push([key.clone(), own(&order)?, kind]),
             }
         }
     }
