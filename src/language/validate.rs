@@ -5755,6 +5755,26 @@ impl Checker<'_> {
                 );
             }
         }
+        if matches!(spec.name, "join" | "defineTable")
+            && let Some(Value::Word(name) | Value::String(name)) = args.get("view")
+            && self.query.get(c.start..c.end).is_none_or(|text| {
+                !text.contains('?')
+                    || super::parser::call_without_defaults(text).is_ok_and(|call| {
+                        call.args.iter().any(|arg| {
+                            arg.name
+                                .as_deref()
+                                .is_some_and(|arg| spec.canonical_argument(arg) == "view")
+                                && matches!(arg.value, Value::Word(_) | Value::String(_))
+                        })
+                    })
+            })
+        {
+            self.info(
+                "CQL_TARGET_REQUIREMENT",
+                format!("{}() needs an existing repository or view named {}. Verify the name and access before running the search.", spec.name, quote(name)),
+                Some(c),
+            );
+        }
         if matches!(spec.name, "join" | "selfJoin" | "selfJoinFilter")
             && (self.enclosed_queries > 0 || !self.aggregate_parents.is_empty())
         {
