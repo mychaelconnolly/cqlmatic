@@ -3056,6 +3056,49 @@ fn argument_limits_for_format_directive_precision() {
 }
 
 #[test]
+fn zero_precision_float_formats_explain_scientific_notation() {
+    for (query, integer) in [
+        (r#"format("%.0f", field=size)"#, "%d"),
+        (r#"shown := format("%,.0f bytes", field=size)"#, "%,d"),
+        (r#"format("%1$+,020.00f", field=size)"#, "%1$+,020d"),
+        (r#"format("%s %<-.0f", field=size)"#, "%<-d"),
+        (r#"format("%% %.0f", field=size)"#, "%d"),
+        ("format(%.0f, field=size)", "%d"),
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        let advice = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_FORMAT_SCIENTIFIC")
+            .unwrap_or_else(|| panic!("{query}: {result:?}"));
+        assert_eq!(advice.severity, Severity::Info);
+        assert!(
+            advice
+                .message
+                .contains("above 1,000,000,000 or below -1,000,000,000")
+        );
+        assert!(advice.message.contains(&format!("Use {integer}")));
+    }
+    for query in [
+        r#"format("%f %.1f %.2f %,.12f", field=[a,b,c,d])"#,
+        r#"format("%%.0f %,d", field=size)"#,
+        r#"format("%s", field=size)"#,
+        r#"format("%d", field=size)"#,
+    ] {
+        let result = check(query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_FORMAT_SCIENTIFIC"),
+            "{query}: {result:?}"
+        );
+    }
+}
+
+#[test]
 fn a_minus_sign_in_a_time_window_points_to_the_future() {
     let advice = |query: &str, rewrite: &str| {
         let result = check(query);
