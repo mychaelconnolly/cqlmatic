@@ -3082,6 +3082,19 @@ impl Checker<'_> {
                             removed.clear();
                             present.clear();
                         }
+                        "lowercase"
+                            if args
+                                .get("field")
+                                .is_some_and(|value| catalog::sole_star(value)) =>
+                        {
+                            if catalog::lowercase_writes_names(&args) {
+                                projected = None;
+                                projected_origin = ProjectionOrigin::Projected;
+                                removed.clear();
+                                present.clear();
+                                self.written.clear();
+                            }
+                        }
                         "regex" => {
                             if let Some(pattern) = args.get("regex").and_then(|v| v.text()) {
                                 let captures = regex_outputs(pattern);
@@ -5667,22 +5680,14 @@ impl Checker<'_> {
         if spec.name == "lowercase"
             && let Some(value) = args.get("field")
         {
-            let rename = known_args
-                .get("include")
-                .and_then(|v| v.text())
-                .is_some_and(|v| matches!(v, "fields" | "both"));
+            let rename = catalog::lowercase_writes_names(&known_args);
             if rename {
-                self.emit("CQL_LOWERCASE_RETENTION", "The reference examples do not establish consistent old-name retention for finite field-name conversion. Verify target behavior before relying on the original names.", Some(c), true);
+                self.info("CQL_LOWERCASE_RETENTION", "With one name or a list the old field stays beside the new one, and with \"*\" names with capital letters are replaced.", Some(c));
             }
-            for field in catalog::fields(value) {
-                if field.contains(['*', '?']) {
-                    self.unsupported(
-                        "CQL_UNSUPPORTED_DYNAMIC_OUTPUT",
-                        "Wildcard mutation cannot establish a fixed set of mutable data fields.",
-                        Some(c),
-                        false,
-                    );
-                } else {
+            if catalog::sole_star(value) {
+                self.opaque_reads = true;
+            } else {
+                for field in catalog::fields(value) {
                     self.output_field(&if rename { field.to_lowercase() } else { field }, Some(c));
                 }
             }
@@ -6388,6 +6393,7 @@ impl Checker<'_> {
             if matches!(kind, "f" | "F" | "A")
                 && spec.argument_role(name) == catalog::ArgumentRole::InputField
                 && spec.name != "correlate"
+                && !(spec.name == "lowercase" && catalog::sole_star(value))
                 && !(spec.name.starts_with("time:")
                     && name == "timezoneField"
                     && args.contains_key("timezone"))
@@ -10318,18 +10324,15 @@ impl<'a> LiteralScan<'a> {
                             "lowercase" => {
                                 events.clear();
                                 if args
-                                    .get("include")
-                                    .and_then(|v| v.text())
-                                    .is_some_and(|mode| matches!(mode, "fields" | "both"))
-                                    && let Some(fields) = args.get("field")
+                                    .get("field")
+                                    .is_some_and(|value| catalog::sole_star(value))
                                 {
-                                    for old in catalog::fields(fields) {
-                                        if old.to_lowercase() != old {
-                                            live.remove(&old);
-                                        }
+                                    if catalog::lowercase_writes_names(args) {
+                                        live.reset_unknown();
                                     }
+                                } else {
+                                    step_output_writes(call, live);
                                 }
-                                step_output_writes(call, live);
                             }
                             _ if matches!(effect, Effect::Source | Effect::Correlation) => {
                                 events.clear();
@@ -10492,6 +10495,9 @@ impl<'a> LiteralScan<'a> {
         for (name, value) in &resolved.ordered {
             match spec.argument_role(name) {
                 catalog::ArgumentRole::InputField => {
+                    if spec.name == "lowercase" && catalog::sole_star(value) {
+                        continue;
+                    }
                     self.reads_by_query[query].extend(catalog::fields(value).into_iter().filter(
                         |field| !spec.field_pattern_argument(name) || !field.contains(['*', '?']),
                     ));

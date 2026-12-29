@@ -837,9 +837,7 @@ impl Function {
         if matches!(
             (self.name, name),
             ("defineTable" | "remoteTable", "include") | ("lowercase", "field")
-        ) && args
-            .get(name)
-            .is_some_and(|value| matches!(value.items(), [column] if all_columns(column)))
+        ) && args.get(name).is_some_and(|value| sole_star(value))
         {
             return false;
         }
@@ -1323,19 +1321,18 @@ pub fn output_writes(call: &Call) -> Option<OutputWrites> {
     }
     match spec.name {
         "lowercase" => {
-            let rename = args
-                .get("include")
-                .and_then(|v| v.text())
-                .is_some_and(|v| matches!(v, "fields" | "both"));
+            let rename = lowercase_writes_names(args);
             if let Some(value) = args.get("field") {
-                for field in fields(value) {
-                    if field.contains(['*', '?']) {
+                if sole_star(value) {
+                    if rename {
                         writes.dynamic_prefix = Some(String::new());
-                    } else {
-                        writes
-                            .fields
-                            .insert(if rename { field.to_lowercase() } else { field });
                     }
+                } else {
+                    writes.fields.extend(
+                        fields(value)
+                            .into_iter()
+                            .map(|field| if rename { field.to_lowercase() } else { field }),
+                    );
                 }
             }
         }
@@ -1565,6 +1562,16 @@ pub fn persisted_table_columns(args: &BTreeMap<String, &Value>) -> Option<BTreeS
 
 pub fn all_columns(value: &Value) -> bool {
     matches!(value, Value::String(s) | Value::Word(s) if s == "*")
+}
+
+pub(crate) fn sole_star(value: &Value) -> bool {
+    matches!(value.items(), [item] if all_columns(item))
+}
+
+pub(crate) fn lowercase_writes_names(args: &BTreeMap<String, &Value>) -> bool {
+    args.get("include")
+        .and_then(|value| value.text())
+        .is_some_and(|mode| matches!(mode, "fields" | "both"))
 }
 
 pub(crate) fn static_field_name(value: &Value) -> Option<&str> {
@@ -2315,19 +2322,7 @@ fn aggregate_value_outputs_with_time(
                                 }
                             }
                         } else if let Some(writes) = output_writes(call) {
-                            if writes.dynamic_prefix.is_some()
-                                || resolved.function.name == "lowercase"
-                                    && resolved
-                                        .arguments
-                                        .get("include")
-                                        .and_then(|value| value.text())
-                                        .is_some_and(|mode| matches!(mode, "fields" | "both"))
-                                    && resolved.arguments.get("field").is_some_and(|value| {
-                                        fields(value)
-                                            .iter()
-                                            .any(|field| *field != field.to_lowercase())
-                                    })
-                            {
+                            if writes.dynamic_prefix.is_some() {
                                 complete = false;
                             }
                             keeps_time |= writes.fields.contains(time);

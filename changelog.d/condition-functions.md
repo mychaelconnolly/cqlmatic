@@ -1,2 +1,3 @@
 - Check accepts named groups in direct `if()` and `test()` regex conditions and explains why they save no fields. A regex condition with `strict=false` now flags a test that matches every event.
 - Check explains why a pipeline function gives a calculation no value and names an output to use when known. It also explains how to assign the result of an expression directly and flags a default `parseXml()` condition that matches every event.
+- Check accepts `lowercase("*")`. With `include=fields` or `both`, it keeps the original names for explicit field lists and leaves the output names unknown when the call changes every field name.
