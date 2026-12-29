@@ -3740,6 +3740,12 @@ impl Checker<'_> {
                 message.push_str(&format!(
                     " objectArray:eval() keeps events even when the input array is missing. To route events by array, add an existence filter on an input member before the call, for example {example}=*."
                 ));
+            } else if let Some(joins) =
+                case_branches.and_then(|branches| split_branches(branches, index))
+            {
+                message = format!(
+                    "A ; starts a new branch, so the assignment after it is a branch that keeps every event, and later branches never run. To join it to the branch before it, write | in place of the ; before {joins}."
+                );
             } else {
                 message.push_str(" Move that branch last.");
             }
@@ -3865,6 +3871,16 @@ impl Checker<'_> {
         })
     }
 
+    /// Whether `text` follows a regex that ended early at a slash.
+    fn is_rest_of_regex(&self, text: &str) -> bool {
+        self.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "CQL_FILTER_GLUED_TEXT"
+                && (diagnostic.message.strip_prefix(advice::slips::REGEX_END)).is_some_and(|rest| {
+                    rest.strip_prefix(text)
+                        .is_some_and(|rest| rest.starts_with([',', '.']))
+                })
+        })
+    }
     fn check_or_free_text(&mut self, f: &Filter) {
         fn collect<'a>(xs: &'a [Filter], out: &mut Vec<&'a Filter>) {
             for x in xs {
@@ -3883,7 +3899,9 @@ impl Checker<'_> {
                     _ => None,
                 }) && let Some(text) = alternatives.iter().find_map(|x| match x {
                     Filter::Text(Pattern::Text(text))
-                        if text != "&&" && !self.is_borrowed_predicate_argument(text) =>
+                        if text != "&&"
+                            && !self.is_borrowed_predicate_argument(text)
+                            && !self.is_rest_of_regex(text) =>
                     {
                         Some(text.as_str())
                     }
@@ -12270,6 +12288,60 @@ fn retains_rows(step: &Step) -> bool {
             arms.iter().any(catch_all_arm) && arms.iter().all(|(_, arm)| retains_every_row(arm))
         }
     }
+}
+
+/// The first fields of the branches that a `;` in place of `|` split from the branch before them,
+/// where joining them leaves no branch that hides a later one.
+fn split_branches(branches: &[Pipeline], first: usize) -> Option<String> {
+    let mut assigned = BTreeSet::new();
+    let mut conditional = false;
+    let mut joins = vec![];
+    let mut kept = vec![];
+    for (index, branch) in branches.iter().enumerate() {
+        let fields: Vec<_> = (branch.steps.iter())
+            .map_while(|step| match step {
+                Step::Assign { field, .. } => Some(field),
+                _ => None,
+            })
+            .collect();
+        let only_assigns = !fields.is_empty() && fields.len() == branch.steps.len();
+        if only_assigns && conditional && fields.iter().all(|field| !assigned.contains(*field)) {
+            joins.push((field(fields[0]), index));
+        } else {
+            kept.push(retains_every_row(branch));
+            assigned.clear();
+            conditional = (branch.steps.first())
+                .is_some_and(|step| matches!(step, Step::Filter(_)) || filters_element(step, None));
+        }
+        assigned.extend(branch.steps.iter().filter_map(|step| match step {
+            Step::Assign { field, .. } => Some(field),
+            _ => None,
+        }));
+    }
+    if kept
+        .iter()
+        .position(|all| *all)
+        .is_some_and(|at| at + 1 < kept.len())
+    {
+        return None;
+    }
+    let (name, _) = joins.iter().find(|(_, index)| *index == first)?;
+    let list = |items: Vec<String>| match items.as_slice() {
+        [items @ .., last] if !items.is_empty() => format!("{} and {last}", items.join(", ")),
+        items => items.concat(),
+    };
+    Some(if joins.iter().all(|(other, _)| other == name) {
+        let branches = joins.iter().map(|(_, index)| (index + 1).to_string());
+        let word = if joins.len() == 1 {
+            "branch"
+        } else {
+            "branches"
+        };
+        format!("{name} in {word} {}", list(branches.collect()))
+    } else {
+        let named = |(name, index): &(String, usize)| format!("{name} in branch {}", index + 1);
+        list(joins.iter().map(named).collect())
+    })
 }
 
 /// Unlike a branch of `case`, an arm of `match` takes an event for good, also when its steps drop it.

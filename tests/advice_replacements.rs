@@ -936,3 +936,137 @@ fn a_bucket_that_should_round_the_time_is_replaced() {
         );
     }
 }
+
+#[test]
+fn a_semicolon_for_a_pipe_joins_the_assignment_to_its_branch() {
+    const UNREACHABLE: &str = "CQL_UNREACHABLE_BRANCH";
+    follows(&[
+        (
+            r#"case { code=1 | proto := "TCP"; phase := "built"; code=2 | proto := "UDP"; phase := "down"; * | proto := "other"; phase := "other" }"#,
+            UNREACHABLE,
+            "To join it to the branch before it, write | in place of the ; before phase in branches 2, 4 and 6.",
+            r#"case { code=1 | proto := "TCP" | phase := "built"; code=2 | proto := "UDP" | phase := "down"; * | proto := "other" | phase := "other" }"#,
+        ),
+        (
+            r#"case { in(code, values=[1, 2]) | a := 1; b := 2; c := 3; * | a := 0 }"#,
+            UNREACHABLE,
+            "write | in place of the ; before b in branch 2 and c in branch 3.",
+            r#"case { in(code, values=[1, 2]) | a := 1 | b := 2 | c := 3; * | a := 0 }"#,
+        ),
+    ]);
+    // A second value for the same field is a default in the wrong place.
+    for query in [
+        r#"case { code=1 | proto := "TCP"; proto := "other"; code=2 | proto := "UDP" }"#,
+        r#"case { code=1 | proto := "TCP"; * | phase := "other"; code=2 | proto := "UDP" }"#,
+        r#"case { proto := "other"; code=2 | proto := "UDP" }"#,
+    ] {
+        advises(query, UNREACHABLE, "Move that branch last.");
+    }
+}
+
+#[test]
+fn a_regex_that_ends_at_a_slash_shows_the_slash_escaped() {
+    const GLUED: &str = "CQL_FILTER_GLUED_TEXT";
+    follows(&[
+        (
+            r"agent=/core/1\.0/i",
+            GLUED,
+            r"The regex ends at the / before 1\.0/i. A slash inside a regex is written \/, so write /core\/1\.0/i.",
+            r"agent=/core\/1\.0/i",
+        ),
+        (
+            r"path=/a/1/b/",
+            GLUED,
+            r"so write /a\/1\/b/.",
+            r"path=/a\/1\/b/",
+        ),
+        (
+            r"url=/https?:\\/\\//i",
+            GLUED,
+            r"The regex ends at the / before \\//i, because \\ is an escaped backslash. Remove one backslash in front of each slash: write /https?:\/\//i.",
+            r"url=/https?:\/\//i",
+        ),
+        (
+            r"agent=/core/1\.0/i or agent=shell",
+            GLUED,
+            r"so write /core\/1\.0/i.",
+            r"agent=/core\/1\.0/i or agent=shell",
+        ),
+        (
+            r"agent=/core/-x",
+            GLUED,
+            r"The regex ends at the / before -x. Write a slash inside the regex as \/, or add a space for a separate filter.",
+            r"agent=/core\/-x/",
+        ),
+    ]);
+    for (query, explained) in [
+        (r"agent=/core/1\.0/i or agent=shell", false),
+        // A word of its own in the same place is still explained.
+        (r"agent=/core/ or shell", true),
+        (r"agent=/core/1\.0/i or shell or agent=x", true),
+    ] {
+        let found = codes(query).iter().any(|code| code == "CQL_OR_FREE_TEXT");
+        assert_eq!(found, explained, "{query}");
+    }
+}
+
+#[test]
+fn a_piece_of_json_is_a_comparison_or_one_text() {
+    const GLUED: &str = "CQL_FILTER_GLUED_TEXT";
+    let compare = r#"To compare the field, write _path="http". To search for it as one text, write "\"_path\":\"http\""."#;
+    for repaired in [r#"_path="http""#, r#""\"_path\":\"http\"""#] {
+        follows(&[(r#""_path":"http""#, GLUED, compare, repaired)]);
+    }
+    for repaired in ["status=200 kind=ship", r#""\"status\": 200" kind=ship"#] {
+        follows(&[(
+            r#""status": 200 kind=ship"#,
+            GLUED,
+            r#"write status=200. To search for it as one text, write "\"status\": 200"."#,
+            repaired,
+        )]);
+    }
+    follows(&[
+        (
+            r#""id":null"#,
+            GLUED,
+            r#"separately. To search for it as one text, write "\"id\":null"."#,
+            r#""\"id\":null""#,
+        ),
+        (
+            r#""note":"a\"b""#,
+            GLUED,
+            r#"write note="a\"b". To search for it as one text, write "\"note\":\"a\\\"b\""."#,
+            r#""\"note\":\"a\\\"b\"""#,
+        ),
+    ]);
+    // This is the value of a field, or not a piece of JSON.
+    for query in [r#"kind="a":"b""#, r#""_path"-old"#] {
+        advises(query, GLUED, "Put it inside the double quotes");
+    }
+}
+
+#[test]
+fn a_tag_with_two_signs_is_a_filter() {
+    const COMMENT: &str = "CQL_COMMENT_TEXT";
+    follows(&[
+        (
+            "##event.kind=alert",
+            COMMENT,
+            "A tag has one #. Write #event.kind.",
+            "#event.kind=alert",
+        ),
+        (
+            "##event.kind != alert | count()",
+            COMMENT,
+            "A tag has one #. Write #event.kind.",
+            "#event.kind != alert | count()",
+        ),
+    ]);
+    for query in [
+        "## event totals",
+        "##Totals = all of the events",
+        "##event.kind",
+    ] {
+        advises(query, COMMENT, "CQL line comments begin with //.");
+    }
+}

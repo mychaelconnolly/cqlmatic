@@ -3,6 +3,86 @@ use super::*;
 pub(in crate::language) const COMMENT: &str = "CQL_COMMENT_TEXT";
 pub(in crate::language) const FALLBACK: &str = "CQL_CASE_FALLBACK";
 
+/// How the advice about text after a regex starts.
+pub(in crate::language) const REGEX_END: &str = "The regex ends at the / before ";
+
+/// Advice for `tail`, the text directly after the closing slash of the regex that starts at `regex`.
+pub(in crate::language) fn regex_end(input: &str, regex: usize, tail: Range<usize>) -> String {
+    let source = &input[regex..tail.end];
+    let text = &input[tail.clone()];
+    let doubled = input[regex..tail.start].ends_with(r"\\/");
+    let cause = if doubled {
+        r", because \\ is an escaped backslash"
+    } else {
+        ""
+    };
+    let advice = match escaped_slashes(source) {
+        Some(repaired) if doubled => {
+            format!(r"Remove one backslash in front of each slash: write {repaired}.")
+        }
+        Some(repaired) => format!(r"A slash inside a regex is written \/, so write {repaired}."),
+        None => {
+            r"Write a slash inside the regex as \/, or add a space for a separate filter.".into()
+        }
+    };
+    format!("{REGEX_END}{text}{cause}. {advice}")
+}
+
+/// The regex from its first to its last slash, with every slash between them escaped.
+fn escaped_slashes(source: &str) -> Option<String> {
+    let (body, flags) = source.strip_prefix('/')?.rsplit_once('/')?;
+    if !parser::valid_literal_regex_flags(flags) {
+        return None;
+    }
+    let mut pattern = String::new();
+    let mut in_class = false;
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                let next = chars.next()?;
+                // `\\/` stands for an escaped slash, but in a class for both characters.
+                if next != '\\' || chars.peek() != Some(&'/') || in_class {
+                    pattern.extend(['\\', next]);
+                }
+            }
+            '/' => pattern.push_str(r"\/"),
+            _ => {
+                in_class = ch == '[' || in_class && ch != ']';
+                pattern.push(ch);
+            }
+        }
+    }
+    super::super::validate::regex_analysis(&pattern).ok()?;
+    Some(format!("/{pattern}/{flags}"))
+}
+
+/// `##name=value`, with two signs where a tag has one.
+fn doubled_tag(source: &str) -> Option<(usize, String)> {
+    let rest = source.strip_prefix("##")?;
+    let length = rest
+        .find(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-')))
+        .unwrap_or(rest.len());
+    let (name, after) = rest.split_at(length);
+    let operator = after.trim_start_matches([' ', '\t']);
+    let value = (operator.strip_prefix("!=")).or_else(|| operator.strip_prefix(['=', '<', '>']))?;
+    let words = value
+        .lines()
+        .next()?
+        .split('|')
+        .next()?
+        .split_whitespace()
+        .count();
+    // With spaces around the sign, only one value tells a filter from a sentence.
+    if !name.starts_with(|ch: char| ch.is_alphabetic() || ch == '_')
+        || words == 0
+        || operator.len() < after.len() && words > 1
+    {
+        return None;
+    }
+    Some((2 + length, format!("A tag has one #. Write #{name}.")))
+}
+
 /// Called at a filter token or where the parser expects the next stage separator.
 pub(in crate::language) fn comment_text(
     input: &str,
@@ -11,6 +91,11 @@ pub(in crate::language) fn comment_text(
 ) -> Option<(Range<usize>, String)> {
     let source = &input[at..];
     let head = &input[..at];
+    if at == stage
+        && let Some((length, message)) = doubled_tag(source)
+    {
+        return Some((at..at + length, message));
+    }
     let prefix = source
         .strip_prefix("--")
         .or_else(|| source.strip_prefix('#'))?;

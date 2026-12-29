@@ -2586,6 +2586,15 @@ impl<'a> Parser<'a> {
             let quoted = p.rest().starts_with('"');
             p.advise_explicit_colon(start);
             let pattern = p.pattern(true)?;
+            if quoted
+                && let Some((end, message)) = p.probe(start, Self::json_piece)
+                && let Some(glued) = (p.advisories.last_mut())
+                    .filter(|advice| advice.code == "CQL_FILTER_GLUED_TEXT")
+                && (glued.range.as_ref()).is_some_and(|range| range.start == p.pos)
+            {
+                glued.message = message;
+                glued.range = Some(start..end);
+            }
             if quoted {
                 p.advise_quoted_pattern(None, &pattern, "", start..p.pos);
             }
@@ -2781,6 +2790,48 @@ impl<'a> Parser<'a> {
             );
         }
     }
+    /// The end of a piece of JSON such as `"name":"value"`, and how to search for it.
+    fn json_piece(&mut self) -> Option<(usize, String)> {
+        let start = self.pos;
+        let name = self.string().ok()?;
+        self.space();
+        if !self.eat(":") {
+            return None;
+        }
+        self.space();
+        let at = self.pos;
+        let value = if self.rest().starts_with('"') {
+            let text = self.string().ok()?;
+            (!text.contains('*')).then(|| quote(&text))
+        } else {
+            let input = self.input;
+            let token = input[self.pos..].split(bare_pattern_delimiter).next()?;
+            self.pos += token.len();
+            if !(matches!(token, "true" | "false" | "null") || token.parse::<f64>().is_ok()) {
+                return None;
+            }
+            (token != "null").then(|| token.to_owned())
+        };
+        let end = self.pos;
+        let ends = |ch: char| ch.is_whitespace() || matches!(ch, ')' | '|' | '}' | ';');
+        if at == end
+            || name.is_empty()
+            || name.contains('*')
+            || !self.rest().is_empty() && !self.rest().starts_with(ends)
+        {
+            return None;
+        }
+        let compare = value.map_or_else(String::new, |value| {
+            format!(" To compare the field, write {}={value}.", field(&name))
+        });
+        Some((
+            end,
+            format!(
+                "This searches for each piece of the text separately.{compare} To search for it as one text, write {}.",
+                quote(&self.input[start..end])
+            ),
+        ))
+    }
     fn advise_literal_tail(&mut self, kind: LiteralTail) -> Result<()> {
         if matches!(kind, LiteralTail::Regex) && self.rest().starts_with('[') {
             let token = self
@@ -2845,7 +2896,10 @@ impl<'a> Parser<'a> {
                     "Put it inside the double quotes to match it as part of the pattern."
                 }
                 LiteralTail::Regex => {
-                    "Put it inside the regex to match it as part of the pattern, or add a space for a separate filter."
+                    let regex = self.regexes.last().map_or(start, |range| range.start);
+                    let message = slips::regex_end(self.input, regex, start..end);
+                    self.advise("CQL_FILTER_GLUED_TEXT", message, false, Some(start..end));
+                    return Ok(());
                 }
             };
             self.advise(

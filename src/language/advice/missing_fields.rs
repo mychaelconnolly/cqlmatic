@@ -218,7 +218,6 @@ impl MissingRead<'_> {
     fn kept(&self, at: usize, missing: &str) -> Option<String> {
         let step = &self.passed[at];
         let call = step.call.as_ref()?;
-        let resolved = catalog::resolve(call)?;
         let shown = self.shown(at)?;
         let name = field(missing);
         let moves = self.filters_earlier(missing, call);
