@@ -5,3 +5,4 @@
 - Advise on accept comments for nonblocking or unknown codes while continuing to block malformed comments and unanswered blocking warnings.
 - Explain when multi-row functions in one list lose combinations because shared fields have different values.
 - Keep the missing catch-all warning quiet for `case` and `match` blocks with a `*` branch that filters its own events.
+- Treat `rdns()` after a default-limit `table()` as a display step when the DNS limit covers the table rows.

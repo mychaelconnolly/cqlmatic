@@ -1134,3 +1134,34 @@ fn tail_without_event_time_gets_one_ordering_remedy() {
     );
     assert!(sort_head_message("sort(amount, limit=30) | tail(6)").contains("other end"));
 }
+
+#[test]
+fn table_before_dns_lookup_with_a_sufficient_limit_is_display_only() {
+    let table = "kind=sample | table([address, resource])";
+    for suffix in [
+        "",
+        " | rdns(address)",
+        " | rdns(address, limit=200)",
+        " | rdns(address, limit=800)",
+        " | reverseDns(address)",
+    ] {
+        let query = format!("{table}{suffix}");
+        let result = check(&query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        assert_eq!(
+            default_row_limit(&result),
+            Some(&Severity::Info),
+            "{query}: {result:?}"
+        );
+    }
+    for suffix in [" | rdns(address, limit=199)", " | rdns(address) | count()"] {
+        let query = format!("{table}{suffix}");
+        let result = check(&query);
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query}: {result:?}");
+        assert_eq!(
+            default_row_limit(&result),
+            Some(&Severity::Warning),
+            "{query}: {result:?}"
+        );
+    }
+}

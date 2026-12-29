@@ -2674,7 +2674,14 @@ impl Checker<'_> {
                         {
                             if !upstream.known {
                                 self.info("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit keeps at most 200 rows; CQLmatic cannot tell whether the earlier stages return more. Set limit=max (or an explicit limit) if they can."), Some(c));
-                            } else if later.iter().all(display_only) {
+                            } else if later.iter().all(|step| {
+                                display_only(step)
+                                    || name == "table"
+                                        && matches!(step.semantic().as_ref(), Step::Call(call)
+                                            if call.name.eq_ignore_ascii_case("rdns")
+                                                && row_cap(call, default_row_cap("rdns"))
+                                                    .is_some_and(|limit| limit >= cap))
+                            }) {
                                 self.info("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit returns at most 200 rows. Set limit=max (or an explicit limit) if more than 200 rows may be needed."), Some(c));
                             } else {
                                 self.emit("CQL_DEFAULT_ROW_LIMIT", format!("{name}() without limit keeps at most 200 rows, so later stages only see the first 200. Set limit=max (or an explicit limit), or move aggregation before {name}()."), Some(c), true);
