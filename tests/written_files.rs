@@ -414,16 +414,10 @@ fn capture_and_skill(home: &Home) {
     #[cfg(unix)]
     let server = ["/bin/cat"];
     #[cfg(windows)]
-    let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let findstr =
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/findstr.exe");
     #[cfg(windows)]
-    let server = [
-        powershell.to_str().unwrap(),
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        "[Console]::Out.Write([Console]::In.ReadToEnd())",
-    ];
+    let server = [findstr.to_str().unwrap(), "^"];
     let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"falcon_search_ngsiem","arguments":arguments}});
     let reply = json!({"jsonrpc":"2.0","id":1,"result":{"isError":false,"content":[{"type":"text","text":rows("another_id")}]}});
     let input = format!("{call}\n{reply}\n");
