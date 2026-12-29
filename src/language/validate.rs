@@ -2584,39 +2584,51 @@ impl Checker<'_> {
                                 }
                             },
                         );
-                        let call = self
-                            .ordering_advice(&p.steps[order..index], c, "table")
-                            .unwrap_or_else(|| {
-                                format!("table([...], sortby=FIELD, order=ORDER, limit={limit})")
-                            });
-                        let after_top = if producer == "top" { " after top" } else { "" };
-                        let advice = format!(
-                            " Use {call}{after_top} to set its order, or set the intended limit in {producer} and use select([...])."
-                        );
-                        if !row_cap_covers(&p.steps[..index], c, "table") {
-                            self.emit("CQL_SORT_HEAD", format!("table after {producer} does not keep its order and can return rows from the other end.{advice}"), Some(c), true);
-                        } else if producer == "sort"
-                            && !state.aggregated
-                            && !replaced
-                            && !removed.contains("@timestamp")
-                            && projected
-                                .as_ref()
-                                .is_none_or(|fields| fields.contains("@timestamp"))
-                            && p.steps[..order].iter().all(|step| {
-                                passes_rows_through(step)
-                                    || is_call(
-                                        step,
-                                        &["head", "tail", "sort", "table", "setTimeInterval"],
-                                    )
-                            })
+                        if producer == "sort"
+                            && p.steps[order + 1..index].iter().any(sequence_calculation)
                         {
                             self.info(
                                 "CQL_SORT_HEAD",
-                                format!(
-                                    "table keeps these rows and orders them by @timestamp.{advice}"
-                                ),
+                                format!("table can change the row order and cap the sequence result. Use table([...], sortby=FIELD, order=ORDER, limit={limit}) to set the table's order and row limit."),
                                 Some(c),
                             );
+                        } else {
+                            let call = self
+                                .ordering_advice(&p.steps[order..index], c, "table")
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "table([...], sortby=FIELD, order=ORDER, limit={limit})"
+                                    )
+                                });
+                            let after_top = if producer == "top" { " after top" } else { "" };
+                            let advice = format!(
+                                " Use {call}{after_top} to set its order, or set the intended limit in {producer} and use select([...])."
+                            );
+                            if !row_cap_covers(&p.steps[..index], c, "table") {
+                                self.emit("CQL_SORT_HEAD", format!("table after {producer} does not keep its order and can return rows from the other end.{advice}"), Some(c), true);
+                            } else if producer == "sort"
+                                && !state.aggregated
+                                && !replaced
+                                && !removed.contains("@timestamp")
+                                && projected
+                                    .as_ref()
+                                    .is_none_or(|fields| fields.contains("@timestamp"))
+                                && p.steps[..order].iter().all(|step| {
+                                    passes_rows_through(step)
+                                        || is_call(
+                                            step,
+                                            &["head", "tail", "sort", "table", "setTimeInterval"],
+                                        )
+                                })
+                            {
+                                self.info(
+                                    "CQL_SORT_HEAD",
+                                    format!(
+                                        "table keeps these rows and orders them by @timestamp.{advice}"
+                                    ),
+                                    Some(c),
+                                );
+                            }
                         }
                     }
                     if own_stages

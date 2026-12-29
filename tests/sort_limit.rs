@@ -1068,3 +1068,36 @@ fn ascending_event_time_agrees_with_head_and_tail_after_a_sequence() {
     let query = "sort(@timestamp, order=asc, limit=900) | neighbor([amount]) | @timestamp := amount | head(2)";
     assert!(sort_head_message(query).contains("Keep the full input"));
 }
+
+#[test]
+fn table_after_a_sorted_sequence_advises_on_its_own_order_and_limit() {
+    let sort = "kind=sample | sort([account, @timestamp], order=asc, limit=900)";
+    for sequence in [
+        "accumulate(sum(amount, as=running))",
+        "neighbor([device], prefix=prior)",
+        "slidingWindow(events=3, function=count())",
+        "slidingTimeWindow(span=5m, function=count())",
+    ] {
+        let query = format!("{sort} | {sequence} | account=* | table([@timestamp, account])");
+        let result = check(&query);
+        assert_eq!(result.outcome, Outcome::Ready, "{query}: {result:?}");
+        let note = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_SORT_HEAD")
+            .unwrap();
+        assert_eq!(note.severity, Severity::Info, "{query}: {note:?}");
+        assert!(
+            note.message
+                .contains("sortby=FIELD, order=ORDER, limit=200")
+        );
+        assert!(!note.message.contains("limit in sort"), "{note:?}");
+    }
+
+    let query = format!("{sort} | account=* | table([@timestamp, account])");
+    assert_eq!(check(&query).outcome, Outcome::NeedsFix, "{query}");
+    assert!(
+        sort_head_message(&query).contains("limit in sort"),
+        "{query}"
+    );
+}

@@ -1,1 +1,2 @@
 - Accept `head()` and `tail()` after an ascending sort on the original event time, including across sequence calculations.
+- Give display-order and limit advice for `table()` after a sorted sequence without blocking the query.
