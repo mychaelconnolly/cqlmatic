@@ -339,7 +339,7 @@ fn query_written_pipes_are_literal_in_raw_events_and_top_labels() {
         );
     }
     warns(
-        r#"createEvents(["oak"]) | note="owl|pine""#,
+        r#"createEvents(["oak|pine"]) | note := "oak" | note="owl|pine""#,
         "CQL_PATTERN_AS_TEXT",
         "note=/^(?:owl|pine)$/",
     );

@@ -4446,7 +4446,7 @@ impl Checker<'_> {
                         && let Some(intent) = self.quoted_intent(Some(field), pattern)
                     {
                         let form = intent.term(Some(field), op == "!=", false);
-                        self.emit("CQL_PATTERN_AS_TEXT", quoted_patterns::message(Some(&form), false), Some(call), true);
+                        self.quoted_pattern(Some(&form), intent.mixed_pipe_parts(), call);
                         reported_pattern = true;
                     } else if pattern.contains('*') {
                         self.info(
@@ -7490,6 +7490,7 @@ impl Checker<'_> {
             && let Some(values) = args.get("values")
         {
             let mut pattern = false;
+            let mut mixed_pipe = false;
             let mut piped = true;
             let ignore_case = args.get("ignoreCase").and_then(|v| v.boolean()) == Some(true);
             let terms = values
@@ -7499,16 +7500,20 @@ impl Checker<'_> {
                     if let Value::String(text) = value
                         && let Some(intent) = self.quoted_intent(Some(name), text)
                     {
-                        pattern = true;
-                        piped &= quoted_patterns::holds_pipe(Some(name), text);
-                        Some(intent.term(Some(name), negative, ignore_case))
-                    } else if ignore_case {
-                        None
-                    } else {
-                        let text = value.string_value()?;
-                        let op = if negative { "!=" } else { "=" };
-                        Some(format!("{}{op}{}", field(name), quote(&text)))
+                        if intent.mixed_pipe_parts() {
+                            mixed_pipe = true;
+                        } else {
+                            pattern = true;
+                            piped &= quoted_patterns::holds_pipe(Some(name), text);
+                            return Some(intent.term(Some(name), negative, ignore_case));
+                        }
                     }
+                    if ignore_case {
+                        return None;
+                    }
+                    let text = value.string_value()?;
+                    let op = if negative { "!=" } else { "=" };
+                    Some(format!("{}{op}{}", field(name), quote(&text)))
                 })
                 .collect::<Vec<_>>();
             if pattern {
@@ -7517,6 +7522,8 @@ impl Checker<'_> {
                     .collect::<Option<Vec<_>>>()
                     .map(|terms| terms.join(if negative { " " } else { " or " }));
                 self.quoted_pattern(form.as_deref(), piped, call);
+            } else if mixed_pipe {
+                self.quoted_pattern(None, true, call);
             }
         }
         if function == "wildcard"
@@ -7537,7 +7544,7 @@ impl Checker<'_> {
                 // An explicit glob can use a star where a regex has no preceding atom.
                 let ignore_case = args.get("ignoreCase").and_then(|v| v.boolean()) == Some(true);
                 let form = name.map(|name| intent.term(Some(name), negative, ignore_case));
-                let piped = quoted_patterns::holds_pipe(name, pattern);
+                let piped = intent.mixed_pipe_parts() || quoted_patterns::holds_pipe(name, pattern);
                 self.quoted_pattern(form.as_deref(), piped, call);
             }
         }
@@ -7557,7 +7564,7 @@ impl Checker<'_> {
                     _ => ("", ""),
                 };
                 let form = name.map(|name| intent.term_between(ends, Some(name), negative, false));
-                self.quoted_pattern(form.as_deref(), false, call);
+                self.quoted_pattern(form.as_deref(), intent.mixed_pipe_parts(), call);
             } else if let Some((message, blocks)) =
                 quoted_patterns::wildcard_substring(text, name, function)
             {

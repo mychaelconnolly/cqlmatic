@@ -570,6 +570,12 @@ impl Outputs {
                 unknown_writes: self.unknown_writes + 1,
                 ..Self::default()
             };
+            if args
+                .get("rawstring")
+                .is_some_and(|value| self.gives_pipe(value))
+            {
+                self.pipes.insert("@rawstring".into());
+            }
             self.raw_json = args.get("rawstring").and_then(|value| {
                 value
                     .items()
@@ -630,6 +636,16 @@ impl Outputs {
                         let kept = passed_on(call);
                         self.facts.retain(|name, _| kept.contains(name));
                     }
+                }
+                if spec.name == "top"
+                    && text("rest").is_some_and(|rest| rest.contains('|'))
+                    && let Some(fields) = args
+                        .get("field")
+                        .and_then(|v| catalog::static_field_list(v))
+                    && let [name] = fields.as_slice()
+                    && !catalog::top_value_fields(args).contains(*name)
+                {
+                    self.pipes.insert((*name).into());
                 }
                 // Group keys keep their text. Each function inside writes its own.
                 for inner in aggregates(call) {

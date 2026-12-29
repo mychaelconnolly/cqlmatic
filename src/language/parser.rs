@@ -2746,7 +2746,7 @@ impl<'a> Parser<'a> {
                     intent.term(field, op == "!=", false)
                 }
             });
-            let piped = quoted_patterns::holds_pipe(field, text);
+            let piped = intent.mixed_pipe_parts() || quoted_patterns::holds_pipe(field, text);
             self.advisories.push(Advisory {
                 code: "CQL_PATTERN_AS_TEXT",
                 message: quoted_patterns::message(form.as_deref(), piped),
