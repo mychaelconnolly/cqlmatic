@@ -297,7 +297,8 @@ fn inventory(home: &Home) {
     );
     home.call("check --json --file query.cql", None, 0, STATE);
 
-    let hash = cqlmatic::sha256_hex(home.path(STATE).to_string_lossy().as_bytes());
+    let state = std::path::absolute(home.path(STATE)).unwrap();
+    let hash = cqlmatic::sha256_hex(state.to_string_lossy().as_bytes());
     let run = format!("{MAP}/inventory-{}-discovery-1", &hash[..12]);
     let relay = format!("{STATE} {run}/relay-state.json");
     let prepare = format!(
