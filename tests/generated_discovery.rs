@@ -6,11 +6,12 @@ mod cli_support;
 
 use cli_support::IsolatedProfile;
 use cqlmatic::{
+    app,
     census_conflicts::{self, MergePlan},
-    contracts::{Diagnostic, Scope},
+    contracts::{Diagnostic, Outcome, Scope},
     discovery::{self, DiscoverRequest, ListingCoverage, Origin},
     environment::{self, Pack},
-    language::ast::{Call, Filter, Pattern, Step, Value as Arg},
+    language::ast::{self, Call, Filter, Pattern, Step, Value as Arg},
     language::parser,
     mcp::{self, StepOutput, Transport},
     network::{SearchBackend, SignInFailure},
@@ -463,7 +464,7 @@ fn check_claims(
         let ids: Vec<String> = serde_json::from_value(record["provenance_ids"].clone()).unwrap();
         let (evidence, counted) = (&record["evidence"], seen(&ids[0], None));
         prop_assert!(!counted.is_empty(), "no events: {record}");
-        let window = &proofs[&*ids[0]]["observation_window"];
+        let window = proofs[&*ids[0]]["observation_window"].as_str().unwrap();
         prop_assert_eq!(&evidence["observation_window"], window);
 
         let mut fields = BTreeMap::new();
@@ -506,12 +507,25 @@ fn check_claims(
             fields.insert(name, (field, !searches.is_empty()));
         }
 
-        // A complete list of fields has every name of its window.
+        // A complete list of fields has every name of its window. In the map of one run that is the
+        // window of the count, unless the map names another one.
+        let id = record["id"].as_str().unwrap();
+        let lists = |p: &&str| {
+            let parts: Vec<_> = p.split(':').collect();
+            parts.get(4) == Some(&"fieldset") && parts.get(3).copied() == id.split(':').nth(2)
+        };
+        let newest = |p: &&str| {
+            let proof = &proofs[p];
+            let window = proof["observation_window"].as_str().unwrap();
+            let end = window.split_once('/').unwrap().1;
+            (end.to_owned(), proof["retrieved_at"].to_string())
+        };
+        let listed = proofs.keys().copied().filter(lists).max_by_key(newest);
         let listing = discovery::source_listing_coverage(map, &ids);
-        if evidence["discovery_depth"] != "sources-only" && listing == ListingCoverage::Complete {
+        if let Some(listed) = listed.filter(|_| listing == ListingCoverage::Complete) {
             let sampled = discovery::sampled_listings(map);
-            let window = sampled.get(record["id"].as_str().unwrap());
-            let events = seen(&ids[0], window.map(|window| window.as_ref()));
+            let (when, whole) = fresh.map_or((listed, None), |_| (&*ids[0], Some(window)));
+            let events = seen(when, sampled.get(id).map(String::as_str).or(whole));
             for name in events.iter().flat_map(|e| e.fields.keys()) {
                 let Some((field, valued)) = fields.get(name) else {
                     return Err(TestCaseError::fail(format!("{source:?} lacks {name:?}")));
@@ -526,20 +540,152 @@ fn check_claims(
             }
         }
 
-        // A list of values that is not cut off has every value, and no list has another value.
+        // A list of values that is not cut off has every value of the newest window, if the newest
+        // run counted the field. No list has a value that never was. A list that an older run made
+        // can be short and still incomplete.
         let ever: Vec<_> = service.0.iter().filter(|e| belongs(e, &source)).collect();
         let kinds = record["relationship"]["record_kinds"].as_array();
         for kind in kinds.into_iter().flatten() {
             let (name, listed) = (kind["field"].as_str().unwrap(), texts(&kind["values"]));
             let (then, ever) = (values_of(&counted, name), values_of(&ever, name));
-            // Left out: lists that a second run kept from the first. They stay "not cut off",
-            // although nobody listed the values in the newer window.
             let cut = kind["truncated"] == true;
-            let all = fresh.is_none() || then.keys().all(|v| listed.contains(v));
-            let right = if cut { listed.len() >= 50 } else { all };
+            let all = then.keys().all(|v| listed.contains(v));
+            let right = if cut {
+                fresh.is_none() || listed.len() >= 50
+            } else {
+                all || fresh.is_none() && !counts(record, name)
+            };
             prop_assert!(right, "{kind}, but the events have {then:?}");
             let known = listed.iter().all(|v| ever.contains_key(v));
             prop_assert!(known, "never seen: {kind}");
+        }
+        let alone = alone(map, record);
+        for event in &counted {
+            check_filters(&alone, fresh.is_some(), event)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the newest run of a source counted a field. Its first search groups by the dataset, unless
+/// the run only counts events.
+fn counts(source: &Value, field: &str) -> bool {
+    let measured = &source["evidence"]["measured_fields"];
+    measured.is_array() && (field == "#event.dataset" || texts(measured).contains(&field))
+}
+
+fn lists(source: &Value) -> impl Iterator<Item = &Value> {
+    let kinds = source["relationship"]["record_kinds"].as_array();
+    kinds.into_iter().flatten()
+}
+
+/// The map with one source. Another source can have an older map.
+fn alone(map: &Pack, source: &Value) -> Pack {
+    let mut data = map.data.clone();
+    data.sources.retain(|other| other["id"] == source["id"]);
+    data.fields.retain(|f| f["source_id"] == source["id"]);
+    let fields: BTreeSet<_> = data.fields.iter().map(|f| f["id"].to_string()).collect();
+    data.values
+        .retain(|v| fields.contains(&v["field_id"].to_string()));
+    Pack::new(map.environment.clone(), map.created_at.clone(), data).unwrap()
+}
+
+/// Filters on the values of an event that the newest run counted. The program may not doubt a value
+/// of a field that this run counted, and may not stop at a value of another field.
+fn check_filters(map: &Pack, fresh: bool, event: &Events) -> Result<(), TestCaseError> {
+    let source = &map.data.sources[0];
+    let mut listed: BTreeSet<_> = lists(source)
+        .map(|k| k["field"].as_str().unwrap())
+        .collect();
+    listed.extend(["#repo", "#type", "#event.dataset"]);
+    let own = event.fields.iter();
+    let own = own.filter(|(name, _)| listed.contains(&***name));
+    let selects = |name: &str| {
+        let key = name.trim_start_matches('#');
+        ["repo", "type"].contains(&key) && !source["selectors"][key].is_null()
+    };
+    let (counted, other): (Vec<_>, Vec<_>) =
+        own.partition(|(name, _)| fresh || selects(name) || counts(source, name));
+    for (fields, all) in [(counted.clone(), false), ([counted, other].concat(), true)] {
+        let filters = fields.iter();
+        let filters = filters.map(|(name, value)| format!("{}={}", ast::field(name), json!(value)));
+        let filters = filters.collect::<Vec<_>>().join(" ");
+        let request = json!({"schema_version":1,"query":filters + " | count()","context":{}});
+        let result = app::check(serde_json::from_value(request.clone()).unwrap(), Some(map));
+        let wrong = result.diagnostics.iter().find(|d| {
+            let doubts = ["CQL_UNLISTED_VALUE", "No mapped source matches"];
+            let doubts = doubts.iter().any(|t| d.code == *t || d.message.contains(t));
+            // Left out: a tag value that is new since the last list. The program stops when it looks
+            // like a misspelling or names a type outside the map, as it does at a new field name.
+            let stops = app::is_unanswered_blocking(d);
+            if all {
+                stops && d.code != "CQL_UNMAPPED_SOURCE"
+            } else {
+                stops || doubts || result.outcome != Outcome::Ready
+            }
+        });
+        prop_assert!(wrong.is_none(), "{request}: {wrong:?} from {source}");
+    }
+    Ok(())
+}
+
+/// A run changes no list of a field that it did not count. When it only counted events, the program
+/// says the same as before about a field name and a value that never were.
+fn check_older(before: &Pack, run: &Pack, map: &Pack) -> Result<(), TestCaseError> {
+    for source in &map.data.sources {
+        let of = |map: &Pack| {
+            let mut sources = map.data.sources.iter();
+            sources.find(|other| other["id"] == source["id"]).cloned()
+        };
+        let (Some(first), Some(second)) = (of(before), of(run)) else {
+            continue;
+        };
+        let count = |record: &Value| record["provenance_ids"][0] == source["provenance_ids"][0];
+        let (older, held, newest, last) = if count(&second) {
+            (first, before, second, run)
+        } else {
+            (second, run, first, before)
+        };
+        for new in lists(&newest) {
+            let kept = lists(source).any(|kind| {
+                let more = texts(&kind["values"]).starts_with(&texts(&new["values"]));
+                kind["field"] == new["field"] && more && kind["truncated"] == new["truncated"]
+            });
+            prop_assert!(kept, "{new} changed in {source}");
+        }
+        let named = |kind: &Value| lists(&newest).any(|new| new["field"] == kind["field"]);
+        // An event can arrive after the count and before the search for its tag.
+        let saw = |name: &str| {
+            let mut fields = last.data.fields.iter();
+            let tag = |f: &Value| if f["is_tag"] == true { "#" } else { "" };
+            fields.any(|f| {
+                let own = format!("{}{}", tag(f), f["path"].as_str().unwrap());
+                f["source_id"] == source["id"] && own == name && f["coverage"]["observed"] == true
+            })
+        };
+        for kind in lists(&older) {
+            let name = kind["field"].as_str().unwrap();
+            let looked_at = named(kind) || counts(&newest, name) || saw(name);
+            let kept = lists(source).any(|other| other == kind);
+            prop_assert!(looked_at || kept, "{kind} changed in {source}");
+        }
+        if newest["evidence"]["discovery_depth"] == "sources-only" {
+            let sets = |record: &Value| record["relationship"]["datasets"].clone();
+            prop_assert_eq!(sets(&older), sets(source));
+            let (held, map) = (alone(held, source), alone(map, source));
+            for filter in [
+                "never=1",
+                "event.action=never",
+                "#event.kind=never",
+                "#type=never",
+            ] {
+                let codes = |map: &Pack| {
+                    let (ready, said) = answer(map, filter, false);
+                    let codes = said.lines().map(|line| line.split(':').next().unwrap());
+                    (ready, codes.map(str::to_owned).collect::<Vec<_>>())
+                };
+                prop_assert_eq!(codes(&held), codes(&map));
+            }
         }
     }
     Ok(())
@@ -551,15 +697,23 @@ fn facts(map: &Pack) -> BTreeSet<String> {
     let sources = data.sources.iter().map(|s| {
         let (evidence, window) = (&s["evidence"], &s["evidence"]["observation_window"]);
         let (id, seen) = (&s["id"], &evidence["observed"]);
-        format!("{id} {} {window} {seen}", s["selectors"])
+        let lists = &s["relationship"];
+        let (sets, kinds) = (&lists["datasets"], &lists["record_kinds"]);
+        format!("{id} {} {window} {seen} {sets} {kinds}", s["selectors"])
     });
     let fields = data.fields.iter().map(|f| {
-        let (window, status) = (&f["observation_window"], &f["refresh_status"]);
+        let (mut window, status) = (&f["observation_window"], &f["refresh_status"]);
+        // Left out: when a field was listed that no run counted. An import applies only counts.
+        if f["coverage"]["observed"].is_null() {
+            window = &Value::Null;
+        }
         format!("{} {} {window} {status}", f["id"], f["coverage"])
     });
     let values = data.values.iter();
     let values = values.map(|v| format!("{}={}", v["field_id"], v["value"]));
-    sources.chain(fields).chain(values).collect()
+    let samples = discovery::sampled_listings(map).into_iter();
+    let samples = samples.map(|(source, window)| format!("{source} lists fields of {window}"));
+    sources.chain(fields).chain(values).chain(samples).collect()
 }
 
 /// All that a map says about a source, with the proofs in place of their IDs.
@@ -646,6 +800,19 @@ fn check_import(before: Option<&Pack>, map: &Pack) -> Result<(), TestCaseError> 
         }
     }
     Ok(())
+}
+
+/// Imports the sources of one run into the map of another.
+fn import(one: &Pack, other: &Pack) -> Result<Pack, TestCaseError> {
+    let sources = other.data.sources.iter();
+    let measured = sources.map(|s| s["id"].as_str().unwrap().to_owned());
+    fails(environment::import_update(one, other, &measured.collect())).map(|import| import.pack)
+}
+
+/// Imports two runs into each other. The order may not matter.
+fn check_order(first: &Pack, second: &Pack) -> Result<(), TestCaseError> {
+    let (one, other) = (import(first, second)?, import(second, first)?);
+    same_facts("the order of the imports", &one, &other)
 }
 
 /// Names of fields. Some are words that the program uses in its own searches.
@@ -811,6 +978,7 @@ fn a_run_ends_with_a_map_that_says_what_the_searches_returned() {
         let service = Service(events);
         let dir = on_disk.then(|| IsolatedProfile::new("discovery"));
         let mut held: Option<Pack> = None;
+        let mut earlier: Option<Pack> = None;
         for (begin, mut run) in RUNS.into_iter().zip(runs) {
             run.at_once = if on_disk { 1 } else { run.at_once };
             let request = &run.request;
@@ -839,7 +1007,13 @@ fn a_run_ends_with_a_map_that_says_what_the_searches_returned() {
                 panic!("nothing is skipped");
             };
             check_claims(&service, &map, None)?;
+            if let Some(held) = &held {
+                check_older(held, &candidate, &map)?;
+            }
             check_import(held.as_ref(), &map)?;
+            if let Some(earlier) = &earlier {
+                check_order(earlier, &candidate)?;
+            }
             if let Some(dir) = &dir {
                 let step = fails(relay(&service, request, begin, dir.path()))?;
                 let ends = &step.diagnostics;
@@ -862,6 +1036,7 @@ fn a_run_ends_with_a_map_that_says_what_the_searches_returned() {
             }
             hits.set(counts);
             held = Some(*map);
+            earlier = Some(candidate);
         }
         Ok(())
     });
@@ -942,6 +1117,264 @@ fn a_list_of_fields_that_was_cut_off_is_not_complete() {
     let map = discover(&service, &run, RUNS[0]).unwrap();
     assert!(map.data.fields.len() >= NAMES_AT_MOST);
     check_claims(&service, &map, Some(&run.request)).unwrap();
+}
+
+/// A run of `alpha_repo` over its first or second day.
+fn day(service: &Service, day: i64, begin: i64, more: Value) -> Pack {
+    let mut request = request((day - 1) * DAY, day * DAY, more);
+    request.sources = vec![Scope {
+        repo: Some("alpha_repo".into()),
+        ..Scope::default()
+    }];
+    let run = Run {
+        request,
+        at_once: 0,
+    };
+    discover(service, &run, begin).unwrap()
+}
+
+/// A full run over the first day and another run over the second one, joined in every way.
+fn two_days(service: &Service, kinds: &[&str], more: Value) -> Vec<Pack> {
+    let first = day(service, 1, RUNS[0], json!({"kind_fields":kinds}));
+    let second = day(service, 2, RUNS[1], more);
+    let merged = census_conflicts::plan_merge(Some(&first), &second, false).unwrap();
+    let MergePlan::Updated { pack: merged, .. } = merged else {
+        panic!("nothing is skipped");
+    };
+    let mut maps = vec![*merged];
+    maps.push(import(&first, &second).unwrap());
+    maps.push(import(&second, &first).unwrap());
+    maps.push(import(&first, &maps[0]).unwrap());
+    maps.push(import(&second, &maps[0]).unwrap());
+    maps
+}
+
+/// What the program says about a query with a map: whether it accepts it, and its messages.
+fn answer(map: &Pack, filters: &str, observed: bool) -> (bool, String) {
+    let request = json!({"schema_version":1,"query":format!("{filters} | count()"),
+        "context":{"require_observed":observed}});
+    let result = app::check(serde_json::from_value(request).unwrap(), Some(map));
+    let said = result.diagnostics.iter();
+    let said = said.map(|d| format!("{}: {}\n", d.code, d.message));
+    (result.outcome == Outcome::Ready, said.collect())
+}
+
+/// The second run counted a tag on every event. The first run saw no event with it.
+#[test]
+fn a_newer_count_wins_over_an_older_empty_list() {
+    let failure = [("#event.outcome", "failure"), ("#event.dataset", "two")];
+    let service = Service(vec![
+        event("alpha_repo", 100, 0, 9, &[]),
+        event("alpha_repo", DAY + 100, 0, 9, &failure),
+    ]);
+    for map in &two_days(&service, &[], json!({})) {
+        for filter in ["#event.outcome=failure", "#event.dataset=two"] {
+            let filters = format!("#repo=alpha_repo {filter}");
+            for observed in [false, true] {
+                assert_eq!(answer(map, &filters, observed), (true, String::new()));
+            }
+        }
+    }
+}
+
+/// The sources of two days. Each day has values of its own.
+fn changing() -> Service {
+    let event = |at, action, count, own: &'static str| {
+        let more = [
+            ("event.action", action),
+            ("custom kind", own),
+            ("#event.module", own),
+            ("#event.dataset", own),
+            (own, "yes"),
+        ];
+        event("alpha_repo", at, 0, count, &more)
+    };
+    Service(vec![
+        event(100, "log on", 9, "one"),
+        event(100, "log off", 5, "one"),
+        event(DAY + 100, "other", 9, "two"),
+    ])
+}
+
+/// The values of a field in a map, and whether the list lacks some.
+fn list(map: &Pack, field: &str) -> (Value, bool) {
+    let kind = lists(&map.data.sources[0]).find(|kind| kind["field"] == field);
+    let kind = kind.unwrap_or_else(|| panic!("no list of {field}"));
+    (kind["values"].clone(), kind["truncated"] == true)
+}
+
+/// A run that only counts events looks at no name and no value.
+#[test]
+fn a_count_of_the_sources_changes_no_list() {
+    for map in &two_days(
+        &changing(),
+        &["custom kind"],
+        json!({"depth":"sources-only"}),
+    ) {
+        let actions = json!(["log on", "log off"]);
+        assert_eq!(list(map, "event.action"), (actions, false));
+        assert_eq!(list(map, "custom kind"), (json!(["one"]), false));
+        assert_eq!(list(map, "#event.outcome"), (json!([]), false));
+        let relationship = &map.data.sources[0]["relationship"];
+        assert_eq!(relationship["datasets"], json!(["one"]));
+
+        // A value of the second day is not in the lists. That is a warning and stops nothing.
+        for observed in [false, true] {
+            let (ready, said) = answer(map, "#repo=alpha_repo event.action=other", observed);
+            let warning = "CQL_UNLISTED_VALUE: The map does not list event.action=other. It lists";
+            assert!(ready && said.starts_with(warning), "{said}");
+        }
+        for tag in ["#event.module", "#event.dataset"] {
+            let (ready, said) = answer(map, &format!("#repo=alpha_repo {tag}=two"), false);
+            assert!(ready && said.contains("No mapped source matches"), "{said}");
+        }
+        let (ready, said) = answer(map, "#repo=alpha_repo never=yes", false);
+        assert!(!ready && said.starts_with("CQL_UNMAPPED_FIELD"), "{said}");
+    }
+}
+
+/// The second run counted two fields and listed none of their values. One of them had no event. The
+/// run did not look at another field.
+#[test]
+fn an_older_list_of_a_counted_field_is_not_complete() {
+    let service = changing();
+    let kinds = ["custom kind", "one"];
+    let counted = json!([{"source":{"repo":"alpha_repo"},"fields":kinds}]);
+    let more = json!({"population_fields":counted,"partial_listing":true});
+    let maps = two_days(&service, &kinds, more);
+    for map in &maps {
+        assert_eq!(list(map, "custom kind"), (json!(["one"]), true));
+        assert_eq!(list(map, "one"), (json!(["yes"]), true));
+        let actions = json!(["log on", "log off"]);
+        assert_eq!(list(map, "event.action"), (actions, false));
+        assert_eq!(list(map, "#event.module"), (json!(["two", "one"]), false));
+        for field in ["\"custom kind\"", "#event.module", "#event.dataset"] {
+            for value in ["one", "two"] {
+                let filters = format!("#repo=alpha_repo {field}={value}");
+                let (ready, said) = answer(map, &filters, false);
+                let doubts = ["CQL_UNLISTED_VALUE", "No mapped source matches"];
+                let doubts = doubts.iter().any(|text| said.contains(text));
+                assert!(ready && !doubts, "{said}");
+            }
+        }
+        // An older list of one value asks for no other filter.
+        let filters = "#repo=alpha_repo #event.module=two #event.dataset=two";
+        assert_eq!(answer(map, filters, true), (true, String::new()));
+    }
+
+    // The next run that lists the field knows its values of now, and those that were seen before.
+    let more = json!({"kind_fields":["custom kind"]});
+    let last = day(&service, 2, RUNS[1] + 100, more);
+    let map = import(&maps[0], &last).unwrap();
+    assert_eq!(list(&map, "custom kind"), (json!(["two", "one"]), false));
+    let (_, said) = answer(&map, "#repo=alpha_repo \"custom kind\"=never", false);
+    assert!(said.contains("CQL_UNLISTED_VALUE"), "{said}");
+}
+
+/// A map of two runs, and the run between them or a later run over an older window. The source in the
+/// map names only what its newest run measured, and that run only counted events.
+#[test]
+fn a_map_of_several_runs_keeps_what_each_run_counted() {
+    let tagged = [("#event.outcome", "failure"), ("custom kind", "two")];
+    let service = Service(vec![
+        event("alpha_repo", 100, 0, 9, &[("custom kind", "one")]),
+        event("alpha_repo", DAY + 100, 0, 9, &tagged),
+    ]);
+    let kinds = json!({"kind_fields":["custom kind"]});
+    let count = day(&service, 2, RUNS[1] + 100, json!({"depth":"sources-only"}));
+    let several = import(&day(&service, 2, RUNS[1], json!({})), &count).unwrap();
+    let first = day(&service, 1, RUNS[0], kinds.clone());
+    let late = day(&service, 1, RUNS[1] + 200, kinds.clone());
+    let merged = census_conflicts::plan_merge(Some(&several), &late, false).unwrap();
+    let MergePlan::Updated { pack: merged, .. } = merged else {
+        panic!("nothing is skipped");
+    };
+    let imports = [(&first, &several), (&several, &first)];
+    let imports = imports.map(|(one, other)| import(one, other).unwrap());
+    for map in imports.iter().chain([&*merged]) {
+        assert_eq!(list(map, "custom kind"), (json!(["one"]), true));
+        let filters = "#repo=alpha_repo #event.outcome=failure";
+        assert_eq!(answer(map, filters, true), (true, String::new()));
+    }
+
+    // The run between them counted the fields after the first run listed them.
+    let several = import(&first, &count).unwrap();
+    let between = day(&service, 2, RUNS[1], json!({}));
+    for (one, other) in [(&between, &several), (&several, &between)] {
+        let map = import(one, other).unwrap();
+        assert_eq!(list(&map, "custom kind"), (json!(["one"]), true));
+        let filters = "#repo=alpha_repo #event.outcome=failure";
+        assert_eq!(answer(&map, filters, true), (true, String::new()));
+    }
+
+    // Here the list is newer than the count of the field.
+    let several = import(&day(&service, 1, RUNS[0], json!({})), &count).unwrap();
+    let between = day(&service, 2, RUNS[1], kinds);
+    for (one, other) in [(&between, &several), (&several, &between)] {
+        let map = import(one, other).unwrap();
+        assert_eq!(list(&map, "custom kind"), (json!(["two"]), false));
+    }
+
+    // The run between them saw that no event has the tag now.
+    let service = Service(vec![
+        event("alpha_repo", 100, 0, 9, &tagged),
+        event("alpha_repo", DAY + 100, 0, 9, &[]),
+    ]);
+    let count = day(&service, 2, RUNS[1] + 100, json!({"depth":"sources-only"}));
+    let several = import(&day(&service, 1, RUNS[0], json!({})), &count).unwrap();
+    let between = day(&service, 2, RUNS[1], json!({}));
+    for (one, other) in [(&between, &several), (&several, &between)] {
+        let map = import(one, other).unwrap();
+        assert_eq!(list(&map, "#event.outcome"), (json!([]), false));
+    }
+}
+
+/// A run lists the types of a source, also when it did not measure `#type`.
+#[test]
+fn a_new_list_wins_over_an_older_one_that_was_cut_off() {
+    let types = (0..51).map(|n| format!("type {n}"));
+    let events = types.map(|value| event("alpha_repo", 100, 0, 1, &[("#type", &value)]));
+    let mut service = Service(events.collect());
+    assert!(list(&day(&service, 1, RUNS[0], json!({})), "#type").1);
+    service.0.push(event("alpha_repo", DAY + 100, 0, 9, &[]));
+    let counted = json!([{"source":{"repo":"alpha_repo"},"fields":["custom kind"]}]);
+    let more = json!({"population_fields":counted,"partial_listing":true});
+    for map in &two_days(&service, &[], more) {
+        assert!(!list(map, "#type").1);
+    }
+}
+
+/// The first search of a run lists the datasets. An event with another one can arrive after it.
+#[test]
+fn an_older_list_of_datasets_follows_the_same_rule() {
+    for arrives in [0, RUNS[1] + 2] {
+        let service = Service(vec![
+            event("alpha_repo", 100, 0, 9, &[("#event.dataset", "one")]),
+            event("alpha_repo", DAY + 100, 0, 9, &[]),
+            event(
+                "alpha_repo",
+                DAY + 100,
+                arrives,
+                9,
+                &[("#event.dataset", "two")],
+            ),
+        ]);
+        for kinds in [&[][..], &["#event.dataset"]] {
+            for map in &two_days(&service, kinds, json!({})) {
+                let doubts = |value: &str| {
+                    let filters = format!("#repo=alpha_repo #event.dataset={value}");
+                    let (_, said) = answer(map, &filters, false);
+                    said.contains("No mapped source matches")
+                };
+                // A complete list is in `datasets` alone.
+                let mut kinds_of = lists(&map.data.sources[0]).map(|kind| &kind["field"]);
+                let own = kinds_of.any(|field| field == "#event.dataset");
+                assert_eq!(own, arrives > 0);
+                assert!(!doubts("one") && !doubts("two"));
+                assert_eq!(doubts("never"), arrives == 0);
+            }
+        }
+    }
 }
 
 /// The real program with `--brief`, from an empty inventory to the import of its own map. It pauses

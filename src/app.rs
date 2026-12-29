@@ -1434,7 +1434,7 @@ fn unlisted_value(
         )
     };
     format!(
-        "The map did not list {field}={} in its measured window. It lists {} for {field}. {advice}, or keep yours if it is rare or new.",
+        "The map does not list {field}={}. It lists {} for {field}. {advice}, or keep yours if it is rare or new.",
         first_items(texts, 5),
         first_items(
             listed.into_iter().map(|v| display_name(v).into_owned()),

@@ -1502,15 +1502,15 @@ fn a_text_that_is_not_among_the_listed_kinds_needs_an_answer() {
     for (filter, first) in [
         (
             "event.action=LOGIN",
-            "event.action=LOGIN in its measured window. It lists \"USER_SESSION/LOGIN\"; \"FLOW/CONNECT\"; \"PROCESS/CREATE\"; \"FILE/CREATE\" for event.action.",
+            "event.action=LOGIN. It lists \"USER_SESSION/LOGIN\"; \"FLOW/CONNECT\"; \"PROCESS/CREATE\"; \"FILE/CREATE\" for event.action.",
         ),
         (
             "event.action=logon",
-            "event.action=logon in its measured window. It lists \"USER_SESSION/LOGIN\"; ",
+            "event.action=logon. It lists \"USER_SESSION/LOGIN\"; ",
         ),
         (
             "event.action=file_create",
-            "event.action=file_create in its measured window. It lists ",
+            "event.action=file_create. It lists ",
         ),
         (
             "event.action=CREATE | groupBy(event.action, limit=max)",
@@ -1526,16 +1526,13 @@ fn a_text_that_is_not_among_the_listed_kinds_needs_an_answer() {
         ),
         (
             "event.action=start or event.action=stop",
-            "event.action=start; stop in its measured window.",
+            "event.action=start; stop.",
         ),
         (
             "in(event.action, values=[start, stop])",
-            "event.action=start; stop in its measured window.",
+            "event.action=start; stop.",
         ),
-        (
-            "not event.action!=start",
-            "event.action=start in its measured window.",
-        ),
+        ("not event.action!=start", "event.action=start."),
     ] {
         for strict in [false, true] {
             let result = check(&format!("{ALPHA} | {filter}"), Some(&pack), strict);
