@@ -767,6 +767,39 @@ fn a_dated_negative_is_overruled_by_a_search_over_a_later_window_even_an_overlap
 }
 
 #[test]
+fn a_saved_result_has_to_stand_against_each_negative_measurement() {
+    // The source and its field found nothing over windows that end with the searched day. The later
+    // start of the short window does not hide a newer zero over the day itself.
+    for (retrieved_at, overruled) in [
+        ("2026-02-02T12:00:00Z", true),
+        ("2026-02-04T00:00:00Z", false),
+    ] {
+        let (day, quarter) = (
+            "2026-02-01T00:00:00Z/2026-02-02T00:00:00Z",
+            "2026-02-01T23:45:00Z/2026-02-02T00:00:00Z",
+        );
+        let mut d = data();
+        let mut short = d.provenance[0].clone();
+        d.provenance[0]["observation_window"] = json!(day);
+        d.provenance[0]["retrieved_at"] = json!(retrieved_at);
+        d.sources[0]["evidence"] = json!({"observed":false,"observation_window":day});
+        short["id"] = json!("prov:short");
+        short["observation_window"] = json!(quarter);
+        short["retrieved_at"] = json!("2026-02-02T12:00:00Z");
+        d.provenance.push(short);
+        d.fields[0]["coverage"]["observed"] = json!(false);
+        d.fields[0]["observation_window"] = json!(quarter);
+        d.fields[0]["provenance_ids"] = json!(["prov:short"]);
+        let active = pack(d, "2026-02-05T00:00:00Z");
+        let query = "#repo=synthetic | user=*";
+        let result = checked(query, None, Some(&active), &[observation()]);
+        let basis = &result.grounding.basis["synthetic:*:user"];
+        let ready = result.outcome == Outcome::Ready;
+        assert_eq!(ready, overruled, "{retrieved_at}: {basis}");
+    }
+}
+
+#[test]
 fn record_kind_guard_unions_active_and_explicit_evidence_in_both_directions() {
     let with_kinds = |kinds: Value, time| {
         let mut d = data();

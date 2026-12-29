@@ -4456,12 +4456,13 @@ fn merge_value_lists(
             (new, old) => renewed_list(new, old),
         };
         // An empty list says that the field has no value. It goes when one of two searches whose
-        // windows end together saw the field.
-        let one_saw = last
-            .zip(before)
-            .is_some_and(|((last, _, seen), (key, _, other))| {
-                last.0 == key.0 && seen.zip(other).is_some_and(|(a, b)| a != b)
-            });
+        // windows end together saw the field. A merge without dates keeps every list.
+        let one_saw = dated
+            && last
+                .zip(before)
+                .is_some_and(|((last, _, seen), (key, _, other))| {
+                    last.0 == key.0 && seen.zip(other).is_some_and(|(a, b)| a != b)
+                });
         let list = list.filter(|list| !(one_saw && list.values.is_empty()));
         // `datasets` holds this list too, but cannot say that it lacks some.
         let twice = |l: &RecordKind| l.field == DATASET && l.values_only && !l.truncated;

@@ -2878,3 +2878,35 @@ fn a_zero_does_not_hide_what_a_search_with_the_same_end_saw() {
         }
     }
 }
+
+/// A snapshot of an earlier release has to come out again byte for byte. That release kept the empty
+/// list of a field next to a count that saw the field.
+#[test]
+fn a_rebuilt_snapshot_keeps_an_empty_list_of_values() {
+    let end = "2026-01-03T00:00:00Z";
+    let measured = |start: &str, retrieved: &str, observed| {
+        let id = "env:repo:events";
+        let mut pack =
+            dated_source_pack(id, "events", start, end, retrieved, retrieved, true, true);
+        pack.data.sources[0]["evidence"]
+            .as_object_mut()
+            .unwrap()
+            .remove("measured_fields");
+        pack.data.fields[0]["coverage"]["observed"] = json!(observed);
+        pack
+    };
+    let mut zero = measured("2026-01-02T00:00:00Z", "2026-01-03T01:00:00Z", false);
+    let list = json!([{"field":"key","values":[],"truncated":false,"values_only":true}]);
+    zero.data.sources[0]["relationship"] = json!({"record_kinds":list});
+    let mut seen = measured("2026-01-02T23:45:00Z", "2026-01-04T00:00:00Z", true);
+    for pack in [&mut zero, &mut seen] {
+        pack.content_digest = pack.digest().unwrap();
+        pack.validate().unwrap();
+    }
+    let lists = |pack: &Pack| pack.data.sources[0]["relationship"]["record_kinds"].clone();
+    let rebuilt = environment::merge_historical(&zero, &seen).unwrap();
+    assert_eq!(rebuilt.data.fields[0]["coverage"]["observed"], true);
+    assert_eq!(lists(&rebuilt), list);
+    let (merged, _) = environment::merge_with_notices(&zero, &seen).unwrap();
+    assert_eq!(lists(&merged), Value::Null);
+}

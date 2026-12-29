@@ -12505,7 +12505,7 @@ fn query_observation_basis<'a>(
         let mut statement_date = None;
         let statement_index = OnceCell::new();
         let map_date = environment::parse_time(&pack.created_at).ok();
-        let mut latest = None;
+        let mut dates = Vec::new();
         for source in &sources {
             if broad_repo_query
                 && source_matches_requirement(source, r, strict)
@@ -12604,7 +12604,7 @@ fn query_observation_basis<'a>(
                 }
                 if source_negative || measured_absent {
                     let measured = environment::source_measurement(pack, source);
-                    latest = latest.max(measured);
+                    dates.extend(measured);
                     let undated = source.inventory_status == "stale"
                         || environment::linked_stale(pack, &source.provenance_ids)
                         || measured.is_none();
@@ -12622,7 +12622,7 @@ fn query_observation_basis<'a>(
                 }
                 for field in negative_fields {
                     let measured = environment::field_measurement(pack, field).map(|m| m.key());
-                    latest = latest.max(measured);
+                    dates.extend(measured);
                     let undated = field.refresh_status.as_deref() == Some("not-reobserved")
                         || environment::linked_stale(pack, &field.provenance_ids)
                         || measured.is_none();
@@ -12645,8 +12645,10 @@ fn query_observation_basis<'a>(
             active_contradiction |= evidence
                 .and_then(|e| e.active_pack)
                 .is_some_and(|active| active.content_digest == pack.content_digest);
-            let dated = latest.filter(|_| !snapshot_bound);
-            contradictions.push((pack, provenance_ids, windows, dated, statement_date));
+            if snapshot_bound {
+                dates.clear();
+            }
+            contradictions.push((pack, provenance_ids, windows, dates, statement_date));
         }
     }
     if strict {
@@ -12712,12 +12714,12 @@ fn query_observation_basis<'a>(
         matching = true;
         if contradictions
             .iter()
-            .all(|(pack, ids, windows, dated, statement_date)| {
+            .all(|(pack, ids, windows, dates, statement_date)| {
                 measurement_precedes_observation(
                     pack,
                     ids,
                     windows,
-                    *dated,
+                    dates,
                     *statement_date,
                     observation,
                 )
@@ -12779,12 +12781,12 @@ fn query_observation_basis<'a>(
                 .all(|contradicted_kind| contradicted_kind == kind)
                 && contradictions
                     .iter()
-                    .all(|(pack, ids, windows, dated, statement_date)| {
+                    .all(|(pack, ids, windows, dates, statement_date)| {
                         measurement_precedes_observation(
                             pack,
                             ids,
                             windows,
-                            *dated,
+                            dates,
                             *statement_date,
                             observation,
                         )
@@ -12820,15 +12822,16 @@ fn measurement_precedes_observation(
     pack: &Pack,
     ids: &BTreeSet<String>,
     windows: &[String],
-    dated: Option<environment::MeasurementKey>,
+    dates: &[environment::MeasurementKey],
     statement_date: Option<time::OffsetDateTime>,
     observation: &QueryObservation,
 ) -> bool {
     let Ok(start) = environment::parse_time(&observation.start) else {
         return false;
     };
-    // The window that ends later wins, as when two maps are merged.
-    if let Some(measured) = dated {
+    // The window that ends later wins, as when two maps are merged. The result has to stand against
+    // each measurement.
+    if !dates.is_empty() {
         let (Ok(end), Ok(retrieved)) = (
             environment::parse_time(&observation.end),
             environment::parse_time(&observation.retrieved_at),
@@ -12836,8 +12839,10 @@ fn measurement_precedes_observation(
             return false;
         };
         let search = (end, start, retrieved);
-        return measured < search
-            || environment::one_saw_more((search, Some(true)), (measured, Some(false)));
+        return dates.iter().all(|&measured| {
+            measured < search
+                || environment::one_saw_more((search, Some(true)), (measured, Some(false)))
+        });
     }
     let Ok(created) = environment::parse_time(&pack.created_at) else {
         return false;
