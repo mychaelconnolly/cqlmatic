@@ -1,0 +1,1 @@
+- Check computed number filters against the text they write, including uppercase scientific notation, and suggest a numeric comparison when the decimal spelling cannot match.
