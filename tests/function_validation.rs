@@ -615,6 +615,25 @@ fn a_correlation_aggregate_with_several_rows_shows_a_last_step_that_leaves_one()
         assert!(!message.contains("tail"), "{body}: {message}");
         ready(&query(&format!("{body} | head(1)")));
     }
+    // A sorted list keeps its order, so its message names the same call with one row.
+    for (call, rest, first) in [
+        (
+            "sort(bytes, order=desc, limit=10)",
+            "",
+            "sort(bytes, order=desc, limit=1)",
+        ),
+        ("sort(bytes, limit=10)", " | x := 1", "sort(bytes, limit=1)"),
+        ("table([bytes])", "", "table([bytes], limit=1)"),
+    ] {
+        let result = check(&query(&format!("{call}{rest}")));
+        let message = &result.diagnostics[0].message;
+        assert!(
+            message.contains(&format!("For the first row, write {first}. ")),
+            "{call}: {message}"
+        );
+        assert!(!message.contains("head"), "{call}: {message}");
+        ready(&query(&format!("{first}{rest}")));
+    }
 }
 
 #[test]

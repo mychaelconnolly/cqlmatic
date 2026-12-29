@@ -1196,6 +1196,15 @@ fn evidence_from_a_source_with_a_named_event_counts_when_the_filters_let_the_eve
         ("in(#event_simpleName, values=[ProcA])", excluded),
         ("!in(#event_simpleName, values=[ProcB])", excluded),
         ("#event_simpleName!=ProcB #Vendor!=x", excluded),
+        // An arm of a match drops the events that it matches.
+        (
+            "#event_simpleName match { ProcA => false; * => * }",
+            OBSERVED,
+        ),
+        (
+            "#event_simpleName match { ProcB => false; * => * }",
+            excluded,
+        ),
         ("#event_simpleName=/^ProcA$/", open),
         ("#event_simpleName=/^ProcA$/ #Vendor!=x", open),
     ] {
@@ -1204,6 +1213,108 @@ fn evidence_from_a_source_with_a_named_event_counts_when_the_filters_let_the_eve
         assert_ne!(result.outcome, Outcome::Invalid, "{filter}: {result:?}");
         let found = &result.grounding.basis["scope_example:logs:aid"];
         assert!(found.starts_with(basis), "{filter}: {found}");
+    }
+}
+
+#[test]
+fn a_misspelled_event_is_compared_with_the_event_that_the_source_names() {
+    let mut data = data();
+    data.sources[0]["selectors"]["event_family"] = json!("ProcA");
+    let mut other = data.sources[0].clone();
+    other["id"] = json!("env:repo:other_example");
+    other["selectors"] = json!({"repo": "other_example"});
+    other["relationship"] = json!({"record_kinds": [
+        {"field": "#event_simpleName", "values": ["LoginA"], "truncated": false}
+    ]});
+    data.sources.push(other);
+    let pack = pack(data);
+    for (event, listed) in [("Proca", false), ("ProcA", true)] {
+        let query = format!("#repo={REPO} #event_simpleName={event} | aid=* | count()");
+        let result = check_ordinary(&query, &pack, &[]);
+        let found = result.diagnostics.iter().any(|d| {
+            d.message
+                == format!(
+                    "The map does not list #event_simpleName={event}. Check the spelling against ProcA."
+                )
+        });
+        assert_eq!(found, !listed, "{query}: {result:?}");
+    }
+}
+
+#[test]
+fn filters_that_leave_out_every_listed_value_leave_no_evidence() {
+    let mut data = data();
+    data.sources[0]["relationship"] = json!({"record_kinds": [
+        {"field": "#event_simpleName", "values": ["EventA"], "truncated": false},
+        {"field": "#Vendor", "values": ["acme", "other"], "truncated": false},
+        {"field": "#Cut", "values": ["one"], "truncated": true},
+    ]});
+    let pack = pack(data);
+    let basis = |filters: &str| {
+        let query = format!("#repo={REPO} | {filters} | aid=* | count()");
+        let result = check(&query, &pack);
+        assert_ne!(result.outcome, Outcome::Invalid, "{query}: {result:?}");
+        result.grounding.basis["scope_example:*:aid"].clone()
+    };
+    for (filters, tag) in [
+        ("#event_simpleName!=EventA", "#event_simpleName"),
+        ("NOT #event_simpleName=EventA", "#event_simpleName"),
+        (
+            "!in(#event_simpleName, values=[EventA])",
+            "#event_simpleName",
+        ),
+        (
+            "#event_simpleName match { EventA => false; * => * }",
+            "#event_simpleName",
+        ),
+        ("#Vendor!=acme | #Vendor!=other", "#Vendor"),
+        (
+            "#Vendor match { acme => false; other => false; * => * }",
+            "#Vendor",
+        ),
+    ] {
+        assert_eq!(
+            basis(filters),
+            format!(
+                "These filters leave out every value that the map lists for {tag} in #repo={REPO}."
+            ),
+            "{filters}"
+        );
+    }
+    for filters in [
+        "#Vendor!=acme",
+        "#Vendor match { acme => false; * => * }",
+        // The map does not have all values of this tag.
+        "#Cut!=one",
+        // A case drops nothing with false.
+        "case { #event_simpleName=EventA | false; * }",
+    ] {
+        assert_eq!(basis(filters), OBSERVED, "{filters}");
+    }
+}
+
+#[test]
+fn a_match_arm_that_ends_in_false_leaves_its_source_out() {
+    let mut data = data();
+    let mut other = data.sources[0].clone();
+    other["id"] = json!("env:repo:other_example");
+    other["name"] = json!("other_example");
+    other["selectors"]["repo"] = json!("other_example");
+    data.sources.push(other);
+    data.fields
+        .push(observation("env:repo:other_example", "dst"));
+    let pack = pack(data);
+    for (filters, found) in [
+        ("#repo!=other_example", false),
+        ("#repo match { other_example => false; * => * }", false),
+        ("#repo match { scope_example => *; * => false }", false),
+        ("#repo match { scope_example => false; * => * }", true),
+        ("case { #repo=other_example | false; * }", true),
+    ] {
+        let query = format!("{filters} | dst=* | count()");
+        let mut basis = check(&query, &pack).grounding.basis.into_iter();
+        let (_, basis) = basis.find(|(key, _)| key.ends_with(":dst")).unwrap();
+        assert_eq!(basis == OBSERVED, found, "{query}: {basis}");
     }
 }
 

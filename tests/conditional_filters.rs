@@ -439,6 +439,56 @@ fn a_row_preserving_default_makes_later_branches_unreachable() {
 }
 
 #[test]
+fn a_case_branch_that_ends_in_false_drops_nothing() {
+    let warnings = |query: &str| -> Vec<String> {
+        let result = check(query);
+        assert_eq!(result.validation.status, Acceptance::Accepted, "{query}");
+        let found: Vec<_> = result
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.code == "CQL_FILTER_NO_EFFECT")
+            .map(|d| d.message)
+            .collect();
+        assert_eq!(
+            result.outcome == Outcome::NeedsFix,
+            !found.is_empty(),
+            "{query}: {found:?}"
+        );
+        found
+    };
+    for (query, branch) in [
+        ("case { action=deny | false; * } | count()", 1),
+        ("case { false; * } | count()", 1),
+        (
+            r#"case { action=allow | seen := 1; action=deny | seen := 2 | false; * } | count()"#,
+            2,
+        ),
+        (
+            "host match { web1 => case { action=deny | false; * }; * => * } | count()",
+            1,
+        ),
+    ] {
+        assert_eq!(
+            warnings(query),
+            [format!(
+                "Branch {branch} of this case ends in false and drops nothing: an event that a branch filters out goes on to the next branch. To leave these events out, filter them out before the case."
+            )],
+            "{query}"
+        );
+    }
+    for query in [
+        // An arm of a match takes the events that it matches, also if it drops them.
+        "action match { deny => false; * => * } | count()",
+        // Behind the last branch, no branch is left to take the events.
+        "case { action=allow; * | false } | count()",
+        "case { action=allow; false } | count()",
+        "action!=deny | case { action=allow | seen := 1; * } | count()",
+    ] {
+        assert!(warnings(query).is_empty(), "{query}");
+    }
+}
+
+#[test]
 fn case_and_match_without_a_catch_all_warn_that_unmatched_events_drop() {
     assert_eq!(
         advisories(

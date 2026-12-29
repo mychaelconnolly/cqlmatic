@@ -150,27 +150,67 @@ fn closed() -> impl Strategy<Value = Filter> {
     tree(prop_oneof![4 => term(CLOSED), 1 => other()].boxed(), 0)
 }
 
-/// A `case` with these arms, perhaps with an arm that keeps or drops the rest.
+/// Some of these arms pass their events on and some end in `false`. One more can keep or drop the
+/// rest.
+fn arms(arm: impl Strategy<Value = Filter>) -> impl Strategy<Value = Vec<(Filter, bool)>> {
+    let passes = select(&[true, true, true, false][..]);
+    let rest = weighted(0.6, (Just(("*".into(), !0, 0)), passes.clone()));
+    (vec((arm, passes), 1..=3), rest).prop_map(|(mut arms, rest)| {
+        arms.extend(rest);
+        arms
+    })
+}
+
+/// A `case` with these arms. An event that one of them drops goes on to the next one.
 fn case(arm: impl Strategy<Value = Filter>) -> impl Strategy<Value = Filter> {
-    let rest = prop_oneof![2 => Just(("*", !0, 0)), 1 => Just(("false", 0, !0))];
-    (vec(arm, 1..=3), weighted(0.6, rest)).prop_map(|(mut arms, rest)| {
-        arms.extend(rest.map(|(text, lets, drops)| (text.into(), lets, drops)));
-        let texts = arms.iter().map(|x| x.0.trim_matches(['|', ' ']));
-        let text: String = texts.map(|x| format!("{x} | kind := 1; ")).collect();
-        let (_, lets, drops) = or(arms);
+    arms(arm).prop_map(|arms| {
+        let (mut text, mut lets, mut drops) = (String::new(), 0, !0);
+        for ((filter, x, y), passes) in arms {
+            let filter = filter.trim_matches(['|', ' ']);
+            if passes {
+                text += &format!("{filter} | kind := 1; ");
+                (lets, drops) = (lets | x, drops & y);
+            } else if filter == "*" {
+                text += "false; ";
+            } else {
+                text += &format!("{filter} | false; ");
+            }
+        }
         (format!("| case {{ {text}}} |"), lets, drops)
+    })
+}
+
+/// A `match` on this tag, with a comparison of the tag for each arm. An arm takes every event that
+/// it matches, also if it drops them.
+fn matched(tag: usize, arm: impl Strategy<Value = Filter>) -> impl Strategy<Value = Filter> {
+    arms(arm).prop_map(move |arms| {
+        let (mut text, mut lets, mut left) = (String::new(), 0, events(tag, |_| true));
+        for ((filter, x, y), passes) in arms {
+            let end = ["false", "kind := 1"][usize::from(passes)];
+            text += &format!("{filter} => {end}; ");
+            if passes {
+                lets |= left & x;
+            }
+            left &= y;
+        }
+        let text = text.replace(&format!("{}=", TAGS[tag]), "");
+        (format!("| {} match {{ {text}}} |", TAGS[tag]), lets, !lets)
     })
 }
 
 /// A `case` with these arms, or a `match` on the event name.
 fn branches(arm: impl Strategy<Value = Filter>) -> impl Strategy<Value = Filter> {
-    let event = case(term(COMPARISONS)).prop_map(|(case, lets, drops)| {
-        let event = case.replace("case", "#event_simpleName match");
-        let event = event.replace(" | kind", " => kind");
-        let event = event.replace("false =>", "* => false |");
-        (event.replace("#event_simpleName=", ""), lets, drops)
-    });
-    prop_oneof![case(arm), event]
+    prop_oneof![case(arm), matched(2, term(COMPARISONS))]
+}
+
+/// Those, or a `match` on the repository.
+fn any_branches(arm: impl Strategy<Value = Filter>) -> impl Strategy<Value = Filter> {
+    let repo = select(vec![
+        named(0, "repo_a"),
+        named(0, "repo_b"),
+        named(0, "other"),
+    ]);
+    prop_oneof![4 => branches(arm), 1 => matched(0, repo)]
 }
 
 /// These steps, or one with a parameter that has nothing to do with the event.
@@ -688,7 +728,7 @@ fn a_strict_check_needs_evidence_from_events_the_query_lets_through() {
         1 => term(NAME).prop_map(opposite),
         1 => comparisons(),
     ];
-    let before = weighted(0.1, branches(term(COMPARISONS)));
+    let before = weighted(0.2, any_branches(term(COMPARISONS)));
     strict([900, 30], Some(1..4), queries(before, filter, Just(None)));
 }
 
@@ -702,12 +742,13 @@ fn an_arm_that_drops_the_rest_changes_no_finding_about_the_map() {
     let fields = subsequence(&FIELDS[..], 2..4);
     let result = (select(&SOURCES[..]), event, fields, Just("named"));
     let inputs = (maps(1..4), vec(result, 0..=3), queries, any::<bool>());
-    holds([600, 8], inputs, |(map, results, (written, _), strict)| {
-        let left_out = ["* => false | kind := 1; ", "false | kind := 1; "];
+    holds([600, 10], inputs, |(map, results, (written, _), strict)| {
+        let left_out = ["; * => false; }", "; false; }"];
         let left_out = left_out
             .iter()
-            .fold(written.clone(), |x, y| x.replace(y, ""));
-        if left_out == written {
+            .fold(written.clone(), |x, y| x.replace(y, "; }"));
+        // Without an arm that passes something on, the query finds nothing.
+        if left_out == written || !written.contains("kind := 1") {
             return Ok(false);
         }
         let pack = pack(&map);
@@ -736,7 +777,7 @@ fn an_arm_that_drops_the_rest_changes_no_finding_about_the_map() {
 #[test]
 fn a_strict_check_needs_saved_results_that_the_query_lets_through() {
     let filter = || prop_oneof![6 => sure(), 1 => function(), 1 => comparisons(), 1 => closed()];
-    let arms = || steps(branches(filter()));
+    let arms = || steps(any_branches(filter()));
     let queries = queries(arms(), filter(), arms());
     strict([800, 45], Some(0..1), spelled(queries));
 }

@@ -1425,6 +1425,18 @@ fn tag_values<'a>(
     )
 }
 
+/// The same with the one event of a source that is limited to it.
+fn known_tags<'a>(
+    source: &'a environment::LegacySource,
+    field: &'a str,
+) -> (impl Iterator<Item = &'a String>, bool) {
+    let identity = tag_identity(source, field);
+    let (listed, complete) = tag_values(source, field);
+    let listed = listed.filter(move |_| identity.is_none());
+    let complete = complete || identity.is_some();
+    (identity.into_iter().chain(listed), complete)
+}
+
 /// The advice for a filter on texts that are not among all the values the map lists for a field.
 /// The values that look like one of the texts come first, then the most frequent ones. `elsewhere`
 /// holds the other sources that list one of the texts.
@@ -1529,12 +1541,8 @@ impl SourceTest {
                 {
                     return Match::Yes;
                 }
-                let identity = tag_identity(source, field);
-                let (listed, complete) = tag_values(source, field);
-                let complete = complete || identity.is_some();
-                let listed = listed.filter(|_| identity.is_none());
-                let mut known = identity.into_iter().chain(listed);
-                if values.is_empty() || *negative && identity.is_none() {
+                let (mut known, complete) = known_tags(source, field);
+                if values.is_empty() || *negative && tag_identity(source, field).is_none() {
                     return Match::Unknown;
                 }
                 let found = known.any(|value| {
@@ -1735,6 +1743,46 @@ impl SourceTest {
             }
             Self::Unknown => false,
         }
+    }
+
+    /// The exclusions that every event has to pass.
+    fn exclusions<'a>(&'a self, found: &mut Vec<&'a Self>) {
+        match self {
+            Self::All(parts) => parts.iter().for_each(|part| part.exclusions(found)),
+            Self::Tag { negative: true, .. } => found.push(self),
+            _ => {}
+        }
+    }
+
+    /// A tag for which these filters exclude every value that the map lists for a source.
+    fn emptied_tag(&self, source: &environment::LegacySource) -> Option<&str> {
+        let mut exclusions = Vec::new();
+        self.exclusions(&mut exclusions);
+        let excluded = |tag: &str, value: &str| {
+            exclusions.iter().any(|test| match test {
+                Self::Tag {
+                    field,
+                    values,
+                    ignore_case,
+                    ..
+                } => {
+                    field == tag
+                        && values
+                            .iter()
+                            .any(|pattern| filter_text_matches(pattern, value, *ignore_case))
+                }
+                _ => false,
+            })
+        };
+        exclusions.iter().find_map(|test| {
+            let Self::Tag { field, .. } = test else {
+                return None;
+            };
+            let (known, complete) = known_tags(source, field);
+            let mut known = known.peekable();
+            (complete && known.peek().is_some() && known.all(|value| excluded(field, value)))
+                .then_some(field.as_str())
+        })
     }
 
     // One literal constraint suffices in a conjunction. Every alternative needs one.
@@ -3905,15 +3953,21 @@ fn correlation_inputs(
                 .collect::<Vec<_>>(),
             Step::Match { field, arms } => arms
                 .iter()
-                .filter(|(_, branch)| !crate::assess::rejects_all(branch))
-                .filter_map(|(pattern, branch)| {
+                .enumerate()
+                .filter(|(_, (_, branch))| !crate::assess::rejects_all(branch))
+                .filter_map(|(index, (pattern, branch))| {
+                    let dropping = arms[..index].iter();
+                    let dropping = dropping.filter(|(_, arm)| crate::assess::rejects_all(arm));
                     let incoming = scan_pipeline(
                         &Pipeline {
                             advisories: vec![],
                             step_ranges: vec![],
                             steps: vec![Step::Match {
                                 field: field.clone(),
-                                arms: vec![(pattern.clone(), Pipeline::default())],
+                                arms: dropping
+                                    .cloned()
+                                    .chain([(pattern.clone(), Pipeline::default())])
+                                    .collect(),
                             }],
                         },
                         state.clone(),
@@ -4915,6 +4969,12 @@ fn passing_arms(mut arms: Vec<(&Pipeline, Flow)>) -> Vec<Flow> {
     }
     arms.into_iter().map(|(_, after)| after).collect()
 }
+/// What the later arms of a `match` never get if this arm drops every event: it takes each event
+/// that its pattern matches. An event that a `case` branch drops goes on to the next branch.
+fn dropped_events(field: &str, (pattern, arm): &(Pattern, Pipeline)) -> Option<Step> {
+    let taken = arm_filter(field, pattern).unwrap_or(Filter::Bool(true));
+    crate::assess::rejects_all(arm).then(|| Step::Filter(Filter::Not(Box::new(taken))))
+}
 fn merge_branches(incoming: &Flow, branches: Vec<Flow>, ignore_event: bool) -> Flow {
     let mut merged = incoming.clone();
     if let Some(first) = branches.first() {
@@ -5373,16 +5433,22 @@ fn event_filters(
         let arm = |steps: &[Step]| event_filters(steps, query, literal_equalities).0;
         let arms: Vec<_> = match step.as_ref() {
             Step::Case(arms) => arms.iter().map(|x| arm(&x.steps)).collect(),
-            Step::Match { field, arms } => arms
-                .iter()
-                .map(|(pattern, x)| {
-                    let mut found = arm(&x.steps);
-                    if let Some(filter) = arm_filter(field, pattern) {
-                        collect_event_filter(&filter, query, literal_equalities, &mut found);
-                    }
-                    found
-                })
-                .collect(),
+            Step::Match { field, arms } => {
+                let mut dropped = Vec::new();
+                arms.iter()
+                    .map(|taken @ (pattern, x)| {
+                        let mut found = arm(&x.steps);
+                        let filter = arm_filter(field, pattern).map(Step::Filter);
+                        for step in filter.iter().chain(&dropped) {
+                            if let Step::Filter(filter) = step {
+                                collect_event_filter(filter, query, literal_equalities, &mut found);
+                            }
+                        }
+                        dropped.extend(dropped_events(field, taken));
+                        found
+                    })
+                    .collect()
+            }
             Step::Filter(filter) => {
                 collect_event_filter(filter, query, literal_equalities, &mut found);
                 Vec::new()
@@ -5796,10 +5862,20 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                     });
                 }
                 let start = out.requirements.len();
+                let mut dropped = Vec::new();
                 let results = arms
                     .iter()
-                    .map(|(pattern, p)| {
+                    .map(|arm @ (pattern, p)| {
                         let mut branch = state.clone();
+                        for step in &dropped {
+                            if let Step::Filter(filter) = step {
+                                branch.restrict_sources(SourceTest::from_filter(
+                                    filter, &state, false,
+                                ));
+                            }
+                            constrain(&mut branch, std::slice::from_ref(step), out.ignore_event);
+                        }
+                        dropped.extend(dropped_events(field, arm));
                         if let Some(filter) = arm_filter(field, pattern) {
                             branch
                                 .restrict_sources(SourceTest::from_filter(&filter, &state, false));
@@ -8097,7 +8173,7 @@ fn ground(
                 {
                     let (mut values, mut complete) = (BTreeSet::new(), true);
                     for source in &relevant {
-                        let (known, closed) = tag_values(source, &r.field);
+                        let (known, closed) = known_tags(source, &r.field);
                         values.extend(known.map(String::as_str));
                         complete &= closed;
                     }
@@ -8182,9 +8258,17 @@ fn ground(
                 let missing = unknown();
                 // The query names the repository and type of the only selected source, as far as
                 // it has them, and no filter leaves open whether its named event passes.
+                let emptied = match selected.as_slice() {
+                    [source] => r
+                        .selection
+                        .as_ref()
+                        .and_then(|test| test.emptied_tag(source)),
+                    _ => None,
+                };
                 let exact = matches!(selected.as_slice(), [source] if {
                     let own = |tag: &str| tag_identity(source, tag).is_some();
-                    source_matches_scope_dimensions(source, &r.scope)
+                    emptied.is_none()
+                        && source_matches_scope_dimensions(source, &r.scope)
                         && (r.scope.repo.is_some() || !own("#repo"))
                         && (r.scope.type_.is_some() || !own("#type"))
                         && r.selection.as_ref().is_none_or(|test| {
@@ -8195,6 +8279,11 @@ fn ground(
                 if selected.is_empty() || !exact && !missing.is_empty() {
                     let reason = if selected.is_empty() {
                         "No mapped source matches these filters.".into()
+                    } else if let Some(tag) = emptied {
+                        format!(
+                            "These filters leave out every value that the map lists for {tag} in {}.",
+                            few(&missing)
+                        )
                     } else {
                         format!(
                             "The map cannot confirm the tag filters for {}. Run field discovery for these sources or use exact source selectors.",

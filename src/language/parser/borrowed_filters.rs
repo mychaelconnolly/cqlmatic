@@ -73,7 +73,10 @@ pub(super) fn value_or_regex(tested: &str, sign: &str, whole: &str, text: &str) 
         return message;
     }
     let comparison = format!("{tested}{sign}{whole}");
-    if super::super::advice::passes(&comparison) {
+    // As quoted text, a pattern such as `^web[0-9]+$` gets a warning of its own.
+    let pattern = whole.starts_with('"')
+        && super::super::advice::quoted_patterns::intent(text, false).is_some();
+    if !pattern && super::super::advice::passes(&comparison) {
         message.push_str(&format!(" For the whole value, write {comparison}."));
     }
     if let Some(pattern) = regex_text(text) {
@@ -705,15 +708,24 @@ impl Parser<'_> {
             };
             let forms = match &value {
                 Pattern::Regex { flags, .. } => {
-                    // `bash ~/bin/` and `bob~/bin/x` look for a folder.
+                    // `bash ~/bin/`, `bash.exe ~/bin/` and `bob~/bin/x` look for a folder.
+                    let program = name.rsplit_once('.').is_some_and(|(_, ending)| {
+                        let mut suffixes = crate::value_shapes::FILE_SUFFIXES.iter();
+                        suffixes.any(|suffix| ending.eq_ignore_ascii_case(suffix))
+                    });
                     let home = sign == "="
                         && operator.len() < after_name.len()
                         && source.len() == after.len()
-                        && !field_like_identifier(name);
+                        && (program || !field_like_identifier(name));
                     if home || !valid_literal_regex_flags(flags) {
                         continue;
                     }
-                    format!(" Write {tested}{sign}{}.", value.render())
+                    let form = format!("{tested}{sign}{}", value.render());
+                    if super::super::advice::passes(&form) {
+                        format!(" Write {form}.")
+                    } else {
+                        format!(" Write {tested}{sign} before the regex.")
+                    }
                 }
                 Pattern::Text(text) if source.starts_with('"') => {
                     if sign == "=" || text.contains('*') {

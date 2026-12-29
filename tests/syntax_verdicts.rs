@@ -1376,6 +1376,23 @@ fn foreign_filter_words_keep_language_acceptance_but_require_a_fix() {
             "CQL_OPERATOR_TEXT",
             r"For the whole value, write host!=/\Aenc\.exe\z/i. For a regex, write host!=/enc.exe/.",
         ),
+        // Quoted, this pattern would look for its signs.
+        (
+            r#"host ~ "^en[a-z]+$""#,
+            "CQL_OPERATOR_TEXT",
+            "event text. For a regex, write host=/^en[a-z]+$/.",
+        ),
+        // A negated regex can find neither each match nor a named group.
+        (
+            "host!~/enc/gi",
+            "CQL_OPERATOR_TEXT",
+            "Write host!= before the regex.",
+        ),
+        (
+            "host!~ /(?<part>enc)/",
+            "CQL_OPERATOR_TEXT",
+            "Write host!= before the regex.",
+        ),
         (
             r#"host !=~ "enc""#,
             "CQL_OPERATOR_TEXT",
@@ -2049,6 +2066,7 @@ fn a_regex_that_is_escaped_twice_names_the_single_form() {
         r"^\\\\server\\share\\tool\.exe$",
         r"C:\\Program Files \(x86\)\\",
         r"C:\\\$Recycle\.Bin\\",
+        r"\$Recycle\.Bin\\",
         r"Users\\\w+\\Desktop",
         r"Users\\[^\\]+\\AppData",
         r"Users\\[\w.-]+\\Data\\.*\.(ps1|bat)$",
@@ -2083,7 +2101,14 @@ fn a_regex_that_is_escaped_twice_names_the_single_form() {
             r"/\\(Temp|Data\\\\Local\\\\Temp)\\/",
             r"/\\(Temp|Data\\Local\\Temp)\\/",
         ),
-        (r"/C:\\\\Windows\\system32/", r"/C:\\Windows\\system32/"),
+        (r"/\\[A-Z]\\d+\\.exe$/", r"/\\[A-Z]\d+\.exe$/"),
+        (r"/bin\\bash\\.exe$/", r"/bin\\bash\.exe$/"),
+        (r"/^C:\\bin\\bash\\.exe$/i", r"/^C:\\bin\\bash\.exe$/i"),
+        // A network path keeps the two backslashes at its start.
+        (
+            r"/^\\\\server\\share\\tool\\.exe$/i",
+            r"/^\\\\server\\share\\tool\.exe$/i",
+        ),
         (
             r"/^C:\\\\Program Files \\(x86\\)\\\\.*\.exe$/",
             r"/^C:\\Program Files \(x86\)\\.*\.exe$/",
@@ -2093,7 +2118,6 @@ fn a_regex_that_is_escaped_twice_names_the_single_form() {
         (r"/\\tool(\\.exe)?$/", r"/\\tool(\.exe)?$/"),
         (r"/\\temp\\.*\\d+\\.log$/", r"/\\temp\\.*\d+\.log$/"),
         // Some are escaped more than twice.
-        (r"/\\tool\\\\.exe$/", r"/\\tool\.exe$/"),
         (r"/C:\\\\\\\\Windows/", r"/C:\\Windows/"),
     ] {
         for (before, after) in [
@@ -2111,6 +2135,13 @@ fn a_regex_that_is_escaped_twice_names_the_single_form() {
         r"path=/move\\(\\d+,\s*\\d+\\)/",
         r"path=/tool(\\[1\\])?\\.exe$/",
         r"path=/\\x64\\d+\\.log$/",
+        // `\\b` and `\\n` can be a folder or an escape, and `Windows\\s` a space.
+        r"path=/\\bash\\.exe$/",
+        r"path=/\\n\\d+\\.txt$/",
+        r"path=/C:\\\\Windows\\system32/",
+        // Four backslashes are too many for a separator and the escape behind it.
+        r"path=/\\tool\\\\.exe$/",
+        r"path=/\\\\Temp\\\\d+\\.log/",
         // Without the spare backslash, the slash would end the regex.
         r"path=/tool\\.exe\\\/run/",
     ] {
@@ -2127,6 +2158,7 @@ fn a_regex_that_is_escaped_twice_names_the_single_form() {
         r"path=/\\\\[^\\]+\\(ADMIN\$|C\$)/",
         r"path=/^\\\\server\\share\\tool\.exe/",
         r"path=/copy\s+\\\\.*\\share/",
+        r"path=/copy\s+.{0,8}\\\\/",
         r"path=/file:\\\\server/",
         r"path=/\\\\srv\.sh\\share/",
         // The second backslash is optional, or one of two alternatives.
@@ -2149,6 +2181,9 @@ fn a_regex_that_is_escaped_twice_names_the_single_form() {
         r"/Windows\\\\System32/",
         r#"regex("\"path\":\"(?<path>[^\"]+)") | path=/C:\\\\Windows/"#,
         r"path := @rawstring | path=/C:\\\\Windows/ | count()",
+        // So has a field with JSON text, for which the regex names a key.
+        r#"requestBody=/"path":"C:\\\\Windows\\\\System32/i"#,
+        r#"requestBody=/"path"\s*:\s*"C:\\\\Windows/"#,
     ] {
         assert!(path_warnings(quiet).is_empty(), "{quiet}");
     }

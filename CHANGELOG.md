@@ -81,7 +81,7 @@
 - For `total := count() | errors := count(status=500) | share := errors / total`, the message shows one step with both counts. For `groupBy(user, function=count(), as=n) | n > 5`, it shows where the name belongs: `function=count(as=n)`.
 - When a `;` splits the assignments of a `case` branch, the message says where to write `|`.
 - For a path such as `user=/foo/bar/`, a piece of JSON such as `"port":443` and a tag written as `##event.kind`, the message shows the form that finds the events.
-- `CQL_REGEX_PATH_ESCAPE` also marks a regex on a field that is escaped twice, as text copied from JSON is, and shows the single form: `/^HKLM\\/` for `/^HKLM\\\\/`, and `/\\cmd\.exe\s+/` for `/\\cmd\\.exe\\s+/`. Such a pattern misses the intended text, and check accepted it before.
+- `CQL_REGEX_PATH_ESCAPE` also marks a regex on a field that is escaped twice, as text copied from JSON is, and shows the single form: `/^HKLM\\/` for `/^HKLM\\\\/`, and `/\\cmd\.exe\s+/` for `/\\cmd\\.exe\\s+/`. Where a backslash can mean two things, the message explains the rule instead. Such a pattern misses the intended text, and check accepted it before.
 - For `SELECT user, host FROM logs`, the message shows `select([user, host])`, and `groupBy()` with the keys of the statement for `GROUP BY`.
 - Query repairs preserve Boolean alternatives, literal text, event rows and percentile aliases. Advice for list aggregation and edit distance explains duplicate removal and distance limits.
 - Field-name advice uses the names available where each field is read, even inside a subquery or after a projection.
@@ -212,6 +212,7 @@
 - `check` recognizes the output column name in `transpose(column=x)`, `transpose(pivot=x)` and `transpose(x)` after a table or an aggregate. Previously, `check` asked for a field of that name in the earlier step.
 - `check` stops an `array:eval()` that filters its elements while it writes in place (`CQL_ARRAY_OLD_ELEMENTS`), because old elements stay at the end of the array. A regex filter can trigger the same stop. A lookup that may not match, and a `case` or `match` without a branch for every element, get a warning.
 - In `match`, `check` reports the arms after `*` as unreachable also when the `*` arm has a filter. An arm takes an event for good, also when its own steps drop it.
+- `check` stops a `case` with a branch that ends in `false` before the last one, as in `case { user=guest | false; * }`, with `CQL_FILTER_NO_EFFECT`. The branch drops nothing, because an event that a branch of a `case` filters out goes on to the next branch. Write `user!=guest` before the `case`, or `user match { guest => false; * => * }`.
 - `check` stops `drop("*", mode=glob)`, which removes every field and with them every event. In these patterns `?` is a literal character.
 - `kvParse(onDuplicate=KeepFirst)`, `kvParse(separatorPadding=Yes)` and `text:trim(mode=Both)` pass the check in any letter case.
 - `catalog --functions` shows 1 to 12 for the precision of `geohash()`, and `table` as another name of `file` for `cidr()` and `matchAsArray()`.
@@ -316,6 +317,7 @@
 - Strict checks respect contradictory array evidence on each selected source and check record-kind ambiguity across explicitly named source alternatives.
 - Discovery shows account questions after automatic result delivery and retains owner fingerprints when a census saves some sources and skips others.
 - With `--require-observed`, a result saved for one event no longer supports a query when a `case` or `match` drops that event because none of its arms lets it through. Such a result still counted when the `case` or `match` came after the read, or when its arms named the events differently, such as `case { in(#event_simpleName, values=[A]); in(#event_simpleName, values=[B]) }` with a result saved for `C`. An event filter now also limits earlier reads in a query that takes a parameter elsewhere, such as `head(?{limit=5})`.
+- With `--require-observed`, an arm of a `match` that ends in `false` now excludes its events as `!=` does, and filters that leave out every value of a complete tag list leave the source without evidence. In both cases, a query could be `ready` with evidence from events that it drops.
 - Strict checks can use a saved result from the exact query to ground fields when an event wildcard, regex, negation, or other comparison leaves the event selection unresolved.
 - `assess` flags impossible row counts and unexpected columns when the query's outputs are known. Repeated regex captures leave the output set open. An event search that returns exactly 200 rows is inconclusive, and `check` explains the implicit display limit.
 - Unsplit time charts skip the series-cap warning. Group limits can be checked through a final count, including distinct groups from `function=[]`, and through enrichment that preserves rows. A full ranking explains how to check upstream groups when the returned row count fits the group limit.

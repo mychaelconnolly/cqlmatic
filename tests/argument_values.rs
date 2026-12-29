@@ -152,6 +152,22 @@ fn borrowed_calculation_operators_explain_supported_forms() {
         let message = &part.diagnostics[0].message;
         assert!(message.contains("| power_result := math:exp("), "{message}");
     }
+    // So do the steps for a base that needs one of its own.
+    for (power, field) in [
+        ("(size + 1) ^ 2", "raised"),
+        ("(size + 1)**2", "raised"),
+        ("1 + (size + 1) ^ 2", "power_result"),
+    ] {
+        let result = check(&format!("raised := {power}"));
+        let message = &result.diagnostics[0].message;
+        let steps = message.split_once(" Write ").unwrap().1;
+        assert_eq!(
+            steps,
+            format!("power_base := (size + 1) | {field} := math:pow(power_base, exponent=2)."),
+            "{message}"
+        );
+        ready(&format!("size := 2 | {}", steps.trim_end_matches('.')));
+    }
     ready(r#"raised := getField("size**ratio")"#);
     ready(r#""size^ratio" := 2 | raised := size^ratio"#);
     ready("raised := size*ratio");

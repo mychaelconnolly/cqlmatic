@@ -9,7 +9,7 @@ Before you upgrade, finish open mapping runs and copy your inventory folder. Aft
 ## What is new
 
 - **Borrowed syntax no longer passes as a text search.** `user.name is null`, `status between 400 and 499` and `fillnull value=0` used to be `ready` and searched the event text. They now need a fix, and check shows a CQL form.
-- **More filters that cannot work as written are stopped**, such as `user=alice user=bob`, which matches nothing, and `a!=x or a!=y`, which matches everything.
+- **More filters that cannot work as written are stopped**, such as `user=alice user=bob`, which matches nothing, and `a!=x or a!=y`, which matches everything. A regex that keeps the doubled backslashes of copied JSON text, such as `path=/Temp\\\\tool/`, is stopped too.
 - **Error messages show the repair.** For `count() as n`, check said "Unconsumed CQL syntax." Now it says "Write `count(as=n)`." If a step reads a field that an earlier step left out, the message lists the available fields.
 - **Correct queries that were refused now pass**, such as `groupBy(account, region, limit=max)`, `error (status=500 or status=503)` and the regex `/[^/]+/`.
 - **Checks use more of your map.** After a new discovery run, they warn about a value that the source did not send, such as `event.action=LOGIN` where the source writes `USER_SESSION/LOGIN`. They can also point to a second repository with the same type of source.

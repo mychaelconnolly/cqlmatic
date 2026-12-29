@@ -250,6 +250,12 @@ class ReleaseTests(unittest.TestCase):
                     with self.subTest(encoding=encoding, kind='private prefix'), self.assertRaisesRegex(ValueError, 'Private build path'):
                         RELEASE.public_bytes(value.encode(encoding), 'synthetic private prefix')
 
+    def test_machine_code_that_looks_like_a_drive_passes_and_short_paths_fail(self):
+        RELEASE.public_bytes(b"\x00yh:\\9H]\t9\xff", "synthetic machine code")
+        for path in (rb"h:\9\src", b"h:/a/main.rs", b"build h:/tmp", rb"build h:\\src", rb"h:\%TEMP%\x"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "workstation path"):
+                RELEASE.public_bytes(path, "synthetic short path")
+
     def test_guides_inside_the_program_hold_no_absolute_path(self):
         # The release check reads the program, so an example path in a built-in guide stops the release.
         root = Path(__file__).resolve().parents[1]

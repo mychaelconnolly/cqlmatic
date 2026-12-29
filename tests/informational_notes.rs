@@ -114,6 +114,12 @@ fn parse_url_names_the_call_that_also_reads_addresses_without_a_scheme() {
             "{call}"
         );
     }
+    // The named call would lose the parameter.
+    let said = note("parseUrl(field=?{uri=link}, as=u) | u.port=443 | count()").unwrap();
+    assert!(
+        said.ends_with(r#" parseUri() with defaultBase="http://" reads both forms."#),
+        "{said}"
+    );
     for query in [
         "parseUrl(link) | groupBy(link.path, limit=max)",
         "parseUrl(link, as=u) | groupBy(link.host, limit=max)",

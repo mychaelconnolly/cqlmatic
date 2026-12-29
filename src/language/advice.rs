@@ -776,15 +776,20 @@ pub(super) fn power_operator(
         let name = unused_calculation_field(query, "power_base");
         (format!("{} := {} | ", name, base.render()), name)
     };
+    let unused = || unused_calculation_field(query, "power_result");
+    let output = assigned.map_or_else(unused, str::to_owned);
     if literal_number(exponent) {
-        format!(
-            "Write {prepare}math:pow({}, exponent={}).",
+        let power = format!(
+            "math:pow({}, exponent={})",
             field(&input),
             exponent.render()
-        )
+        );
+        if prepare.is_empty() {
+            format!("Write {power}.")
+        } else {
+            format!("Write {prepare}{} := {power}.", field(&output))
+        }
     } else {
-        let unused = || unused_calculation_field(query, "power_result");
-        let output = assigned.map_or_else(unused, str::to_owned);
         let steps = power_steps(query, &input, exponent, &output);
         if prepare.is_empty() {
             steps

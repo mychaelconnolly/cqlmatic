@@ -384,6 +384,7 @@ fn colon_filters_and_literal_colons() {
         "path=~/bin/x",
         "bash ~/bin/",
         "bash ~/.ssh/config",
+        "bash.exe ~/.ssh/",
         "user~/bin/x",
         r#""~/bin/""#,
         "PROGRA~1",
@@ -632,6 +633,25 @@ fn a_pipe_beside_two_bare_alternatives_is_ambiguous() {
             .iter()
             .any(|d| d.code == "CQL_OR_FREE_TEXT" && d.message.contains(hint))
     );
+    // A name with a space keeps its quotes.
+    for (query, hint) in [
+        (r#""User Name"=root or null"#, r#""User Name"!=*"#),
+        (r#""User Name"=root or null"#, r#""User Name"="null""#),
+        (r#""User Name"=root or admin"#, r#""User Name"="admin""#),
+        (
+            r#""User Name"=root or admin"#,
+            r#"in("User Name", values=["#,
+        ),
+    ] {
+        let result = check(query);
+        let mut found = result.diagnostics.iter();
+        let found = found.find(|d| d.code == "CQL_OR_FREE_TEXT").unwrap();
+        assert!(found.message.contains(hint), "{found:?}");
+        assert!(!found.message.contains(" User Name"), "{found:?}");
+        if !hint.ends_with('[') {
+            ready(&format!("{query} or {hint}"));
+        }
+    }
     for query in [
         "#type=a |error",
         "#type=a| error",
