@@ -212,15 +212,17 @@ fn expression_order_compares_numbers_only() {
 }
 
 #[test]
-fn parser_only_copy_event_is_identified_in_a_search() {
-    let result = check("copyEvent()");
+fn copy_event_reports_doubled_counts_in_a_search() {
+    let result = check(r#"copyEvent("example-parser")"#);
     assert_eq!(result.outcome, Outcome::Unsupported);
     assert!(
         result
             .diagnostics
             .iter()
             .any(|d| d.code == "CQL_UNSUPPORTED_FUNCTION"
-                && d.message == "copyEvent() works only in a parser, not in a search."),
+                && d.message.contains("returns every event twice")
+                && d.message.contains("counts double")
+                && d.message.contains("meant for a parser")),
         "{result:?}"
     );
 }
