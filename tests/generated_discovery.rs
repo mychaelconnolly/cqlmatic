@@ -13,8 +13,8 @@ use cqlmatic::{
     language::ast::{Call, Filter, Pattern, Step, Value as Arg},
     language::parser,
     mcp::{self, StepOutput, Transport},
-    network::SearchBackend,
-    storage,
+    network::{SearchBackend, SignInFailure},
+    sha256_hex, storage,
 };
 use proptest::{
     bool::weighted,
@@ -274,7 +274,8 @@ impl<'a> Backend<'a> {
         let now = stamp(self.clock);
         let rows = self.service.search(query, &format!("{start}/{end}"), &now);
         let rows = rows.into_iter().map(Value::Object).collect();
-        self.answers.insert(id.to_owned(), rows);
+        let asked = self.answers.insert(id.to_owned(), rows);
+        assert!(asked.is_none(), "asked twice: {query}");
         self.times.insert(id.to_owned(), now);
     }
     /// Runs a search with the arguments that the program gave, and saves the result.
@@ -302,10 +303,10 @@ impl SearchBackend for Backend<'_> {
         _: Instant,
     ) -> Result<String, Diagnostic> {
         let id = discovery::probe_id_for(view, query, start, end);
-        if !self.answers.contains_key(&id) {
-            assert!(!self.relayed, "nobody was asked for {query}");
+        if !self.relayed {
             self.ask(&id, query, start, end);
         }
+        assert!(self.answers.contains_key(&id), "nobody asked for {query}");
         Ok(id)
     }
     fn poll(&mut self, _: &str, id: &str, _: Instant) -> Result<Value, Diagnostic> {
@@ -317,6 +318,42 @@ impl SearchBackend for Backend<'_> {
     }
     fn observed_at(&self, id: &str) -> Option<String> {
         self.times.get(id).cloned()
+    }
+}
+
+/// The program runs the searches itself, in real time. Before the search with the number `stop` it
+/// cannot sign in.
+struct Api<'a> {
+    service: Backend<'a>,
+    stop: usize,
+}
+
+impl SearchBackend for Api<'_> {
+    fn sign_in(&mut self) -> Result<(), SignInFailure> {
+        if self.service.answers.len() != self.stop {
+            return Ok(());
+        }
+        self.stop = usize::MAX;
+        Err(SignInFailure {
+            diagnostic: Box::new(Diagnostic::error("AUTH_TRANSPORT", "No connection.")),
+            retry_after: None,
+        })
+    }
+    fn start(
+        &mut self,
+        view: &str,
+        query: &str,
+        start: &str,
+        end: &str,
+        deadline: Instant,
+    ) -> Result<String, Diagnostic> {
+        self.service.start(view, query, start, end, deadline)
+    }
+    fn poll(&mut self, view: &str, job: &str, deadline: Instant) -> Result<Value, Diagnostic> {
+        self.service.poll(view, job, deadline)
+    }
+    fn stop(&mut self, _: &str, _: &str, _: Instant) -> Result<(), Diagnostic> {
+        Ok(())
     }
 }
 
@@ -342,12 +379,13 @@ fn discover(service: &Service, run: &Run, begin: i64) -> Result<Pack, Diagnostic
     let (pack, mut report) =
         discovery::execute_with_origin(&run.request, &mut backend, origin, time);
     let pack = pack.ok_or_else(|| report.diagnostics.pop().unwrap())?;
+    assert_eq!(report.captures.len(), backend.answers.len());
     // The program dates the map with the clock of the computer.
     Pack::new(pack.environment, stamp(backend.clock + 1), pack.data)
 }
 
-/// The same run with a checkpoint on disk, which `env discover --mcp` steps through. Its map joins
-/// `map.json`.
+/// The same run with a checkpoint on disk, which `env discover --mcp` steps through. It pauses
+/// once. Its map joins `map.json`.
 fn relay(
     service: &Service,
     request: &DiscoverRequest,
@@ -364,6 +402,11 @@ fn relay(
         let id = backend.save(probe, &probe["mcp"]["arguments"], &answer);
         mcp::dispatch(&state, &id)?;
         step = mcp::step_resumable(&state, &[(id, answer)])?;
+        assert_eq!(step.answered, backend.answers.len());
+        if step.status == "needs-probes" && step.answered == 3 {
+            mcp::pause(&state)?;
+            step = mcp::resume(&state)?;
+        }
     }
     Ok(step)
 }
@@ -519,6 +562,67 @@ fn facts(map: &Pack) -> BTreeSet<String> {
     sources.chain(fields).chain(values).collect()
 }
 
+/// All that a map says about a source, with the proofs in place of their IDs.
+fn said(map: &Pack, source: &Scope) -> Vec<Value> {
+    let (data, id) = (&map.data, json!(discovery::source_id(source)));
+    let sources = data.sources.iter().filter(|s| s["id"] == id);
+    let fields: Vec<_> = data
+        .fields
+        .iter()
+        .filter(|f| f["source_id"] == id)
+        .collect();
+    let ids: BTreeSet<_> = fields.iter().map(|f| f["id"].as_str()).collect();
+    let values = data
+        .values
+        .iter()
+        .filter(|v| ids.contains(&v["field_id"].as_str()));
+    let mut records: Vec<_> = sources.chain(fields).chain(values).cloned().collect();
+    for record in &mut records {
+        for id in record["provenance_ids"].as_array_mut().unwrap() {
+            let mut proof = data
+                .provenance
+                .iter()
+                .find(|p| p["id"] == *id)
+                .unwrap()
+                .clone();
+            let kind = id.as_str().unwrap().rsplit(':').nth(1).unwrap().to_owned();
+            proof["id"] = json!(kind);
+            proof["retrieved_at"].take();
+            *id = proof;
+        }
+    }
+    records
+}
+
+/// Whether one answer listed the fields of a source and of a rare kind of another source.
+fn shares_a_search(map: &Pack) -> bool {
+    let times = |kind: &str| {
+        let proofs = map.data.provenance.iter();
+        let listings = proofs.filter(|p| p["id"].as_str().unwrap().contains(kind));
+        BTreeSet::from_iter(listings.map(|p| p["retrieved_at"].to_string()))
+    };
+    !times(":fieldset:").is_disjoint(&times(":kind-fieldset:"))
+}
+
+/// Maps each source of a request in a run of its own, and compares what the maps say.
+fn check_alone(service: &Service, run: &Run, map: &Pack) -> Result<(), TestCaseError> {
+    for source in &run.request.sources {
+        let mut alone = run.clone();
+        let request = &mut alone.request;
+        request.sources = vec![source.clone()];
+        request.population_fields.retain(|s| s.source == *source);
+        request.partial_listing &= !request.population_fields.is_empty();
+        match discover(service, &alone, RUNS[0]) {
+            Ok(alone) => prop_assert_eq!(said(map, source), said(&alone, source)),
+            Err(quiet) => {
+                prop_assert_eq!(quiet.message, discovery::ALL_QUIET_SOURCES);
+                prop_assert_eq!(said(map, source), Vec::<Value>::new());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn same_facts(what: &str, one: &Pack, other: &Pack) -> Result<(), TestCaseError> {
     let (one, other) = (facts(one), facts(other));
     let differs: Vec<_> = one.symmetric_difference(&other).collect();
@@ -618,19 +722,42 @@ fn environment() -> Value {
     json!({"cloud":"us1","tenant":"0".repeat(32),"view":"search-all"})
 }
 
-fn runs() -> impl Strategy<Value = Vec<Run>> {
+/// Events, runs, and whether the runs go through a checkpoint on disk.
+fn input() -> impl Strategy<Value = (Vec<Events>, Vec<Run>, bool)> {
+    let sources = [
+        json!({"repo":"alpha_repo"}),
+        json!({"repo":"alpha_repo","type":"one * type"}),
+        json!({"repo":"beta_repo","type":"example-parser"}),
+        json!({"type":"example-parser"}),
+    ];
+    // A repository beside one of its types. When that type is a rare kind of the repository, one
+    // search lists the fields of both.
+    let beside = events().prop_map(|mut events| {
+        for day in [DAY, 2 * DAY] {
+            events.push(event("alpha_repo", day - 60, 0, 60_000, &[]));
+            let kind = ("#type", "one * type");
+            events.push(event("alpha_repo", day - 60, 0, 20, &[kind]));
+        }
+        events
+    });
+    let two = Just(sources[..2].to_vec());
+    prop_oneof![
+        3 => (events(), runs(subsequence(sources.to_vec(), 1..=3)), weighted(0.02)),
+        1 => (beside, runs(two), weighted(0.05)),
+    ]
+}
+
+fn runs(sources: impl Strategy<Value = Vec<Value>>) -> impl Strategy<Value = Vec<Run>> {
     let windows = [
         (0, DAY),
         (DAY, 2 * DAY),
         (DAY / 2, 2 * DAY),
         (DAY - 600, DAY),
     ];
-    let sources = json!([{"repo":"alpha_repo"}, {"repo":"alpha_repo","type":"one * type"},
-        {"repo":"beta_repo","type":"example-parser"}, {"type":"example-parser"}]);
     let names = |count| btree_set(one_of(NAMES), count);
     let run = (
         select(windows.to_vec()),
-        subsequence(sources.as_array().unwrap().clone(), 1..=3),
+        sources,
         (names(0..3), names(0..3), option::of(0..20_usize)),
         option::weighted(0.2, (names(1..4), any::<bool>())),
         (
@@ -679,17 +806,9 @@ fn a_run_ends_with_a_map_that_says_what_the_searches_returned() {
         ..Config::default()
     });
     let cases = config.cases;
-    let hits = Cell::new([0; 5]);
-    let input = (events(), runs(), weighted(0.02));
-    let result = TestRunner::new(config).run(&input, |(events, runs, on_disk)| {
+    let hits = Cell::new([0; 6]);
+    let result = TestRunner::new(config).run(&input(), |(events, runs, on_disk)| {
         let service = Service(events);
-        // Left out: a repository beside one of its types. When that type is a rare kind of the
-        // repository, one search lists the fields of both, and the checkpoint refuses the run.
-        let beside = |Run { request, .. }: &Run| {
-            let whole = request.sources.iter().any(|s| s.type_.is_none());
-            whole && (request.census || request.sources.len() > 1)
-        };
-        let on_disk = on_disk && !runs.iter().any(beside);
         let dir = on_disk.then(|| IsolatedProfile::new("discovery"));
         let mut held: Option<Pack> = None;
         for (begin, mut run) in RUNS.into_iter().zip(runs) {
@@ -711,6 +830,10 @@ fn a_run_ends_with_a_map_that_says_what_the_searches_returned() {
                 }
             };
             check_claims(&service, &candidate, Some(request))?;
+            let settled = |e: &Events| e.arrives < stamp(RUNS[0]);
+            if !request.census && service.0.iter().all(settled) {
+                check_alone(&service, &run, &candidate)?;
+            }
             let plan = census_conflicts::plan_merge(held.as_ref(), &candidate, false);
             let MergePlan::Updated { pack: map, .. } = fails(plan)? else {
                 panic!("nothing is skipped");
@@ -733,6 +856,7 @@ fn a_run_ends_with_a_map_that_says_what_the_searches_returned() {
                 last.len() > first.len(),
                 !discovery::sampled_listings(&candidate).is_empty(),
                 kinds.contains("\"truncated\":true"),
+                shares_a_search(&candidate),
             ]) {
                 *n += u32::from(hit);
             }
@@ -746,8 +870,9 @@ fn a_run_ends_with_a_map_that_says_what_the_searches_returned() {
     }
     if cases >= 40 {
         // Maps, maps on top of another one, runs in which events arrived, runs with a listing of
-        // the last 15 minutes, and runs with a list of values that is cut off.
-        let (hits, floors) = (hits.get(), [15, 3, 3, 2, 1]);
+        // the last 15 minutes, runs with a list of values that is cut off, and runs in which one
+        // search served two sources.
+        let (hits, floors) = (hits.get(), [15, 3, 3, 2, 1, 1]);
         let enough = hits.iter().zip(floors).all(|(n, floor)| *n >= floor);
         assert!(enough, "too few inputs: {hits:?} of {floors:?}");
     }
@@ -819,24 +944,27 @@ fn a_list_of_fields_that_was_cut_off_is_not_complete() {
     check_claims(&service, &map, Some(&run.request)).unwrap();
 }
 
-/// The real program with `--brief`, from an empty inventory to the import of its own map. Both
-/// sources give some equal answers, some searches cover 15 minutes and some the whole day, and the
-/// budget is exactly the number of searches.
+/// The real program with `--brief`, from an empty inventory to the import of its own map. It pauses
+/// while it waits for the answer that serves two sources. Two sources give some equal
+/// answers, some searches cover 15 minutes and some the whole day, and the budget is exactly the
+/// number of searches.
 #[test]
 fn the_program_ends_a_brief_run_with_the_same_map() {
     let fields = [("events", ""), ("event.action", "log on")];
+    let vpn = [("#type", "vpn"), ("user", "alpha")];
     let service = Service(vec![
         event("alpha_repo", DAY - 60, 0, 60_000, &fields),
         event("beta_repo", DAY - 60, 0, 60_000, &fields),
+        event("alpha_repo", 100, 0, 40, &vpn),
     ]);
-    let sources = json!([{"repo":"alpha_repo"}, {"repo":"beta_repo"}]);
+    let sources = json!([{"repo":"alpha_repo"}, {"repo":"alpha_repo","type":"vpn"},
+        {"repo":"beta_repo"}]);
     let run = Run {
         request: request(0, DAY, json!({"sources":sources})),
         at_once: 1,
     };
     let expected = discover(&service, &run, RUNS[0]).unwrap();
-    let ended = environment::parse_time(&expected.created_at).unwrap();
-    let searches = ended - environment::parse_time(&stamp(RUNS[0] + 1)).unwrap();
+    assert!(shares_a_search(&expected));
 
     let profile = IsolatedProfile::new("discovery-brief");
     let file = |name: &str| profile.path().join(name);
@@ -865,14 +993,24 @@ fn the_program_ends_a_brief_run_with_the_same_map() {
     );
     call(
         json!({"kind":"prepare-discovery","start":stamp(0),"end":stamp(DAY),
-        "max_queries":searches.whole_seconds(),"max_seconds":3600}),
+        "max_queries":searches(&expected),"max_seconds":3600}),
     );
     let mut backend = Backend::new(&service, RUNS[0], true);
     let mut reply = call(json!({"kind":"next-probe"}));
     while reply["state"] != "complete" {
         assert_eq!(reply["state"], "probe", "{reply}");
         let id = backend.save(&reply["probe"], &reply["probe"]["arguments"], &answer);
+        let query = reply["probe"]["arguments"]["query_string"].as_str();
+        let pause = query.unwrap().contains("\"vpn\" | fieldset()");
+        if pause {
+            call(json!({"kind":"pause-discovery"}));
+        }
         reply = call(json!({"kind":"next-probe","answer":{"probe_id":id,"result_file":answer}}));
+        if pause {
+            assert_eq!(reply["state"], "paused", "{reply}");
+            call(json!({"kind":"resume-discovery"}));
+            reply = call(json!({"kind":"next-probe"}));
+        }
     }
     let inventory: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
     let map = &inventory["active_pack"]["path"];
@@ -881,4 +1019,162 @@ fn the_program_ends_a_brief_run_with_the_same_map() {
 
     let import = call(json!({"kind":"import-pack","mode":"update","pack_file":map}));
     assert_eq!(import["pack_updated"], false, "{import}");
+}
+
+/// A type beside its repository, in which it is rare: one search lists the fields of both.
+fn shared(chosen: Value) -> (Service, Run) {
+    let vpn = [("#type", "vpn"), ("user", "alpha")];
+    let service = Service(vec![
+        event(
+            "alpha_repo",
+            DAY - 60,
+            0,
+            60_000,
+            &[("#event.module", "one")],
+        ),
+        event("alpha_repo", 100, 0, 40, &vpn),
+    ]);
+    let sources = json!([{"repo":"alpha_repo","type":"vpn"}, {"repo":"alpha_repo"}]);
+    let more = json!({"sources":sources,"population_fields":chosen});
+    let request = request(0, DAY, more);
+    (
+        service,
+        Run {
+            request,
+            at_once: 0,
+        },
+    )
+}
+
+/// How many searches a run took. Every search takes one second.
+fn searches(map: &Pack) -> usize {
+    let ended = environment::parse_time(&map.created_at).unwrap();
+    let began = environment::parse_time(&stamp(RUNS[0] + 1)).unwrap();
+    (ended - began).whole_seconds().try_into().unwrap()
+}
+
+/// However a run is driven, it asks for a search that two sources need once, and the map says about
+/// each source what a run of that source alone says.
+#[test]
+fn one_search_can_serve_two_sources() {
+    // With this choice the shared search is the last one that the run needs.
+    let tag = json!([{"source":{"repo":"alpha_repo"},"fields":["#event.module"]}]);
+    for chosen in [json!([]), tag] {
+        let (service, mut run) = shared(chosen);
+        let map = discover(&service, &run, RUNS[0]).unwrap();
+        assert!(shares_a_search(&map));
+        let used = searches(&map);
+        run.request.max_queries = used as u32 - 1;
+        let refusal = discover(&service, &run, RUNS[0]).unwrap_err().message;
+        assert!(refusal.contains("budget exhausted"), "{refusal}");
+        run.request.max_queries = used as u32;
+        for at_once in [0, 1, 1000] {
+            run.at_once = at_once;
+            let map = discover(&service, &run, RUNS[0]).unwrap();
+            assert_eq!(searches(&map), used);
+            check_claims(&service, &map, Some(&run.request)).unwrap();
+            check_alone(&service, &run, &map).unwrap();
+        }
+
+        let dir = IsolatedProfile::new("discovery-shared");
+        let step = relay(&service, &run.request, RUNS[0], dir.path()).unwrap();
+        assert_eq!((step.status, step.answered), ("complete", used));
+        let map = storage::read_pack(&dir.path().join("map.json")).unwrap();
+        check_alone(&service, &run, &map).unwrap();
+
+        run.at_once = 0;
+        let api = |stop| Api {
+            service: Backend::new(&service, RUNS[0], false),
+            stop,
+        };
+        let [state, receipt, map, once] =
+            ["api-state", "api-receipt", "api-map", "once"].map(|name| dir.path().join(name));
+        let request = run.request.clone();
+        mcp::init_resumable(request, &state, &map, &receipt, Transport::Native).unwrap();
+        let mut backend = api(used - 1);
+        let step = mcp::run_native(&state, &mut backend).unwrap();
+        assert_eq!((step.status, step.answered), ("paused", used - 1));
+        mcp::resume(&state).unwrap();
+        let step = mcp::run_native(&state, &mut backend).unwrap();
+        assert_eq!((step.status, step.answered), ("complete", used));
+
+        let (map, mut report) = mcp::execute_native_one_shot(&run.request, &mut api(usize::MAX));
+        assert_eq!(report.captures.len(), used, "{:?}", report.diagnostics);
+        let writer = storage::Writer::acquire(&once).unwrap();
+        let map = map.unwrap();
+        mcp::apply_one_shot_merge(&writer, &once, None, None, &map, false, &mut report).unwrap();
+        for proof in [fs::read(&state).unwrap(), json!(report).to_string().into()] {
+            let (_, _, map, _) = mcp::verify_native_snapshot(&proof).unwrap();
+            check_alone(&service, &run, &map).unwrap();
+        }
+    }
+}
+
+/// A checkpoint is refused when its answers are not those that its map rests on.
+#[test]
+fn a_saved_run_with_another_answer_is_refused() {
+    let (service, run) = shared(json!([]));
+    let dir = IsolatedProfile::new("discovery-foreign");
+    let step = relay(&service, &run.request, RUNS[0], dir.path()).unwrap();
+    let read = |path: &Path| -> Value { serde_json::from_slice(&fs::read(path).unwrap()).unwrap() };
+    let file = dir.path().join(format!("state-{}.json", RUNS[0]));
+    let saved = read(&file);
+    let id = |query: &str| {
+        let (start, end) = (&run.request.start, &run.request.end);
+        discovery::probe_id_for(run.request.repository(), query, start, end)
+    };
+    let query = "#repo = \"alpha_repo\" | #type = \"vpn\" | fieldset() | head(20000)";
+    let is_listing = |attempt: &&Value| attempt["probe"]["query"] == query;
+
+    let mut altered = saved.clone();
+    let answer = &mut altered["answers"][id(query)];
+    let raw = json!({"result":[{"field":"#repo"}]}).to_string();
+    let hex: String = raw.bytes().map(|byte| format!("{byte:02x}")).collect();
+    answer["raw_hex"] = json!(hex);
+    answer["raw_sha256"] = json!(sha256_hex(raw.as_bytes()));
+
+    // The answer to a search that the run did not ask for.
+    let add = |state: &mut Value| {
+        let foreign = query.replace("vpn", "other");
+        let mut answer = state["answers"][id(query)].clone();
+        answer["query"] = json!(foreign);
+        state["answers"][id(&foreign)] = answer;
+        let attempts = state["session"]["attempts"].as_array_mut().unwrap();
+        let listing = attempts.iter().position(|a| is_listing(&a)).unwrap();
+        let mut attempt = attempts[listing].clone();
+        attempt["probe"]["query"] = json!(foreign);
+        attempts.insert(listing + 1, attempt);
+    };
+    let mut added = saved.clone();
+    add(&mut added);
+    for wrong in [altered, added] {
+        fs::write(&file, wrong.to_string()).unwrap();
+        let refusal = mcp::inspect_state(&file).unwrap_err();
+        assert_eq!(refusal.code, "MCP_STATE_TAMPERED");
+    }
+    fs::write(&file, saved.to_string()).unwrap();
+    mcp::inspect_state(&file).unwrap();
+
+    // The same before the last answer: the run ends without a map.
+    let [state, map, receipt, file] =
+        ["state", "map", "receipt", "answer"].map(|name| dir.path().join(name));
+    let mut backend = Backend::new(&service, RUNS[0], true);
+    let request = run.request.clone();
+    let mut open = mcp::init_resumable(request, &state, &map, &receipt, Transport::Mcp).unwrap();
+    for left in (0..step.answered).rev() {
+        if left == 0 {
+            let mut saved = read(&state);
+            add(&mut saved);
+            fs::write(&state, saved.to_string()).unwrap();
+            mcp::inspect_state(&state).unwrap();
+        }
+        let probe = &open.probes[0];
+        let id = backend.save(probe, &probe["mcp"]["arguments"], &file);
+        mcp::dispatch(&state, &id).unwrap();
+        match mcp::step_resumable(&state, &[(id, file.clone())]) {
+            Ok(step) => open = step,
+            Err(refusal) => assert_eq!((left, &*refusal.code), (0, "MCP_STATE_TAMPERED")),
+        }
+    }
+    assert!(!map.exists() && open.status == "needs-probes");
 }
