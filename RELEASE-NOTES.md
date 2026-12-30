@@ -30,8 +30,6 @@ The [changelog](https://github.com/mychaelconnolly/cqlmatic/blob/v0.2.0/CHANGELO
 - **Check saved queries again.** A `ready` query can be `needs-fix` or `invalid`, with exit code 1. Some `unsupported` answers are now `invalid`. Some warnings have a new code, so an old `// cqlmatic accept CODE` comment may not cover them.
 - **Check scripts that read exit codes.** `check query.cql` now exits 2 and asks for `--file`. `env capture` exits 1 if the client's hooks are switched off (`--check`) or cannot be removed (`--hooks none`). A resumed native run that waits for settlement exits 3 instead of 2.
 
-If npm still shows an earlier version, [install from GitHub](https://docs.cqlmatic.dev/setup/#install-from-github).
-
 ## Technical details
 
 - **Platforms:** macOS on Apple silicon and Linux x86_64 (glibc 2.34 or newer) through npm, Windows x86_64 as a ZIP. npm needs Node.js 22.23.4, 24.22.1, 26.12.1 or a later patch.

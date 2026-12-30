@@ -34,8 +34,6 @@ Version `0.2.0` stops more queries that would run but answer a different questio
 
 **Quick start with an agent**
 
-If npm still shows an older version, [install v0.2.0 from GitHub](docs/SETUP.md#install-from-github).
-
 Ask your agent to [install CQLmatic](https://docs.cqlmatic.dev/setup/#install-with-an-agent). On macOS Apple silicon and Linux x86_64, run `npx cqlmatic@latest skill install --client CLIENT` outside a CQLmatic source checkout. Use [your client name](docs/SETUP.md#install-the-agent-skill). Start a new agent session or reload skills.
 
 On **Windows x86_64**, verify and extract the [Windows ZIP](#try-cqlmatic) and use `cqlmatic.exe` directly. The `npx` launcher installs no global command.

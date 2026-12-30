@@ -188,14 +188,10 @@ test('parser setup guides keep keys in the user terminal and offer device storag
 test('GitHub installs work when the registry is behind the release', () => {
   const { version } = require('../package.json');
   const setup = readFileSync(join(__dirname, '../docs/SETUP.md'), 'utf8');
-  const hash = '#install-from-github';
   assert.ok(setup.includes('## Install from GitHub'));
   assert.ok(setup.includes(`/releases/tag/v${version}`));
   assert.ok(setup.includes(`./cqlmatic-${version}.tgz`));
   assert.ok(setup.includes('SHA256SUMS'));
-  for (const file of ['public/index.html', '../README.md', '../RELEASE-NOTES.md']) {
-    assert.ok(readFileSync(join(__dirname, file), 'utf8').includes(hash), file);
-  }
 });
 
 test('the installed README includes its local images in both color schemes', () => {
