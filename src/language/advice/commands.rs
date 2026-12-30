@@ -723,8 +723,12 @@ fn suggestion(source: &str, after_pipe: bool, bucketed: bool) -> Option<Suggesti
             stream_count(&arguments),
         ),
         "eventstats" | "inlinestats" => {
-            let why = "Use stats() or groupBy() with a list of functions. Combine the total with a row selector that returns every row.";
             let (function, by) = clause(&arguments, "by");
+            let why = if by.is_some() {
+                "Use groupBy() with a list of functions. Combine the total with a row selector that returns every row. Events that have none of the group fields are left out."
+            } else {
+                "Use stats() or groupBy() with a list of functions. Combine the total with a row selector that returns every row."
+            };
             let keys = by.and_then(field_names);
             let first = eventstats(function, by, Some("@timestamp"));
             let second = keys
@@ -2198,6 +2202,44 @@ fn aggregate_command(command: &str, arguments: &[&str]) -> bool {
     }
     if command == "summarize" && parts.is_empty() {
         return by.and_then(field_names).is_some();
+    }
+    // `sum bytes` without its parentheses. `chart values missing` can be a line of a log, and
+    // only `by` shows that a later pair of words is such a call too.
+    let calls = |word: &str| {
+        [
+            "sum",
+            "avg",
+            "max",
+            "min",
+            "count",
+            "dc",
+            "dcount",
+            "distinct_count",
+            "values",
+            "first",
+            "last",
+            "earliest",
+            "latest",
+        ]
+        .iter()
+        .any(|known| word.eq_ignore_ascii_case(known))
+    };
+    let places = match by {
+        Some(_) => parts.len(),
+        None => usize::from(!matches!(command, "chart" | "aggregate")),
+    };
+    if (0..places).any(|at| {
+        let Some([name, field, rest @ ..]) = parts.get(at..) else {
+            return false;
+        };
+        calls(name)
+            && safe_field(field.trim_end_matches(',')).is_some()
+            && (field.ends_with(',')
+                || rest.first().is_none_or(|word| {
+                    word.eq_ignore_ascii_case("as") || by.is_some() && calls(word)
+                }))
+    }) {
+        return true;
     }
     let first = match parts {
         [alias, "=", expression, ..] if safe_field(alias).is_some() => Some(expression),

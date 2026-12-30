@@ -1,1 +1,0 @@
-- A parser contract in a discovery request now also counts for a field whose later measurement the map keeps. The declaration was lost, so `CQL_UNMAPPED_FIELD` went on reporting the field.

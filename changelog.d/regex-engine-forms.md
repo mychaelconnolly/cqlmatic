@@ -1,4 +1,0 @@
-- Check lookarounds, numbered backreferences, possessive quantifiers, atomic groups, additional regex escapes, and literal braces. Named captures in positive lookarounds are tracked as query fields.
-- Explain POSIX-style classes, apparent capture typos, and reversed repetition bounds. Flag class intersection and conditional groups as invalid.
-- Accept case-insensitive patterns with non-ASCII letters and show an informational note about target case folding.
-- Flag named groups whose values can be missing or shifted after a lookbehind on older targets. Explain single-backslash escapes in quoted regex arguments.

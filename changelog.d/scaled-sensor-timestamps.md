@@ -1,1 +1,0 @@
-- Catch mismatched units after converting sensor timestamps to milliseconds and tell users when to remove `unit=seconds` from `formatTime()`.

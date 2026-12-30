@@ -1,9 +1,0 @@
-- Check refuses `correlate()` in a subquery such as `defineTable()`, and `explain:asTable()` in a subquery or function argument, more than once, or together with `correlate()`. Both need the top level of the main query.
-- Check accepts `reverseDns()` behind an aggregate in a `defineTable()` or `join()` subquery.
-- Check accepts `reverseDns()`, `neighbor()`, `accumulate()`, `partition()` and the sliding windows behind `readFile()`.
-- Check refuses a function in `accumulate()`, `slidingWindow()` or `slidingTimeWindow()` that can return several events, also when a later one reduces them, as in `accumulate({sort(depth) | count()})`. It accepts `top()` without `rest` and `groupBy()` with `limit=1` there.
-- An aggregation query of `correlate()` whose last step that sets the number of rows can return several is `invalid` instead of `unsupported`. Check accepts one that ends in `top()` or `groupBy()` with `limit=1`.
-- Check follows the older `rdns()`: it writes `hostname`, works as an aggregate and keeps at most `limit` events, 5,000 by default. The note about the older name says what changes when you switch to `reverseDns()`.
-- Check accepts a pipe at the end of a subquery, or of a `case` or `match` branch, that has two or more stages.
-- The guide lists the functions that an aggregate alert refuses. The bundled knowledge says where `correlate`, `setTimeInterval`, `selfJoin`, `explain:asTable`, `reverseDns` and the sequence functions can run.
-- `rest` in `top()` is the name of an extra row, so `rest=false` adds a row called `false`. The new warning `CQL_TOP_REST_LABEL` says so, and the bundled knowledge no longer describes `false` as off.

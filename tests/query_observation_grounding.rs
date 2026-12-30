@@ -1140,6 +1140,52 @@ fn exact_event_filters_select_saved_field_evidence() {
 }
 
 #[test]
+fn a_map_that_lists_tag_values_leaves_saved_results_their_credit() {
+    let mut data = data();
+    data.sources[0]["relationship"] = json!({"record_kinds": [
+        {"field": "#event_simpleName", "values": ["File", "Process"], "truncated": false},
+        {"field": "#Vendor", "values": ["example"], "truncated": false},
+    ]});
+    data.fields
+        .extend(["event_simpleName", "Vendor"].map(|tag| {
+            json!({
+                "id": format!("env:field:synthetic:{tag}"), "path": tag, "is_tag": true,
+                "source_id": discovery::source_id(&source()), "data_type": "string",
+                "evidence_kind": "observed", "coverage": {"observed": true},
+                "provenance_ids": ["prov:measurement"]
+            })
+        }));
+    let map = pack(data, "2026-01-10T00:00:00Z");
+    let saved = [family_observation(
+        "#event_simpleName=Process | host=*",
+        json!({"host": "web1", "#event_simpleName": "Process"}),
+        QueryResultAssertion::ExactQueryResultTargetWindow,
+    )
+    .unwrap()];
+    for (filter, credited) in [
+        ("#event_simpleName=Process", true),
+        ("in(#event_simpleName, values=[Process])", true),
+        ("#event_simpleName=Process or #event_simpleName=File", true),
+        ("#event_simpleName=Process #Vendor=example", true),
+        ("#Vendor=example", true),
+        ("#event_simpleName!=File", true),
+        ("!in(#event_simpleName, values=[File])", true),
+        ("#event_simpleName=File", false),
+        ("#event_simpleName!=Process", false),
+        ("!in(#event_simpleName, values=[Process])", false),
+        ("#event_simpleName=/^Process$/", false),
+        ("#repo=synthetic or #repo=other", false),
+        ("#type=example or #type=other", false),
+        ("#type!=example", false),
+    ] {
+        let query = format!("#repo=synthetic | {filter} | host=* | count()");
+        let result = checked(&query, Some(&map), Some(&map), &saved);
+        let basis = &result.grounding.basis["synthetic:*:host"];
+        assert_eq!(basis.contains(&saved[0].id), credited, "{query}: {basis}");
+    }
+}
+
+#[test]
 fn late_event_filters_qualify_saved_reads_across_pass_through_steps() {
     let saved = [family_observation(
         "#event_simpleName=Process",

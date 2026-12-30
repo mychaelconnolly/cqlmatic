@@ -292,6 +292,106 @@ fn both_modes_reuse_default_and_explicit_active_packs_for_generate_and_check() {
 }
 
 #[test]
+fn a_map_and_a_saved_inventory_given_in_place_of_each_other_are_explained() {
+    let dir = Temp::new();
+    let (map, inventory, checkpoint) = (
+        dir.0.join("saved/pack.json"),
+        dir.0.join("saved/state.json"),
+        dir.0.join("saved/relay-state.json"),
+    );
+    save_pack(&map, &pack(true, "2026-01-02T00:00:00Z"));
+    save_state(&inventory, &state(DiscoveryMode::Quick));
+    fs::write(
+        &checkpoint,
+        r#"{"format":"cqlmatic-mcp-state","schema_version":3}"#,
+    )
+    .unwrap();
+    let query = "#repo=sample | count()";
+    for (file, instead_of_a_map, instead_of_an_inventory) in [
+        (
+            &inventory,
+            Some("This file is a saved inventory, not a map. Pass it with `--state` to"),
+            None,
+        ),
+        (
+            &checkpoint,
+            Some("This file is the checkpoint of a discovery run, not a map."),
+            Some("This file is the checkpoint of a discovery run, not a saved inventory."),
+        ),
+        (
+            &map,
+            None,
+            Some("This file is a map, not a saved inventory. Pass it to `env inspect` without"),
+        ),
+    ] {
+        let file = file.to_str().unwrap();
+        for (expected, commands) in [
+            (
+                instead_of_a_map,
+                [
+                    vec!["env", "inspect", file, "--summary"],
+                    vec!["check", query, "--json", "--pack", file],
+                ],
+            ),
+            (
+                instead_of_an_inventory,
+                [
+                    vec!["env", "inspect", "--state", file, "--summary"],
+                    vec!["status", "--json", "--summary", "--state", file],
+                ],
+            ),
+        ] {
+            let Some(expected) = expected else { continue };
+            for args in commands {
+                let output = dir.binary().args(&args).output().unwrap();
+                let text = String::from_utf8_lossy(&output.stdout)
+                    + String::from_utf8_lossy(&output.stderr);
+                assert!(!output.status.success(), "{args:?}: {text}");
+                assert!(text.contains(expected), "{args:?}: {text}");
+            }
+        }
+    }
+    let map = map.to_str().unwrap();
+    for (args, input) in [
+        (vec!["check", query, "--json", "--inventory-state", map], ""),
+        (
+            vec![
+                "env",
+                "inventory",
+                "--json",
+                "--state",
+                map,
+                "--request",
+                "-",
+            ],
+            r#"{"schema_version":1,"action":{"kind":"reconcile","reviewed_at":"2026-01-03T00:00:00Z"}}"#,
+        ),
+    ] {
+        let mut child = dir
+            .binary()
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let text =
+            String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        assert!(
+            text.contains("This file is a map, not a saved inventory."),
+            "{args:?}: {text}"
+        );
+    }
+}
+
+#[test]
 fn both_modes_queue_source_only_hints_once_without_promoting_grounding() {
     for mode in [DiscoveryMode::Full, DiscoveryMode::Quick] {
         for (query, selectors) in [
@@ -507,6 +607,8 @@ fn generation_jsonl_and_failed_output_do_not_acknowledge_inventory_work() {
             assert_eq!(failed.status.code(), Some(2), "{failed:?}");
             let error: Value = serde_json::from_slice(&failed.stderr).unwrap();
             assert_eq!(error["code"], "OUTPUT_IO");
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("The command after the pipe"), "{message}");
             let saved: InventoryState = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             assert_eq!(saved.pending_inventory.len(), 2);
             assert!(

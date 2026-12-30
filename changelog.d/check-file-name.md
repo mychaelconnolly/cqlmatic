@@ -1,1 +1,0 @@
-- `check query.cql` now tells you to use `--file` to check the saved query or to quote the file name to search for that text. Previously, it could accept the file name as the query.

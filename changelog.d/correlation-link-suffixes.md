@@ -1,2 +1,0 @@
-- Accept correlation links immediately after filters or other links, where the checker previously reported a syntax error.
-- Report filters and other steps between the links and the aggregate of a `correlate()` aggregation query, which previously passed the check. Put them before the links.

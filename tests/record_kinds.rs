@@ -518,6 +518,48 @@ fn multi_value_in_does_not_constrain_a_single_record_kind() {
 }
 
 #[test]
+fn a_list_of_left_out_events_mixes_kinds_no_more_than_one_exclusion() {
+    let pack = named_kinds("#event_simpleName", &["EventA", "EventB", "EventC"], false);
+    let strict = |query: &str| {
+        let context = Context {
+            require_observed: true,
+            ..Context::default()
+        };
+        let request = CheckRequest {
+            parameters: Default::default(),
+            schema_version: 1,
+            id: None,
+            query: query.into(),
+            context,
+        };
+        app::check(request, Some(&pack))
+    };
+    for filter in [
+        "#event_simpleName!=EventA",
+        "!in(#event_simpleName, values=[EventA])",
+        "!in(#event_simpleName, values=[EventA, EventB])",
+        "NOT in(#event_simpleName, values=[EventA, EventB])",
+    ] {
+        let query = format!("#repo=fw_repo | {filter} | count()");
+        assert_no_ambiguity(&check(&query, Some(&pack), false));
+        assert_no_ambiguity(&strict(&query));
+    }
+    // These still count several kinds together.
+    for filter in [
+        "in(#event_simpleName, values=[EventA, EventB])",
+        "in(aid, values=[one, two])",
+        "!in(aid, values=[one, two])",
+    ] {
+        let query = format!("#repo=fw_repo | {filter} | count()");
+        assert_eq!(
+            ambiguity(&check(&query, Some(&pack), false)).severity,
+            Severity::Info
+        );
+        assert_eq!(ambiguity(&strict(&query)).severity, Severity::Error);
+    }
+}
+
+#[test]
 fn regex_kind_filters_do_not_prove_a_single_kind() {
     let pack = datasets(&["traffic", "event"]);
     for query in [

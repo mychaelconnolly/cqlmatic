@@ -1,1 +1,0 @@
-- Full inventory fetches include parsers with pending updates. If the update list is unavailable, the catalog stays incomplete and the ordinary parser definitions remain available.

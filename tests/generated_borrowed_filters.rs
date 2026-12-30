@@ -21,6 +21,10 @@ type Form = (Text, fn(&Sample) -> bool);
 const FORMS: &[Form] = &[
     ("X contains \"T\"", |e| e.s.contains(e.t)),
     ("X !~ \"T\"", |e| !e.s.eq_ignore_ascii_case(e.t)),
+    ("X !~ /T/", |e| !e.s.contains(e.t)),
+    ("X!~/T/", |e| !e.s.contains(e.t)),
+    ("X~/T/", |e| e.s.contains(e.t)),
+    ("X!~/^T$/", |e| e.s != e.t),
     ("X between N and 10", |e| (e.n..=10.).contains(&e.a)),
     ("X = 1 && peer = 2", |e| e.s == "1" && e.b == 2.),
     ("F is null", |e| !e.has),

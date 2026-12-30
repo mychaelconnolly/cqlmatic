@@ -379,7 +379,16 @@ fn colon_filters_and_literal_colons() {
         let query = format!("{filter} failed");
         warns(&query, OPERATOR, r#"process.name="cmd.exe""#, filter);
     }
-    for query in ["objectArray:eval", "path=~/bin/x"] {
+    for query in [
+        "objectArray:eval",
+        "path=~/bin/x",
+        "bash ~/bin/",
+        "bash ~/.ssh/config",
+        "bash.exe ~/.ssh/",
+        "user~/bin/x",
+        r#""~/bin/""#,
+        "PROGRA~1",
+    ] {
         assert!(!check(query).diagnostics.iter().any(|d| d.code == OPERATOR));
     }
     for query in [
@@ -624,6 +633,25 @@ fn a_pipe_beside_two_bare_alternatives_is_ambiguous() {
             .iter()
             .any(|d| d.code == "CQL_OR_FREE_TEXT" && d.message.contains(hint))
     );
+    // A name with a space keeps its quotes.
+    for (query, hint) in [
+        (r#""User Name"=root or null"#, r#""User Name"!=*"#),
+        (r#""User Name"=root or null"#, r#""User Name"="null""#),
+        (r#""User Name"=root or admin"#, r#""User Name"="admin""#),
+        (
+            r#""User Name"=root or admin"#,
+            r#"in("User Name", values=["#,
+        ),
+    ] {
+        let result = check(query);
+        let mut found = result.diagnostics.iter();
+        let found = found.find(|d| d.code == "CQL_OR_FREE_TEXT").unwrap();
+        assert!(found.message.contains(hint), "{found:?}");
+        assert!(!found.message.contains(" User Name"), "{found:?}");
+        if !hint.ends_with('[') {
+            ready(&format!("{query} or {hint}"));
+        }
+    }
     for query in [
         "#type=a |error",
         "#type=a| error",
@@ -669,6 +697,12 @@ fn ordinary_phrases_can_start_with_function_names() {
         "neighbor joined",
         "default changed",
         "percentage dropped",
+        "chart values missing",
+        "stats sum mismatch detected",
+        "stats max retries exceeded",
+        "stats min memory reached",
+        "stats of max retries exceeded by user",
+        "stats min max avg",
     ] {
         ready(phrase);
         ready(&format!("ok=1 | {phrase}"));
@@ -681,6 +715,15 @@ fn ordinary_phrases_can_start_with_function_names() {
         "default field=x",
         "session by user",
         "sort opened for root",
+        "stats sum bytes",
+        "stats max bytes by user",
+        "stats sum bytes as total by user",
+        "stats earliest @timestamp latest @timestamp by user",
+        "stats sum bytes avg bytes by user",
+        "stats count avg bytes by host",
+        "stats first user last user by host",
+        "stats sum bytes count by host",
+        "timechart avg cpu max cpu by host",
     ] {
         let query = format!("ok=1 | {phrase}");
         assert!(

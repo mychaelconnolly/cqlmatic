@@ -144,11 +144,11 @@ def requirements(target, case):
         return (), PREVIOUS_KNOWLEDGE
     if name == "version_0120_discovery_inventory_with_a_measured_tab_opens_after_upgrade":
         return ("0.1.20",), "CQLMATIC_V0120_DISCOVERY_FIXTURE_DIR"
-    if name == "genuine_version_0119_import_reuses_retained_pack_and_proof_after_upgrade":
-        return (), "CQLMATIC_V0119_NATIVE_HISTORY_DIR"
     match = re.fullmatch(r"genuine_version_01([0-9]+)_(.+)", name)
     if match:
         patch, purpose = match.groups()
+        if purpose == "import_reuses_retained_pack_and_proof_after_upgrade":
+            return (), f"CQLMATIC_V01{patch}_NATIVE_HISTORY_DIR"
         version = (f"0.1.{patch}",)
         if target == "native_history":
             fixture = "CQLMATIC_NATIVE_HISTORY_DIR" if patch == "16" else f"CQLMATIC_V01{patch}_NATIVE_HISTORY_DIR"

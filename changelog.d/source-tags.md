@@ -1,5 +1,0 @@
-- Field checks now follow vendor, module, dataset and other measured tag filters. A repository exclusion used to skip the comparison. A field missing from the entire map blocks a positive tag selection. With only a broad repository or type filter, such as a wildcard or exclusion, it gets a note and a likely misspelling still blocks.
-- Literal repository or type alternatives now check fields like a single equality. If a filter excludes every mapped source, the note says where the field was listed.
-- Strict checks can now accept a confirmed tag selection when at least one source has eligible field evidence and complete listings rule out the field on the others.
-- Field discovery records vendor and module values alongside datasets and saves complete empty lists for tags absent throughout the window. It keeps up to 500 event names instead of 50. A nearby event name gets a spelling note.
-- A missing parser type now gets advice even without a repository filter. In a repository with several vendors, the advice pairs the vendor with the module.

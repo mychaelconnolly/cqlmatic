@@ -201,7 +201,10 @@ def public_bytes(data, label):
         for path in ("/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/de.rs",
                      "/cargo-registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/de.rs"):
             value = value.replace(path, "/remapped")
-        require(not re.search(r"(?i)[a-z]:[\\/][^\s\x00\"<>|]{3,}|/(?:Users|home|private|Volumes)/", value),
+        # A few printable bytes of machine code can look like a drive, such as h:\9H]. A path goes on with a folder or
+        # with three ordinary characters.
+        require(not re.search(r"(?i)[a-z]:[\\/]+(?=[\w.%$~+-]{3}|[\w.%$~+-]+[\\/])[^\s\x00\"<>|]{3,}"
+                              r"|/(?:Users|home|private|Volumes)/", value),
                 "Absolute workstation path in " + label)
 
     knowledge_path = ROOT / "data/knowledge.json"

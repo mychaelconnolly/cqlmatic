@@ -592,10 +592,18 @@ fn written_name_advice_uses_only_fields_available_at_every_read() {
                 "{query}: {said}"
             );
         }
-        let said = advice(
+        for query in [
             "| join({#repo=alpha_repo #type=alpha-json | parseUrl(field=user.name) | url.host=*}, field=user.name)",
-        );
-        assert!(said.contains("`user.name.host`: read that name"), "{said}");
+            // Later steps read the group, not the event.
+            "| parseUrl(field=user.name) | groupBy(url.host, function=count(as=n), limit=max) | table([url.host, n], limit=max)",
+            "| parseUrl(field=user.name) | groupBy([url.host], limit=max) | sort(_count, limit=max) | url.host=*",
+        ] {
+            let said = advice(query);
+            assert!(
+                said.contains("`user.name.host`: read that name"),
+                "{query}: {said}"
+            );
+        }
     }
 }
 

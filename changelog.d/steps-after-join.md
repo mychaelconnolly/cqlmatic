@@ -1,2 +1,0 @@
-- Keep checking comparisons of included `join` fields after functions that keep every row and have known outputs, such as formatting a time, dropping an unrelated field or setting defaults per field. Copies made with a literal `getField()` name are followed too.
-- Accept a later comparison of a value from the outer level of a nested `groupBy()` in a joined or matched table, because that value is the same in every row of its key.

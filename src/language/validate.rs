@@ -97,7 +97,7 @@ pub(crate) fn validate_with_evidence(
     query: &str,
     evidence: Evidence<'_>,
 ) -> Report {
-    check(pipeline, query, evidence, true, None)
+    check(pipeline, query, evidence, !advice::checking_edit(), None)
 }
 
 /// Whether the query is accepted, found without advice, so that advice can try what it suggests.
@@ -3161,7 +3161,12 @@ impl Checker<'_> {
                             }
                         }
                         "join" => {
-                            self.info("CQL_JOIN_COST","join scans both sides and caps subquery rows and matches. Verify the requested cardinality and completion.",Some(c));
+                            let keys = ["field", "key"]
+                                .into_iter()
+                                .filter_map(|name| args.get(name))
+                                .flat_map(|keys| catalog::fields(keys));
+                            let letter_case = self.key_case(keys, "compare lower() of both");
+                            self.info("CQL_JOIN_COST",format!("join scans both sides and caps subquery rows and matches. Verify the requested cardinality and completion.{letter_case}"),Some(c));
                             if aggregated {
                                 self.info(
                                     "CQL_JOIN_AFTER_AGGREGATE",
@@ -3759,6 +3764,20 @@ impl Checker<'_> {
         case_branches: Option<&[Pipeline]>,
     ) {
         let branches = catches_all.len();
+        if let Some(index) = case_branches.and_then(|branches| {
+            let (_, earlier) = branches.split_last()?;
+            earlier.iter().position(crate::assess::rejects_all)
+        }) {
+            self.emit(
+                "CQL_FILTER_NO_EFFECT",
+                format!(
+                    "Branch {} of this case ends in false and drops nothing: an event that a branch filters out goes on to the next branch. To leave these events out, filter them out before the case.",
+                    index + 1
+                ),
+                None,
+                true,
+            );
+        }
         if let Some(index) = catches_all.position(|all| all)
             && index + 1 < branches
         {
@@ -3832,7 +3851,7 @@ impl Checker<'_> {
         &mut self,
         f: &Filter,
         present: &BTreeSet<String>,
-        facts: &BTreeMap<&str, RequiredValue<'_>>,
+        facts: &BTreeMap<&str, Required<'_>>,
     ) {
         let target = match f {
             Filter::Compare {
@@ -3859,7 +3878,8 @@ impl Checker<'_> {
         if let Some((field, expr)) = target {
             if !present.contains(field) {
                 let tested = super::ast::field(field);
-                let message = if facts.get(field) == Some(&RequiredValue::Absent) {
+                let known = facts.get(field).and_then(|known| known.value);
+                let message = if known == Some(RequiredValue::Absent) {
                     format!(
                         "{expr} also matches missing fields. A filter requires {tested} to be absent. Replace that absence filter with {tested}=* to require a present, nonempty value."
                     )
@@ -3920,6 +3940,25 @@ impl Checker<'_> {
         })
     }
 
+    /// Whether `text` starts or ends a phrase that has its own advice, such as `user.name is null`.
+    fn is_part_of_phrase(&self, text: &str) -> bool {
+        self.stage_range.is_some_and(|(start, end)| {
+            self.diagnostics.iter().any(|diagnostic| {
+                matches!(
+                    diagnostic.code.as_str(),
+                    "CQL_NULL_TEXT" | "CQL_OPERATOR_TEXT"
+                ) && diagnostic
+                    .span
+                    .as_ref()
+                    .filter(|span| span.start >= start && span.end <= end)
+                    .and_then(|span| self.query.get(span.start..span.end))
+                    .is_some_and(|phrase| {
+                        phrase.starts_with(text) || phrase.trim_end_matches('"').ends_with(text)
+                    })
+            })
+        })
+    }
+
     /// Whether `text` follows a regex that ended early at a slash.
     fn is_rest_of_regex(&self, text: &str) -> bool {
         self.diagnostics.iter().any(|diagnostic| {
@@ -3950,16 +3989,27 @@ impl Checker<'_> {
                     Filter::Text(Pattern::Text(text))
                         if text != "&&"
                             && !self.is_borrowed_predicate_argument(text)
+                            && !self.is_part_of_phrase(text)
                             && !self.is_rest_of_regex(text) =>
                     {
                         Some(text.as_str())
                     }
                     _ => None,
                 }) {
+                    let field = super::ast::field(field);
+                    let repair = if text.eq_ignore_ascii_case("null") {
+                        format!(
+                            "For events without the field, write {field}!=*. To compare the text, write {field}=\"{text}\"."
+                        )
+                    } else {
+                        format!(
+                            "Repeat the field name ({field}=\"{text}\") or use in({field}, values=[...])."
+                        )
+                    };
                     self.emit(
                         "CQL_OR_FREE_TEXT",
                         format!(
-                            "In an or expression, bare text \"{text}\" searches the whole event instead of comparing {field}. Repeat the field name ({field}=\"{text}\") or use in({field}, values=[...])."
+                            "In an or expression, bare text \"{text}\" searches the whole event instead of comparing {field}. {repair}"
                         ),
                         None,
                         true,
@@ -4294,6 +4344,26 @@ impl Checker<'_> {
                     allows_global && op == "=",
                     alternatives.is_none() && (negated || op == "!="),
                 );
+                // Raw JSON text has two backslashes, also in a value that the query cuts out of it.
+                if let Pattern::Regex { pattern, flags } = value
+                    && !matches!(field.as_str(), "@rawstring" | "event.original")
+                    && !self.written.contains(field)
+                    && !finds_json_key(pattern)
+                    && let Some(single) = doubled_path_escape(pattern)
+                {
+                    let form = if single.is_empty() {
+                        r"Write \\ where the text has a backslash, and one backslash in escapes such as \. and \s."
+                            .into()
+                    } else {
+                        format!("Write /{single}/{flags}.")
+                    };
+                    self.emit(
+                        "CQL_REGEX_PATH_ESCAPE",
+                        format!("This regex escapes some characters twice, so it asks for a backslash that the text does not have. {form}"),
+                        None,
+                        true,
+                    );
+                }
                 if let Pattern::Text(text) = value
                     && matches!(op.as_str(), "=" | "!=")
                 {
@@ -5513,6 +5583,9 @@ impl Checker<'_> {
         self.substring_positions(c, spec.name, &known_args);
         self.conversion_units(c, spec.name, &args);
         self.prefix_dot(c, spec.name, &known_args);
+        if spec.name == "parseUrl" {
+            self.url_without_scheme(c, &known_args);
+        }
         self.other_literal_values(c, spec.name, &known_args);
         if spec.name == "writeJson"
             && let Some(output) = known_args.get("as").and_then(|value| value.text())
@@ -6194,7 +6267,13 @@ impl Checker<'_> {
                     false,
                 );
             }
-            self.info("CQL_LOOKUP_COMPLETENESS", "Verify lookup/table availability, matching mode, row caps and duplicate cardinality; omitted include imports all non-key columns.", Some(c));
+            let keys = ["field", "column"]
+                .into_iter()
+                .filter(|_| !args.contains_key("ignoreCase"))
+                .filter_map(|name| args.get(name))
+                .flat_map(|keys| catalog::fields(keys));
+            let letter_case = self.key_case(keys, "set ignoreCase=true");
+            self.info("CQL_LOOKUP_COMPLETENESS", format!("Verify lookup/table availability, matching mode, row caps and duplicate cardinality; omitted include imports all non-key columns.{letter_case}"), Some(c));
         }
         if let Some((outputs, members)) = spec.named_outputs(&known_args) {
             if !(scalar && spec.name == "ioc:lookup") {
@@ -6866,6 +6945,24 @@ impl Checker<'_> {
                             true,
                         );
                     }
+                }
+                // The raw text of a JSON event has two.
+                if pattern == r"\\\\"
+                    && spec.name == "splitString"
+                    && args
+                        .get("field")
+                        .and_then(|field| field.text())
+                        .is_some_and(|field| {
+                            !matches!(field, "@rawstring" | "event.original")
+                                && !self.written.contains(field)
+                        })
+                {
+                    self.emit(
+                        "CQL_SPLIT_SEPARATOR",
+                        r#"This separator is two backslashes in a row. A path has one between its parts. For one, write four in the quotes: by="\\\\"."#,
+                        Some(c),
+                        true,
+                    );
                 }
                 let flags = c
                     .args
@@ -7774,6 +7871,46 @@ impl Checker<'_> {
         self.emit("CQL_UNIT_PREFIX", advice, Some(call), true);
     }
 
+    /// Two sources can write the same host or user name in different letter case.
+    fn key_case(&self, keys: impl IntoIterator<Item = String>, remedy: &str) -> String {
+        const NAMES: [&str; 6] = ["host", "user", "computer", "domain", "account", "name"];
+        let mut keys = keys.into_iter().map(|key| key.to_ascii_lowercase());
+        let folded = ["lower(", "upper("]
+            .iter()
+            .any(|call| self.query.contains(call));
+        if folded || !keys.any(|key| NAMES.iter().any(|name| key.contains(name))) {
+            return String::new();
+        }
+        format!(
+            " Keys match only in the same letter case. If the two sides may write a host or user name differently, {remedy}."
+        )
+    }
+
+    fn url_without_scheme(&mut self, call: &Call, args: &BTreeMap<String, &Value>) {
+        let field = args
+            .get("field")
+            .map_or("url".into(), |value| value.render());
+        let (prefix, option) = args.get("as").map_or_else(
+            || (field.clone(), String::new()),
+            |value| (value.render(), format!(", prefix={}", value.render())),
+        );
+        if ["host", "port"]
+            .iter()
+            .any(|part| self.query.contains(&format!("{prefix}.{part}")))
+        {
+            let form = if takes_parameters(self.query, [call]) {
+                "parseUri() with defaultBase=\"http://\"".into()
+            } else {
+                format!("parseUri({field}, defaultBase=\"http://\"{option})")
+            };
+            self.info(
+                "CQL_URL_WITHOUT_SCHEME",
+                format!("parseUrl() finds no host or port in an address without a scheme, such as example.com:443 in the CONNECT requests of a web proxy. {form} reads both forms."),
+                Some(call),
+            );
+        }
+    }
+
     /// These functions put a dot of their own between the prefix and each name.
     fn prefix_dot(&mut self, call: &Call, function: &str, args: &BTreeMap<String, &Value>) {
         let argument = match function {
@@ -8492,6 +8629,7 @@ impl Checker<'_> {
         if let Some(globals) = args.get("globalConstraints").filter(|v| !has_parameter(v)) {
             equated.extend(catalog::fields(globals));
         }
+        let mut keys = equated.clone();
         let mut graph: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         let mut unresolved_links = false;
         if matches!(args.get("globalConstraints"), Some(Value::Array(fields)) if fields.is_empty())
@@ -8728,6 +8866,7 @@ impl Checker<'_> {
                     } else if !aggregation && !nested {
                         graph.entry(name).or_default().push(other);
                         graph.entry(other).or_default().push(name);
+                        keys.extend([field.to_owned(), key.to_owned()]);
                         if field == key {
                             equated.insert(field.to_owned());
                         }
@@ -8775,12 +8914,44 @@ impl Checker<'_> {
                     .iter()
                     .any(|d| d.code == "CQL_UNSUPPORTED_SYNTAX");
             self.bindings = bindings;
-            self.fields = fields;
+            let read = std::mem::replace(&mut self.fields, fields);
+            // No event has a field such as `other.@timestamp`. A name like `dns.question` can be one.
+            let of_another = |field: &&String| {
+                field
+                    .split_once(".@")
+                    .is_some_and(|(other, _)| other != name && names.contains(other))
+            };
+            if !aggregation && let Some(field) = read.iter().find(of_another) {
+                self.emit(
+                    "CQL_UNEXPORTED_FIELD",
+                    format!("Query {name} cannot read other queries of correlate(), so {field} is empty there. For the order in time, write the queries in that order and use sequence=true. Compare other fields after correlate()."),
+                    Some(call),
+                    true,
+                );
+            }
             if aggregation {
                 match ends_in_one_row(pipeline) {
                     Some(true) => {}
-                    Some(false) => self.emit("CQL_CORRELATION_BRANCH","An aggregation query of correlate() must return at most one event, and the last step that sets the number of rows here can return several. End the query with one aggregate such as count(), or with head(1) or tail(1).",Some(call),false),
-                    None => self.unsupported("CQL_UNSUPPORTED_CORRELATION_ROWS","The aggregation pipeline must be statically bounded to at most one output row; use a qualified scalar aggregate or explicit head(1)/tail(1).",Some(call),false),
+                    Some(false) => {
+                        // After sort() and table(), head(1) returns the newest row and not the first. With a
+                        // limit of one, a later filter would test only the first row.
+                        let ordered = list_step(pipeline).and_then(|index| match &pipeline.steps[index] {
+                            Step::Call(call) if matches!(catalog::resolve(call)?.function.name, "sort" | "table") => {
+                                Some((call, pipeline.steps[index + 1..].iter().all(retains_rows)))
+                            }
+                            _ => None,
+                        });
+                        let first = ordered.filter(|(_, kept)| *kept).and_then(|(call, _)| {
+                            super::advice::ordered_rows(call, call, "head", 1, |_| true)
+                        });
+                        let end = match first {
+                            Some(first) => format!("For the first row, write {first}. For one result from all rows, end the query with an aggregate such as count()."),
+                            None if ordered.is_some() => "End the query with one aggregate such as count().".into(),
+                            None => "End the query with one aggregate such as count(), or with head(1).".into(),
+                        };
+                        self.emit("CQL_CORRELATION_BRANCH",format!("An aggregation query of correlate() must return at most one event, and the last step that sets the number of rows here can return several. {end}"),Some(call),false);
+                    }
+                    None => self.unsupported("CQL_UNSUPPORTED_CORRELATION_ROWS","The aggregation pipeline must be statically bounded to at most one output row; use a qualified scalar aggregate or explicit head(1).",Some(call),false),
                 }
             } else {
                 let missing = ["@id", "@timestamp"]
@@ -8855,7 +9026,8 @@ impl Checker<'_> {
         {
             self.emit("CQL_CORRELATION_UNLINKED", "Connect all mandatory queries with equality links (<=>) or shared globalConstraints.", Some(call), false);
         }
-        self.info("CQL_CORRELATION_CAPABILITY","Correlation needs target capability, actual source timestamps and representative execution. Local acceptance does not establish temporal row behavior.",Some(call));
+        let letter_case = self.key_case(keys, "compare lower() of both");
+        self.info("CQL_CORRELATION_CAPABILITY",format!("Correlation needs target capability, actual source timestamps and representative execution. Local acceptance does not establish temporal row behavior.{letter_case}"),Some(call));
     }
 
     fn filter_query(
@@ -11754,12 +11926,15 @@ pub(super) fn default_row_cap(name: &str) -> Option<u64> {
         .ok()
 }
 
+/// The last step that can return several rows of its own.
+fn list_step(pipeline: &Pipeline) -> Option<usize> {
+    let mut steps = pipeline.steps.iter();
+    steps.rposition(|step| aggregate_list_step(step).1)
+}
+
 /// Whether the last step that sets the number of rows leaves at most one, where that is known.
 fn ends_in_one_row(pipeline: &Pipeline) -> Option<bool> {
-    let several = pipeline
-        .steps
-        .iter()
-        .rposition(|step| aggregate_list_step(step).1);
+    let several = list_step(pipeline);
     let rest = Pipeline {
         advisories: vec![],
         step_ranges: vec![],
@@ -14481,6 +14656,60 @@ enum RequiredValue<'a> {
     Exact(&'a str),
 }
 
+/// A comparison with a number, as the query writes it.
+#[derive(Clone, Copy)]
+struct Limit<'a> {
+    op: &'a str,
+    text: &'a str,
+    number: f64,
+}
+
+impl<'a> Limit<'a> {
+    fn new(op: &'a str, text: &'a str) -> Option<Self> {
+        let number = text
+            .parse()
+            .ok()
+            .filter(|number: &f64| number.is_finite())?;
+        Some(Self { op, text, number })
+    }
+
+    fn strict(&self) -> bool {
+        matches!(self.op, "<" | ">")
+    }
+}
+
+/// What earlier filters require of a field.
+#[derive(Default)]
+struct Required<'a> {
+    value: Option<RequiredValue<'a>>,
+    /// The highest lower limit and the lowest upper limit. An equal number is both.
+    limits: [Option<Limit<'a>>; 2],
+}
+
+impl<'a> Required<'a> {
+    /// Adds a limit, or returns an earlier one that no number meets together with it. Two long
+    /// numbers can be different and still round to the same one. They leave the answer open.
+    fn narrow(&mut self, next: Limit<'a>) -> Option<Limit<'a>> {
+        for (side, sign, opposite) in [(0, 1.0, '<'), (1, -1.0, '>')] {
+            if next.op.starts_with(opposite) {
+                continue;
+            }
+            let beyond = |other: &Limit| sign * next.number > sign * other.number;
+            if let Some(other) = self.limits[1 - side].filter(|other| {
+                beyond(other) || next.text == other.text && (next.strict() || other.strict())
+            }) {
+                return Some(other);
+            }
+            if self.limits[side]
+                .is_none_or(|prior| beyond(&prior) || next.number == prior.number && next.strict())
+            {
+                self.limits[side] = Some(next);
+            }
+        }
+        None
+    }
+}
+
 fn scalar_comparison(filter: &Filter) -> Option<(&str, &str, bool)> {
     let (filter, negated) = match filter {
         Filter::Not(inner) => (inner.as_ref(), true),
@@ -14645,6 +14874,7 @@ pub(super) fn different_exact_values(a: &str, b: &str) -> bool {
 enum ConjunctionConflict<'a> {
     Presence(&'a str),
     Exact(&'a str, &'a str, &'a str),
+    Limits(&'a str, Limit<'a>, Limit<'a>),
 }
 
 impl ConjunctionConflict<'_> {
@@ -14662,6 +14892,32 @@ impl ConjunctionConflict<'_> {
                     "{name}={a} and {name}={b} cannot both match. To match either value, write ({name}={a} or {name}={b})."
                 )
             }
+            Self::Limits(name, a, b) => {
+                let name = field(name);
+                let turned = |limit: Limit| {
+                    let op = match limit.op.strip_prefix('<') {
+                        Some(rest) => format!(">{rest}"),
+                        None => limit.op.replace('>', "<"),
+                    };
+                    format!("{name}{op}{}", limit.text)
+                };
+                let between = format!("{} {}", turned(a), turned(b));
+                let equal = a.op == "=" || b.op == "=";
+                let same = a.text == b.text;
+                let [a, b] = [a, b].map(|limit| format!("{name}{}{}", limit.op, limit.text));
+                let advice = if equal {
+                    format!(
+                        "One of them may name the wrong field. To match either, write ({a} or {b})."
+                    )
+                } else if same {
+                    "Keep only the intended condition.".into()
+                } else {
+                    format!(
+                        "For numbers outside these limits, write ({a} or {b}). For numbers between them, write {between}."
+                    )
+                };
+                format!("{a} and {b} cannot both match. {advice}")
+            }
         };
         if in_alternative {
             message.insert_str(0, "This alternative never matches. ");
@@ -14677,9 +14933,26 @@ pub(super) fn alternative_contradiction(
     check_conjunction(filter, &mut BTreeMap::new(), reported).map(|conflict| conflict.message(true))
 }
 
+/// A comparison such as `bytes>90`. It lets only numbers through.
+fn number_limit(filter: &Filter) -> Option<(&str, Limit<'_>)> {
+    let Filter::Compare {
+        field,
+        op,
+        value: Pattern::Text(text),
+        parameterized: false,
+    } = filter
+    else {
+        return None;
+    };
+    if !op.starts_with(['<', '>']) || field.contains(['[', ']']) {
+        return None;
+    }
+    Some((field, Limit::new(op, text)?))
+}
+
 fn check_conjunction<'a>(
     filter: &'a Filter,
-    required: &mut BTreeMap<&'a str, RequiredValue<'a>>,
+    required: &mut BTreeMap<&'a str, Required<'a>>,
     reported: Option<(&str, &str, &str)>,
 ) -> Option<ConjunctionConflict<'a>> {
     if let Filter::And(terms) = filter {
@@ -14687,35 +14960,35 @@ fn check_conjunction<'a>(
             .iter()
             .find_map(|term| check_conjunction(term, required, reported));
     }
-    let (name, text, equal) = scalar_comparison(filter)?;
-    let next = if text == "*" {
-        if equal {
-            RequiredValue::Present
-        } else {
-            RequiredValue::Absent
-        }
-    } else if equal && exact_filter_value(text) {
-        RequiredValue::Exact(text)
-    } else {
-        return None;
-    };
     use RequiredValue::{Absent, Exact, Present};
-    let prior = required.entry(name).or_insert(next);
-    match (*prior, next) {
+    let (name, next, limit) = if let Some((name, limit)) = number_limit(filter) {
+        (name, Present, Some(limit))
+    } else {
+        let (name, text, equal) = scalar_comparison(filter)?;
+        if text == "*" {
+            (name, if equal { Present } else { Absent }, None)
+        } else if equal && exact_filter_value(text) {
+            (name, Exact(text), Limit::new("=", text))
+        } else {
+            return None;
+        }
+    };
+    let known = required.entry(name).or_default();
+    match (*known.value.get_or_insert(next), next) {
         (Absent, Present | Exact(_)) | (Present | Exact(_), Absent) => {
-            Some(ConjunctionConflict::Presence(name))
+            return Some(ConjunctionConflict::Presence(name));
         }
         (Exact(a), Exact(b)) if different_exact_values(a, b) => {
             let duplicate = reported
                 .is_some_and(|(f, x, y)| f == name && ((x, y) == (a, b) || (y, x) == (a, b)));
-            (!duplicate).then_some(ConjunctionConflict::Exact(name, a, b))
+            return (!duplicate).then_some(ConjunctionConflict::Exact(name, a, b));
         }
-        (Present, Exact(_)) => {
-            *prior = next;
-            None
-        }
-        _ => None,
+        (Present, Exact(_)) => known.value = Some(next),
+        _ => {}
     }
+    let limit = limit?;
+    let other = known.narrow(limit)?;
+    Some(ConjunctionConflict::Limits(name, other, limit))
 }
 
 fn disjoint_inequalities<'a>(
@@ -14928,6 +15201,472 @@ fn regex_path_escape(pattern: &str) -> Option<char> {
         i += 1;
     }
     None
+}
+
+/// Whether the pattern looks for a JSON key, as in `"path":"C:\\\\Temp`. The text behind it is escaped.
+fn finds_json_key(pattern: &str) -> bool {
+    let pattern = pattern.replace("(?:", "(");
+    pattern.match_indices(['"', '\'']).any(|(at, _)| {
+        let (before, mut after) = (&pattern[..at], &pattern[at + 1..]);
+        // `["']` is a quote as well.
+        if before.rfind('[') > before.rfind(']') {
+            after = after.split_once(']').map_or("", |(_, after)| after);
+        }
+        let quoted = before.trim_end_matches(['[', '\\']);
+        let start = quoted.trim_end_matches(|c: char| c.is_alphanumeric() || "_.-@$".contains(c));
+        let word = start.len() < quoted.len() && start.ends_with(['"', '\'', ']']);
+        after
+            .trim_start_matches(|c: char| c.is_ascii_digit() || r" \s*+?()[{},".contains(c))
+            .starts_with(':')
+            || word && [r"\W", "[^", "."].iter().any(|gap| after.starts_with(gap))
+    })
+}
+
+/// The pattern without the spare escapes, if it escapes the separators of a Windows path, the dot of a
+/// file name or `\s+` twice, as text copied from JSON does: `HKLM\\\\`, `C:\\\\Temp` or `cmd\\.exe`. Only
+/// a network path has two backslashes in a row, at its start: `\\\\server\\share`. The repair is empty
+/// if one of the backslashes has a second likely reading.
+fn doubled_path_escape(pattern: &str) -> Option<String> {
+    let mut single = half_path_escape(pattern)?;
+    // Some patterns are escaped more than twice.
+    while let Some(shorter) = half_path_escape(&single) {
+        single = shorter;
+    }
+    let mut escaped = false;
+    let ends_literal = single.chars().any(|c| {
+        let ends = c == '/' && !escaped;
+        escaped = c == '\\' && !escaped;
+        ends
+    });
+    if ends_literal || regex_syntax(&single).is_err() || regex_path_escape(&single).is_some() {
+        single.clear();
+    }
+    Some(single)
+}
+
+/// What escaped backslashes (`\\`) in a regex stand for, as far as the pattern tells.
+#[derive(Clone, Copy, PartialEq)]
+enum Slashes {
+    /// One separator, as in `Temp\\tool`.
+    Once,
+    /// One separator that is escaped twice, as in `Temp\\\\tool`.
+    Twice,
+    /// The start of a network path, or one separator in a pattern where nothing is written once.
+    Network,
+    /// The escape of the next character, written twice, as in `tool\\.exe`.
+    Escape,
+    /// An escape in a pattern where nothing is written once, as in `=\\$value`. In others, `Temp\\w+`
+    /// can lack a third backslash.
+    Sign,
+    /// Two readings are usual: `\\bin` can be a folder, and `\b` before `in`.
+    Open,
+}
+
+/// Whether this pattern finds one text only. `\s` finds several, and `\u0007` is a character.
+fn fixed_text(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        let other = |c: char| c.is_ascii_alphanumeric() && c != 'u';
+        if ".+*?()[]{}^$|".contains(c) || c == '\\' && chars.next().is_none_or(other) {
+            return false;
+        }
+    }
+    true
+}
+
+/// One step of that repair.
+fn half_path_escape(pattern: &str) -> Option<String> {
+    fn name_char(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+    fn group(text: &str) -> &str {
+        ["(?:", "("]
+            .iter()
+            .find_map(|open| text.strip_prefix(open))
+            .unwrap_or(text)
+    }
+    /// The text behind a file ending such as `exe` or `(exe|dll)`.
+    fn file_ending(text: &str) -> Option<&str> {
+        let text = group(text);
+        let end = text.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+        let ending = &text[..text.len() - end.len()];
+        crate::value_shapes::FILE_SUFFIXES
+            .iter()
+            .any(|suffix| ending.eq_ignore_ascii_case(suffix))
+            .then_some(end)
+    }
+    /// Whether the text goes on with a file name, for which the pattern needs the separator.
+    fn file_name(before: &str, after: &str) -> bool {
+        let closed = after.trim_start_matches(')');
+        let name = match closed.strip_prefix('?') {
+            Some(name) => {
+                // Elsewhere, a match can start behind the path that the optional group leaves out.
+                if !["^(.*", "^(?:.*", "^(.+", "^(?:.+"].contains(&before) {
+                    return false;
+                }
+                name
+            }
+            None if before.ends_with(r"\\|") => return false,
+            None => closed,
+        };
+        let name = group(name);
+        let dot = name.trim_start_matches(|c: char| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '|')
+        });
+        let ending = group(dot.strip_prefix(')').unwrap_or(dot));
+        dot.len() < name.len()
+            && [r"\\.", r"\."].iter().any(|dot| {
+                // A host such as `srv.sh` goes on with a share.
+                ending
+                    .strip_prefix(dot)
+                    .and_then(file_ending)
+                    .is_some_and(|end| !end.starts_with(r"\\"))
+            })
+    }
+    /// `\\d+` stands for `\d+`, and `\\data` or `\\S-1-5-21` for a separator and a name.
+    fn letter_escape(after: &str) -> bool {
+        after.starts_with(|c| "bdswBDSWrntzZ".contains(c))
+            && !after[1..].starts_with(name_char)
+            && !after.starts_with("S-")
+    }
+    /// Whether a folder starts here, as in `bin\\data`: a name and one more separator.
+    fn folder(after: &str) -> bool {
+        let next = after.trim_start_matches(|c| name_char(c) || c == '-');
+        next.strip_prefix(r"\\").is_some_and(|name| {
+            name.starts_with(|c| name_char(c) && c != 's') && !letter_escape(name)
+        })
+    }
+    /// `\\x64` stands for `\x64` or for a separator and a folder of that name.
+    fn code(after: &str) -> bool {
+        [("x", 2), ("u", 4)].iter().any(|(letter, length)| {
+            after
+                .strip_prefix(letter)
+                .and_then(|digits| digits.get(..*length))
+                .is_some_and(|digits| digits.bytes().all(|c| c.is_ascii_hexdigit()))
+        })
+    }
+    fn class_length(text: &str) -> usize {
+        let bytes = text.as_bytes();
+        let first = if text.starts_with("[^") { 2 } else { 1 };
+        let mut i = first;
+        while i < bytes.len() && (bytes[i] != b']' || i == first) {
+            i += if bytes[i] == b'\\' { 2 } else { 1 };
+        }
+        (i + 1).min(bytes.len())
+    }
+    /// Where a parenthesis behind `\\` belongs to a group, as in `\\(a|b)` and `(a\\)?`. In `\\(a\\)`,
+    /// both can be escapes.
+    fn grouping_signs(pattern: &str) -> Vec<usize> {
+        let (mut found, mut open, mut at) = (Vec::new(), Vec::new(), 0);
+        while let Some(c) = pattern[at..].chars().next() {
+            let behind = pattern[..at].ends_with('\\');
+            at += match c {
+                '\\' if !pattern[at..].starts_with(r"\\") => {
+                    1 + pattern[at + 1..].chars().next().map_or(0, char::len_utf8)
+                }
+                '\\' => 2,
+                '[' => class_length(&pattern[at..]),
+                _ => {
+                    match c {
+                        '(' => open.push((at, behind)),
+                        ')' => match open.pop() {
+                            Some((start, true)) if !behind => found.push(start),
+                            Some((_, false)) if behind => found.push(at),
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                    c.len_utf8()
+                }
+            };
+        }
+        found
+    }
+    /// Whether a class finds the end of a name, as `[\w.-]` and `[^\\\\]` do. A network path can follow
+    /// `["'\s]` or `[^\\]`.
+    fn name_class(class: &str) -> bool {
+        if class.starts_with("[^") {
+            return class.contains(r"\\\\");
+        }
+        let chars = class.trim_matches(['[', ']']).replace('\\', "");
+        ![r"\s", r"\S", r"\W", r"\D", r"\\]"]
+            .iter()
+            .any(|other| class.contains(other))
+            && chars
+                .chars()
+                .all(|c| name_char(c) || "-.%~$(){}".contains(c))
+    }
+    /// The length of a repeat such as `{2,8}`. The brace of a GUID is a character.
+    fn repeat_length(text: &str) -> Option<usize> {
+        let digits = text.strip_prefix('{')?;
+        let end = digits.trim_start_matches(|c: char| c.is_ascii_digit() || c == ',');
+        end.starts_with('}').then_some(text.len() - end.len() + 1)
+    }
+    /// The length of `(`, `(?:`, `(?<name>`, `(?<=` or `(?i)`.
+    fn opening_length(text: &str) -> usize {
+        let kind = text.strip_prefix("(?");
+        let end = kind.and_then(|kind| kind.find([')', ':', '=', '!', '>']));
+        end.map_or(1, |end| end + 3)
+    }
+    const X86: &str = r"(x86\\)";
+    /// `\w`, `\d` and the signs that a name often ends with.
+    const NAME_ESCAPES: &str = "wd)}$-";
+    const NETWORK_START: [&str; 15] = [
+        "^", "(", "|", "\"", "'", "=", ":", ",", ">", " ", r"\s", r"\s+", r"\s*", r"\b", "(?i)",
+    ];
+
+    // Generation writes a whole value between these anchors. Its backslashes are data.
+    let value = pattern.strip_prefix(r"\A");
+    let value = value.and_then(|value| value.strip_suffix(r"\z"));
+    if value.is_some_and(fixed_text) || pattern.contains(r"\Q") {
+        return None;
+    }
+    let grouping = grouping_signs(pattern);
+    // `shorter` has the parts to write in another way if the separators stand there twice.
+    let (mut parts, mut shorter) = (Vec::<String>::new(), Vec::new());
+    let mut seen = Vec::new();
+    // Whether the pattern escapes something twice for sure, and something once.
+    let (mut doubled, mut single) = (false, false);
+    // Whether a network path has to start at a certain place, as in `^\\\\srv`.
+    let mut bound = false;
+    let (mut rest, mut last, mut behind_escape) = (pattern, None, false);
+    // Whether the pattern before this place finds the end of a name, as in `Volume\d+` or `(a|b)`,
+    // or a folder: `\\[^\\]+`.
+    let (mut behind_name, mut behind_folder) = (false, false);
+    // For each open group, whether it is a lookaround.
+    let mut groups = Vec::new();
+    while let Some(c) = rest.chars().next() {
+        let after = rest.trim_start_matches(r"\\");
+        let pairs = (rest.len() - after.len()) / 2;
+        if pairs == 0 && c == '[' {
+            let (class, next) = rest.split_at(class_length(rest));
+            let (mut inside, mut written) = (class, String::new());
+            while let Some(at) = inside.find('\\') {
+                let after = inside[at..].trim_start_matches(r"\\");
+                let pairs = (inside.len() - at - after.len()) / 2;
+                written.push_str(&inside[..at]);
+                // A class can name the backslash twice.
+                written.push_str(&r"\\"[..2 * pairs.min(1)]);
+                let letter = after.starts_with(|c| "dswDSW".contains(c));
+                seen.extend(match pairs {
+                    0 => None,
+                    1 if after.starts_with([']', '\\']) => Some(Slashes::Once),
+                    1 if letter => Some(Slashes::Sign),
+                    1 => Some(Slashes::Open),
+                    _ => letter.then_some(Slashes::Open),
+                });
+                let escape = match after.strip_prefix('\\') {
+                    Some(next) => {
+                        single |= !next.starts_with('/');
+                        1 + next.chars().next().map_or(0, char::len_utf8)
+                    }
+                    None => 0,
+                };
+                written.push_str(&after[..escape]);
+                inside = &after[escape..];
+            }
+            shorter.push((parts.len(), written + inside));
+            let mut before = parts.iter().rev().skip_while(|part| part.starts_with('('));
+            behind_folder = class.starts_with("[^")
+                && class.contains(r"\\")
+                && before.next().is_some_and(|part| part.ends_with(r"\\"));
+            parts.push(class.into());
+            behind_name = name_class(class);
+            (rest, last, behind_escape) = (next, None, false);
+            continue;
+        }
+        if pairs == 0 && c == '(' {
+            let (open, next) = rest.split_at(opening_length(rest));
+            // `(?i)` finds no text.
+            if !open.ends_with(')') {
+                groups.push(["(?=", "(?!", "(?<=", "(?<!"].contains(&open));
+                behind_name = false;
+            }
+            parts.push(open.into());
+            (rest, last, behind_escape) = (next, None, false);
+            continue;
+        }
+        if pairs == 0 {
+            let escape = if c == '\\' { 1 } else { 0 };
+            let length = repeat_length(rest).unwrap_or_else(|| {
+                escape + rest[escape..].chars().next().map_or(0, char::len_utf8)
+            });
+            let (text, next) = rest.split_at(length);
+            let lookaround = c == ')' && groups.pop() == Some(true);
+            // These belong to what stands before them.
+            let closes = "+*?){".contains(c);
+            behind_folder &= closes && !lookaround;
+            behind_name = match c {
+                _ if closes => behind_name && !lookaround,
+                '\\' => NAME_ESCAPES.contains(&text[1..]),
+                _ => name_char(c) || "%~}-".contains(c),
+            };
+            // A slash needs its own escape in a literal.
+            single |= escape == 1 && text != r"\/";
+            last = (escape == 0).then_some(c);
+            parts.push(text.into());
+            (rest, behind_escape) = (next, false);
+            continue;
+        }
+        let before = &pattern[..pattern.len() - rest.len()];
+        let named = last.is_some_and(name_char);
+        let drive = last == Some(':') && {
+            // `(C|D):` holds drives, and PowerShell has `HKLM:`.
+            let name = before.trim_end_matches([')', ':']).to_ascii_lowercase();
+            let chars: Vec<_> = name.chars().chain([':']).collect();
+            is_drive_prefix(&chars, chars.len()) || name.ends_with("hklm") || name.ends_with("hkcu")
+        };
+        rest = after;
+        if pairs == 1
+            && let Some((name, after)) = after.split_at_checked(X86.len())
+            && name.eq_ignore_ascii_case(X86)
+        {
+            doubled |= last == Some(' ');
+            parts.push(r"\(x86\)".into());
+            (rest, last, behind_escape) = (after, Some('6'), false);
+            behind_name = true;
+            continue;
+        }
+        let file = after.strip_prefix('.').and_then(file_ending).is_some();
+        let repeated = |text: &str| text.starts_with(['+', '*', '{']);
+        let slashes = if pairs > 1 {
+            // Before an escape that is written twice, a separator can be written once: `Temp\\\\d+`.
+            let dot = after.starts_with('.') && !after[1..].starts_with(['*', '+']);
+            let sign = after.starts_with('$') && after[1..].starts_with(name_char);
+            let start =
+                before.is_empty() || NETWORK_START.iter().any(|text| before.ends_with(text));
+            let root = [r"device\\", r"registry\\"]
+                .iter()
+                .any(|root| after.to_ascii_lowercase().starts_with(root));
+            if after.starts_with(['?', '*']) || repeat_length(after).is_some() {
+                Slashes::Open
+            } else if pairs == 2 && (dot || sign || letter_escape(after)) {
+                doubled |= behind_name || drive;
+                Slashes::Open
+            } else if pairs != 3 && (root || file_name(before, after))
+                || behind_name
+                || drive
+                || pairs > 3
+            {
+                Slashes::Twice
+            } else if pairs == 2 && start {
+                // Without a text in front, the pattern `\\srv` finds `\\\\srv` as well.
+                bound |= !before.is_empty() && before != "(?i)" && !after.starts_with(')');
+                Slashes::Network
+            } else {
+                // `\\[^\\]+\\\\` can go on with a folder, or with a network path behind a space.
+                doubled |= behind_folder;
+                Slashes::Open
+            }
+        } else if file {
+            // `\\.exe` alone can look for a file without a name.
+            let stem = before.trim_end_matches("(?:").trim_end_matches('(');
+            doubled |= stem.ends_with(|c: char| c.is_alphanumeric() || "_)]}+*?".contains(c));
+            Slashes::Escape
+        } else if letter_escape(after) && "dswDSW".contains(&after[..1]) && repeated(&after[1..]) {
+            doubled = true;
+            // No folder ends in `S-1-5-21-` or in `HarddiskVolume`.
+            let volume = after.starts_with('d') && before.to_ascii_lowercase().ends_with("volume");
+            if after.starts_with('s') || before.ends_with('-') || volume {
+                Slashes::Escape
+            } else if drive || behind_name && after.starts_with(['w', 'S']) {
+                Slashes::Open
+            } else {
+                Slashes::Sign
+            }
+        } else if drive {
+            Slashes::Once
+        } else if letter_escape(after) {
+            let ending = after[1..].trim_start_matches('\\').strip_prefix('.');
+            let rare = after.starts_with(['n', 'r', 't', 'z', 'B', 'D', 'Z']);
+            if rare || !named && ending.and_then(file_ending).is_some() {
+                Slashes::Open
+            } else {
+                Slashes::Escape
+            }
+        } else {
+            let certain = match after.chars().next() {
+                None | Some('\\') => !after.starts_with(r"\/"),
+                Some('(' | ')') => grouping.contains(&(pattern.len() - after.len())),
+                Some('[') => {
+                    // `\\[1\\]` looks for the text `[1]`.
+                    let class = &after[..class_length(after)];
+                    class.starts_with("[^") || !class.ends_with(r"\\]")
+                }
+                Some('.') => after[1..].starts_with(['*', '+']),
+                Some('b') => named,
+                Some('0'..='9') => named || folder(after),
+                // `Session\sManager` and `cmd\.exe\srun\.bat` have a space between the words.
+                Some('s') => {
+                    let ending = before
+                        .rsplit_once('.')
+                        .and_then(|(_, end)| file_ending(end));
+                    (file_name(before, after) || folder(after))
+                        && !after[1..].starts_with(|c: char| c.is_ascii_uppercase())
+                        && !ending.is_some_and(|end| end.trim_matches([')', '?']).is_empty())
+                }
+                Some(c) => name_char(c) && !code(after) && !behind_escape,
+            };
+            // Which signs need an escape. Others, as in `\\~`, stand behind a separator. So can these:
+            // a path ends in `Temp\\"` and in `Temp\\$`.
+            let closed = before.ends_with(|c| name_char(c) || ")]}+*?".contains(c));
+            let next = after.chars().nth(1);
+            let sign = match after.chars().next() {
+                Some('.') => true,
+                Some('"' | '\'') => !closed,
+                Some('$') => !named && !matches!(next, None | Some(')' | '|')),
+                Some('^' | '-' | '(' | ')' | '[' | ']' | '}') => !named,
+                // In `\\bData`, the capital letter tells that a word starts there.
+                Some('b' | 's') => next.is_some_and(char::is_uppercase),
+                _ => false,
+            };
+            match (certain, sign) {
+                (true, _) => Slashes::Once,
+                (false, true) => Slashes::Sign,
+                (false, false) => Slashes::Open,
+            }
+        };
+        let count = match slashes {
+            Slashes::Escape => 1,
+            // `\\\\\\w+` stands for a separator and `\w+`.
+            Slashes::Twice if pairs % 2 == 1 && after.starts_with(name_char) => {
+                pairs + usize::from(!letter_escape(after))
+            }
+            Slashes::Twice => pairs,
+            _ => 2 * pairs,
+        };
+        seen.push(slashes);
+        parts.push(r"\".repeat(count));
+        (last, behind_escape) = (None, slashes == Slashes::Escape);
+        (behind_name, behind_folder) = (false, false);
+        if behind_escape {
+            // The escaped character is no name for the next separator to follow.
+            let (escaped, next) = rest.split_at(rest.chars().next().map_or(0, char::len_utf8));
+            parts.push(escaped.into());
+            behind_name = NAME_ESCAPES.contains(escaped);
+            rest = next;
+        }
+    }
+    let has = |slashes| seen.contains(&slashes);
+    let (once, twice) = (has(Slashes::Once), has(Slashes::Twice));
+    if !doubled && !twice {
+        return None;
+    }
+    if has(Slashes::Open) || has(Slashes::Network) && !once && (!twice || bound) {
+        return Some(String::new());
+    }
+    if !single && !once {
+        return Some(pattern.replace(r"\\", r"\"));
+    }
+    if has(Slashes::Sign) || has(Slashes::Network) && twice {
+        return Some(String::new());
+    }
+    if twice {
+        for (part, text) in shorter {
+            parts[part] = text;
+        }
+    }
+    Some(parts.concat())
 }
 
 fn leading_fixed_time(pipeline: &Pipeline) -> bool {
@@ -15220,7 +15959,10 @@ fn regex_analysis_with_case(
         }
         fn escape(&mut self, in_class: bool) -> std::result::Result<Escape, (bool, String)> {
             let Some(c) = self.xs.get(self.at).copied() else {
-                return self.err(false, "Trailing regex escape.");
+                return self.err(
+                    false,
+                    r#"Trailing regex escape. For one backslash, write four in the quotes: "\\\\"."#,
+                );
             };
             self.at += 1;
             if "dDsSwWhHvV".contains(c) {

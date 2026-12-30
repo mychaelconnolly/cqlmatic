@@ -139,6 +139,35 @@ fn borrowed_calculation_operators_explain_supported_forms() {
         None,
         &["math:floor()"],
     );
+    // The steps of the message can take the place of the assignment, so they write its field.
+    for power in ["size ^ ratio", "size ** ratio", "size^ratio", "size**ratio"] {
+        let query = |steps: &str| {
+            format!(r#"createEvents(["x"]) | size := 2 | ratio := 3 | {steps} | select([raised])"#)
+        };
+        let result = check(&query(&format!("raised := {power}")));
+        let mut messages = result.diagnostics.iter().map(|d| d.message.as_str());
+        let steps = messages.find_map(|text| text.split_once(" write ")?.1.split_once(". "));
+        ready(&query(steps.unwrap().0));
+        let part = check(&format!("raised := 1 + {power}"));
+        let message = &part.diagnostics[0].message;
+        assert!(message.contains("| power_result := math:exp("), "{message}");
+    }
+    // So do the steps for a base that needs one of its own.
+    for (power, field) in [
+        ("(size + 1) ^ 2", "raised"),
+        ("(size + 1)**2", "raised"),
+        ("1 + (size + 1) ^ 2", "power_result"),
+    ] {
+        let result = check(&format!("raised := {power}"));
+        let message = &result.diagnostics[0].message;
+        let steps = message.split_once(" Write ").unwrap().1;
+        assert_eq!(
+            steps,
+            format!("power_base := (size + 1) | {field} := math:pow(power_base, exponent=2)."),
+            "{message}"
+        );
+        ready(&format!("size := 2 | {}", steps.trim_end_matches('.')));
+    }
     ready(r#"raised := getField("size**ratio")"#);
     ready(r#""size^ratio" := 2 | raised := size^ratio"#);
     ready("raised := size*ratio");

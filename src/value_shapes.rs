@@ -38,7 +38,7 @@ pub const VALUE_SHAPES: [&str; 21] = [
 const EPOCH_SECONDS: std::ops::RangeInclusive<u64> = 1_000_000_000..=4_102_444_799;
 const EPOCH_MILLISECONDS: std::ops::RangeInclusive<u64> = 1_000_000_000_000..=4_102_444_799_999;
 /// Final labels that make a dotted name read as a file rather than a host.
-const FILE_SUFFIXES: [&str; 21] = [
+pub(crate) const FILE_SUFFIXES: [&str; 21] = [
     "exe", "dll", "sys", "bat", "cmd", "ps1", "sh", "py", "js", "json", "xml", "yaml", "yml",
     "log", "txt", "csv", "zip", "msi", "dmg", "bin", "so",
 ];

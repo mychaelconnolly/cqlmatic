@@ -1387,19 +1387,23 @@ enum SourceTest {
     Unknown,
 }
 
+/// The one value of a tag that all events of a source have, because its selectors name it.
+fn tag_identity<'a>(source: &'a environment::LegacySource, field: &str) -> Option<&'a String> {
+    let selectors = source.selectors.as_ref()?;
+    let value = match field {
+        "#repo" => &selectors.repo,
+        "#type" => &selectors.type_,
+        "#event_simpleName" => &selectors.event_family,
+        _ => return None,
+    };
+    value.as_ref().filter(|value| !value.trim().is_empty())
+}
+
 fn tag_values<'a>(
     source: &'a environment::LegacySource,
     field: &'a str,
 ) -> (impl Iterator<Item = &'a String>, bool) {
-    let identity = source
-        .selectors
-        .as_ref()
-        .and_then(|selectors| match field {
-            "#repo" => selectors.repo.as_ref(),
-            "#type" => selectors.type_.as_ref(),
-            _ => None,
-        })
-        .filter(|value| !value.trim().is_empty());
+    let identity = tag_identity(source, field).filter(|_| matches!(field, "#repo" | "#type"));
     let relationship = source.relationship.as_ref().filter(|_| identity.is_none());
     let datasets = relationship
         .filter(|_| field == "#event.dataset")
@@ -1419,6 +1423,74 @@ fn tag_values<'a>(
             .chain(kinds.flat_map(|k| &k.values)),
         complete,
     )
+}
+
+/// The same with the one event of a source that is limited to it.
+fn known_tags<'a>(
+    source: &'a environment::LegacySource,
+    field: &'a str,
+) -> (impl Iterator<Item = &'a String>, bool) {
+    let identity = tag_identity(source, field);
+    let (listed, complete) = tag_values(source, field);
+    let listed = listed.filter(move |_| identity.is_none());
+    let complete = complete || identity.is_some();
+    (identity.into_iter().chain(listed), complete)
+}
+
+/// Whether a saved search is newer than what a map measured for its source.
+fn follows_map(
+    pack: &Pack,
+    source: &environment::LegacySource,
+    observation: &QueryObservation,
+) -> bool {
+    let dates = Vec::from_iter(environment::source_measurement(pack, source));
+    let ids = source.provenance_ids.iter().cloned().collect();
+    measurement_precedes_observation(pack, &ids, &[], &dates, None, observation)
+}
+
+/// The ID that saved searches have for a source of a map.
+fn saved_source_id(source: &environment::LegacySource) -> Option<String> {
+    let selectors = source.selectors.as_ref()?;
+    Some(crate::discovery::source_id(&Scope {
+        repo: selectors.repo.clone(),
+        type_: selectors.type_.clone(),
+        event: None,
+    }))
+}
+
+/// Adds the events that newer saved searches found to the lists that a map has for its sources.
+/// Returns these sources as they were, because the map saw no field in such an event.
+fn list_found_events(
+    map: &mut DecodedPack<'_>,
+    evidence: GroundingEvidence<'_>,
+) -> HashMap<String, environment::LegacySource> {
+    let mut found = HashMap::<&str, Vec<(&String, &QueryObservation)>>::new();
+    let saved = evidence.query_observations.iter();
+    for saved in saved.chain(evidence.captured_observations) {
+        if let Some(event) = &saved.event_family {
+            let events = found.entry(&saved.source_id).or_default();
+            events.push((event, saved));
+        }
+    }
+    let mut unchanged = HashMap::new();
+    for source in map.sources.iter_mut().filter(|_| !found.is_empty()) {
+        let Some(events) = saved_source_id(source).and_then(|id| found.get(id.as_str())) else {
+            continue;
+        };
+        let before = source.clone();
+        let lists = source.relationship.iter_mut();
+        let mut lists = lists.flat_map(|relationship| &mut relationship.record_kinds);
+        let Some(list) = lists.find(|kind| kind.field == "#event_simpleName") else {
+            continue;
+        };
+        for (event, saved) in events {
+            if !list.values.contains(event) && follows_map(map.pack, &before, saved) {
+                list.values.push(event.to_string());
+                unchanged.insert(before.id.clone(), before.clone());
+            }
+        }
+    }
+    unchanged
 }
 
 /// The advice for a filter on texts that are not among all the values the map lists for a field.
@@ -1525,20 +1597,28 @@ impl SourceTest {
                 {
                     return Match::Yes;
                 }
-                let (mut known, complete) = tag_values(source, field);
-                let identity = matches!(field.as_str(), "#repo" | "#type")
-                    && source
-                        .selectors
-                        .as_ref()
-                        .is_some_and(|s| selector(s, field == "#repo").is_some());
-                if values.is_empty() || *negative && !identity {
-                    return Match::Unknown;
-                }
-                let found = known.any(|value| {
+                let (mut known, complete) = known_tags(source, field);
+                let matches = |value: &String| {
                     values
                         .iter()
                         .any(|pattern| filter_text_matches(pattern, value, *ignore_case))
-                });
+                };
+                let open = || values.iter().any(|v| v.contains(['?', '\\']));
+                if values.is_empty() {
+                    return Match::Unknown;
+                }
+                if *negative && tag_identity(source, field).is_none() {
+                    // A complete list confirms an exclusion if it has another value. If it has
+                    // none, no event has the tag, and all of them pass.
+                    let mut known = known.peekable();
+                    let none = known.peek().is_none();
+                    return if complete && (none || !open() && known.any(|value| !matches(value))) {
+                        Match::Yes
+                    } else {
+                        Match::Unknown
+                    };
+                }
+                let found = known.any(matches);
                 // A presence test also reads the field. Its observation can prove presence
                 // without a list of the values, but a complete empty list rules it out.
                 if !complete
@@ -1547,7 +1627,7 @@ impl SourceTest {
                     && values.iter().any(|v| v == "*")
                 {
                     Match::Yes
-                } else if !found && (!complete || values.iter().any(|v| v.contains(['?', '\\']))) {
+                } else if !found && (!complete || open()) {
                     Match::Unknown
                 } else if found != *negative {
                     Match::Yes
@@ -1689,11 +1769,21 @@ impl SourceTest {
     /// Whether the repository and the type of a source pass, whatever its other tags are. No source
     /// has `view`, the name of a view, for its repository.
     fn matches_names(&self, source: &environment::LegacySource, view: Option<&str>) -> Match {
-        let parts_match = |part: &Rc<Self>| part.matches_names(source, view);
+        self.matches_where(source, view, &|tag| matches!(tag, "#repo" | "#type"))
+    }
+
+    /// Whether the tags that `decides` names pass, whatever the other tags of a source are.
+    fn matches_where(
+        &self,
+        source: &environment::LegacySource,
+        view: Option<&str>,
+        decides: &dyn Fn(&str) -> bool,
+    ) -> Match {
+        let parts_match = |part: &Rc<Self>| part.matches_where(source, view, decides);
         match self {
             Self::All(parts) => parts.iter().map(parts_match).min().unwrap_or(Match::Yes),
             Self::Any(parts) => parts.iter().map(parts_match).max().unwrap_or(Match::No),
-            Self::Tag { field, .. } if !matches!(field.as_str(), "#repo" | "#type") => Match::Yes,
+            Self::Tag { field, .. } if !decides(field) => Match::Yes,
             Self::Tag {
                 field,
                 values,
@@ -1722,6 +1812,93 @@ impl SourceTest {
             }
             Self::Unknown => false,
         }
+    }
+
+    /// Calls this for every comparison, with the tag that it tests and the values that it names.
+    fn each_tag<'a>(&'a self, call: &mut impl FnMut(&'a str, &'a [String])) {
+        match self {
+            Self::Tag { field, values, .. } => call(field, values),
+            Self::All(parts) | Self::Any(parts) => {
+                parts.iter().for_each(|part| part.each_tag(call))
+            }
+            Self::Unknown => {}
+        }
+    }
+
+    /// Whether an event can pass if this tag has this value, whatever its other tags are. Without
+    /// a value, the tag has one that these filters do not name.
+    fn passes(&self, tag: &str, value: Option<&str>) -> bool {
+        match self {
+            Self::All(parts) => parts.iter().all(|part| part.passes(tag, value)),
+            Self::Any(parts) => parts.iter().any(|part| part.passes(tag, value)),
+            Self::Tag {
+                field,
+                values,
+                negative,
+                ignore_case,
+            } if field == tag && !values.is_empty() => {
+                let open = |text: &String| text.contains(['?', '\\']);
+                let found = |text: &String| match value {
+                    Some(value) => filter_text_matches(text, value, *ignore_case),
+                    None => !negative && (*ignore_case || text.contains('*')),
+                };
+                values.iter().any(found) != *negative || !negative && values.iter().any(open)
+            }
+            _ => true,
+        }
+    }
+
+    /// Whether no event can pass, whatever values the map lists.
+    fn passes_nothing(&self) -> bool {
+        let mut tags = BTreeMap::<_, BTreeSet<_>>::new();
+        self.each_tag(&mut |tag, values| {
+            let named = values.iter().map(|value| Some(value.as_str()));
+            tags.entry(tag).or_default().extend(named.chain([None]));
+        });
+        let mut tags = tags.iter();
+        tags.any(|(tag, values)| values.iter().all(|value| !self.passes(tag, *value)))
+    }
+
+    /// Whether none of the values that the map lists for this tag passes, and the list is complete.
+    fn leaves_out_listed(&self, source: &environment::LegacySource, tag: &str) -> bool {
+        let (known, complete) = known_tags(source, tag);
+        let mut known = known.peekable();
+        complete && known.peek().is_some() && !known.any(|value| self.passes(tag, Some(value)))
+    }
+
+    /// These filters without the other tags. The map decides whether a comparison of another tag
+    /// can pass. `All` of nothing always does, and `Any` of nothing never does.
+    fn only_tag(self: &Rc<Self>, source: &environment::LegacySource, tag: &str) -> Rc<Self> {
+        let only = |parts: &[Rc<Self>]| {
+            let parts = parts.iter();
+            parts.map(|part| part.only_tag(source, tag)).collect()
+        };
+        Rc::new(match &**self {
+            Self::All(parts) => Self::All(only(parts)),
+            Self::Any(parts) => Self::Any(only(parts)),
+            Self::Tag { field, .. } if field == tag => return self.clone(),
+            Self::Tag { field, .. }
+                if self.matches(source) == Match::No || self.leaves_out_listed(source, field) =>
+            {
+                Self::Any(Vec::new())
+            }
+            _ => Self::All(Vec::new()),
+        })
+    }
+
+    /// A tag for which these filters leave out every value that the map lists for a source, if
+    /// possible one for which its own filters do.
+    fn emptied_tag(self: &Rc<Self>, source: &environment::LegacySource) -> Option<&str> {
+        let mut tags = BTreeSet::new();
+        self.each_tag(&mut |tag, _| {
+            tags.insert(tag);
+        });
+        let emptied = tags
+            .iter()
+            .find(|tag| self.only_tag(source, tag).leaves_out_listed(source, tag))?;
+        let mut tags = tags.iter();
+        let alone = tags.find(|tag| self.leaves_out_listed(source, tag));
+        Some(alone.unwrap_or(emptied))
     }
 
     // One literal constraint suffices in a conjunction. Every alternative needs one.
@@ -1825,6 +2002,18 @@ impl SourceTest {
             }
             Self::All(parts) => parts.iter().any(|part| part.broader_than_exact()),
             _ => true,
+        }
+    }
+
+    /// Whether more than one exact repository and type can pass. Filters on other tags only
+    /// narrow the events of a source.
+    fn opens_sources(&self) -> bool {
+        match self {
+            Self::All(parts) => parts.iter().any(|part| part.opens_sources()),
+            _ => {
+                (self.tests_tag("#repo", false) || self.tests_tag("#type", false))
+                    && self.broader_than_exact()
+            }
         }
     }
 }
@@ -1997,6 +2186,8 @@ struct Requirement {
     field: String,
     written_name: Option<String>,
     case_literals: Vec<String>,
+    /// A comparison or `in()` tests the field here.
+    tested: bool,
     /// The compared texts of which an event must have one. None leaves the comparison open.
     sought: Option<Vec<SoughtValue>>,
     alternative_read: bool,
@@ -2026,6 +2217,17 @@ impl Requirement {
         self.selection.as_ref().is_some_and(|test| {
             self.scope.repo.is_none() && self.scope.type_.is_none() || test.broader_than_exact()
         })
+    }
+
+    /// Whether this read is in an alternative that no event can reach, whatever the map lists. The
+    /// search finds others.
+    fn is_unreachable(&self) -> bool {
+        let nothing = |test: &Option<Rc<SourceTest>>| {
+            let test = test.as_ref();
+            test.is_some_and(|test| test.passes_nothing())
+        };
+        let end = self.search.as_ref().and_then(|end| end.get());
+        nothing(&self.selection) && end.is_some_and(|end| !nothing(&end.selection))
     }
 
     fn named_type_alternatives(&self) -> Option<&Names> {
@@ -3165,6 +3367,7 @@ fn read_requirement(
             field: mapped.clone(),
             written_name: None,
             case_literals,
+            tested: false,
             sought: Some(Vec::new()),
             alternative_read: false,
             derived: if suffix.is_empty() {
@@ -3254,6 +3457,7 @@ fn read_requirement(
         field: field.into(),
         written_name: None,
         case_literals,
+        tested: false,
         sought: Some(Vec::new()),
         alternative_read: false,
         derived,
@@ -3311,6 +3515,7 @@ fn add_array(state: &Flow, array: &str, flat: bool, out: &mut GroundingScan<'_>)
         strict_sources: state.strict_sources.clone(),
         in_selector: state.in_selector.clone(),
         case_literals: Vec::new(),
+        tested: false,
         sought: Some(Vec::new()),
         alternative_read: false,
         derived,
@@ -3363,6 +3568,7 @@ fn unknown_requirement(
         field: field.into(),
         written_name: None,
         case_literals: Vec::new(),
+        tested: false,
         sought: Some(Vec::new()),
         alternative_read: false,
         derived: false,
@@ -3875,18 +4081,26 @@ fn correlation_inputs(
         let pending = match step {
             Step::Case(branches) => branches
                 .iter()
+                .filter(|branch| !crate::assess::rejects_all(branch))
                 .filter_map(|branch| correlation_inputs(branch, state.clone(), args, out))
                 .collect::<Vec<_>>(),
             Step::Match { field, arms } => arms
                 .iter()
-                .filter_map(|(pattern, branch)| {
+                .enumerate()
+                .filter(|(_, (_, branch))| !crate::assess::rejects_all(branch))
+                .filter_map(|(index, (pattern, branch))| {
+                    let dropping = arms[..index].iter();
+                    let dropping = dropping.filter(|(_, arm)| crate::assess::rejects_all(arm));
                     let incoming = scan_pipeline(
                         &Pipeline {
                             advisories: vec![],
                             step_ranges: vec![],
                             steps: vec![Step::Match {
                                 field: field.clone(),
-                                arms: vec![(pattern.clone(), Pipeline::default())],
+                                arms: dropping
+                                    .cloned()
+                                    .chain([(pattern.clone(), Pipeline::default())])
+                                    .collect(),
                             }],
                         },
                         state.clone(),
@@ -4409,6 +4623,7 @@ fn scan_call(
                                 false,
                                 Some(ArrayFieldUse::Filter),
                             );
+                            read.tested = filtering;
                             if filtering && !negated {
                                 read.sought = ignore_case
                                     .filter(|_| {
@@ -4820,6 +5035,7 @@ fn scan_filter_branch(
                 true,
                 Some(ArrayFieldUse::Filter),
             );
+            requirement.tested = true;
             if sought && (*parameterized || !matches!(value, Pattern::Text(_))) {
                 requirement.sought = None;
             }
@@ -4879,6 +5095,21 @@ fn record_presence(filter: &Filter, names: &mut BTreeSet<String>) {
     }
 }
 
+/// What the arms of a `case` or `match` pass on. An arm that drops every event says nothing about
+/// the events after the arms, unless all of them do.
+fn passing_arms(mut arms: Vec<(&Pipeline, Flow)>) -> Vec<Flow> {
+    let passes = |arm: &(&Pipeline, Flow)| !crate::assess::rejects_all(arm.0);
+    if arms.iter().any(passes) {
+        arms.retain(passes);
+    }
+    arms.into_iter().map(|(_, after)| after).collect()
+}
+/// What the later arms of a `match` never get if this arm drops every event: it takes each event
+/// that its pattern matches. An event that a `case` branch drops goes on to the next branch.
+fn dropped_events(field: &str, (pattern, arm): &(Pattern, Pipeline)) -> Option<Step> {
+    let taken = arm_filter(field, pattern).unwrap_or(Filter::Bool(true));
+    crate::assess::rejects_all(arm).then(|| Step::Filter(Filter::Not(Box::new(taken))))
+}
 fn merge_branches(incoming: &Flow, branches: Vec<Flow>, ignore_event: bool) -> Flow {
     let mut merged = incoming.clone();
     if let Some(first) = branches.first() {
@@ -5337,16 +5568,22 @@ fn event_filters(
         let arm = |steps: &[Step]| event_filters(steps, query, literal_equalities).0;
         let arms: Vec<_> = match step.as_ref() {
             Step::Case(arms) => arms.iter().map(|x| arm(&x.steps)).collect(),
-            Step::Match { field, arms } => arms
-                .iter()
-                .map(|(pattern, x)| {
-                    let mut found = arm(&x.steps);
-                    if let Some(filter) = arm_filter(field, pattern) {
-                        collect_event_filter(&filter, query, literal_equalities, &mut found);
-                    }
-                    found
-                })
-                .collect(),
+            Step::Match { field, arms } => {
+                let mut dropped = Vec::new();
+                arms.iter()
+                    .map(|taken @ (pattern, x)| {
+                        let mut found = arm(&x.steps);
+                        let filter = arm_filter(field, pattern).map(Step::Filter);
+                        for step in filter.iter().chain(&dropped) {
+                            if let Step::Filter(filter) = step {
+                                collect_event_filter(filter, query, literal_equalities, &mut found);
+                            }
+                        }
+                        dropped.extend(dropped_events(field, taken));
+                        found
+                    })
+                    .collect()
+            }
             Step::Filter(filter) => {
                 collect_event_filter(filter, query, literal_equalities, &mut found);
                 Vec::new()
@@ -5713,10 +5950,10 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                 let start = out.requirements.len();
                 let results = branches
                     .iter()
-                    .map(|p| scan_pipeline(p, state.clone(), out))
+                    .map(|p| (p, scan_pipeline(p, state.clone(), out)))
                     .collect();
                 out.mark_alternative_reads(start, branches.len());
-                state = merge_branches(&state, results, out.ignore_event);
+                state = merge_branches(&state, passing_arms(results), out.ignore_event);
             }
             Step::Match { field, arms } => {
                 let tag = state.selects_tag(field) && !is_builtin_field(field);
@@ -5760,10 +5997,20 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                     });
                 }
                 let start = out.requirements.len();
+                let mut dropped = Vec::new();
                 let results = arms
                     .iter()
-                    .map(|(pattern, p)| {
+                    .map(|arm @ (pattern, p)| {
                         let mut branch = state.clone();
+                        for step in &dropped {
+                            if let Step::Filter(filter) = step {
+                                branch.restrict_sources(SourceTest::from_filter(
+                                    filter, &state, false,
+                                ));
+                            }
+                            constrain(&mut branch, std::slice::from_ref(step), out.ignore_event);
+                        }
+                        dropped.extend(dropped_events(field, arm));
                         if let Some(filter) = arm_filter(field, pattern) {
                             branch
                                 .restrict_sources(SourceTest::from_filter(&filter, &state, false));
@@ -5785,11 +6032,11 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                         if let Pattern::Predicate { call, negated } = pattern {
                             scan_call(call, &branch, out, *negated, true);
                         }
-                        scan_pipeline(p, branch, out)
+                        (p, scan_pipeline(p, branch, out))
                     })
                     .collect();
                 out.mark_alternative_reads(start, arms.len());
-                state = merge_branches(&state, results, out.ignore_event);
+                state = merge_branches(&state, passing_arms(results), out.ignore_event);
             }
             Step::Link { field, .. } => {
                 let mut linked = state.clone();
@@ -6710,6 +6957,20 @@ fn uses_record_kind(pipeline: &Pipeline, field: &str, scope: &Scope) -> bool {
     false
 }
 
+/// Whether this filter leaves out a list of events, as `!=` leaves out one.
+fn leaves_out_events(filter: &Filter) -> bool {
+    match filter {
+        Filter::And(filters) => filters.iter().any(leaves_out_events),
+        Filter::Not(filter) => matches!(&**filter, Filter::Call(call)
+        if crate::catalog::resolve(call).is_some_and(|resolved| {
+            let field = resolved.arguments.get("field");
+            resolved.function.name == "in"
+                && field.is_some_and(|value| fields_of(value) == ["#event_simpleName"])
+        })),
+        _ => false,
+    }
+}
+
 const FEW_KIND_SOURCES: usize = 3;
 
 fn record_kind_gaps(
@@ -6734,6 +6995,8 @@ fn record_kind_gaps(
             _ => None,
         };
         state.restrict_sources(test);
+        with_event.uncertain_source |=
+            matches!(step, Step::Filter(filter) if leaves_out_events(filter));
         match step {
             // `constrain` has read on through the plain filters behind the first one.
             _ if index > 0 && pure(step) && pure(&semantic_steps[index - 1]) => {}
@@ -6769,11 +7032,13 @@ fn record_kind_gaps(
                 && names_scope(source, &state.scope)
                 && state.selection.as_ref().is_none_or(|test| {
                     let matched = test.matches(source);
-                    if exact_scope {
-                        matched != Match::No
-                    } else {
-                        matched == Match::Yes
-                    }
+                    let left_out = context.require_observed && test.emptied_tag(source).is_some();
+                    !left_out
+                        && if exact_scope {
+                            matched != Match::No
+                        } else {
+                            matched == Match::Yes
+                        }
                 })
         })
     {
@@ -7277,6 +7542,28 @@ fn ground(
             d.decode_needed_fields(&filter);
         }
     }
+    let without_found_events = match (pack.and(decoded.first_mut()), evidence) {
+        (Some(map), Some(evidence)) => list_found_events(map, evidence),
+        _ => HashMap::new(),
+    };
+    // The rows of this very query passed its filters. If they are newer than the map, they overrule
+    // its lists.
+    let own_rows: Vec<_> = evidence
+        .into_iter()
+        .flat_map(|e| e.query_observations.iter().chain(e.captured_observations))
+        .filter(|saved| own_query.as_ref() == Some(&saved.query_sha256))
+        .filter(|saved| {
+            let mut maps = pack.and(decoded.first()).into_iter();
+            maps.all(|map| {
+                let mut sources = map.sources.iter();
+                sources.all(|source| {
+                    saved_source_id(source).as_ref() != Some(&saved.source_id)
+                        || follows_map(map.pack, source, saved)
+                })
+            })
+        })
+        .cloned()
+        .collect();
     let decoded_of = |p: &Pack| {
         decoded
             .iter()
@@ -7306,8 +7593,7 @@ fn ground(
     let mut records = BTreeMap::<&str, Vec<(String, &environment::LegacyField)>>::new();
     let mut field_keys = BTreeMap::new();
     let case_comparison = |r: &Requirement| {
-        r.in_selector.get().is_none()
-            && r.is_direct_deployment_input()
+        r.is_direct_deployment_input()
             && !r.uncertain_source
             && !r.field.starts_with(['#', '@'])
             && r.case_literals.iter().any(|literal| {
@@ -7315,8 +7601,7 @@ fn ground(
             })
     };
     let seeks_text = |r: &Requirement| {
-        r.in_selector.get().is_none()
-            && r.is_direct_deployment_input()
+        r.is_direct_deployment_input()
             && !r.uncertain_source
             && !r.field.starts_with(['#', '@'])
             && r.sought.as_ref().is_some_and(|wanted| {
@@ -7446,6 +7731,23 @@ fn ground(
             Some(selected)
         }
     };
+    // Those reads share this too: for each of these sources, a tag for which the filters leave out
+    // every value that the map lists.
+    let previous_tags = RefCell::new(None);
+    let left_out_tags =
+        |r: &Requirement, sources: &[&environment::LegacySource], test: &Option<Rc<SourceTest>>| {
+            let filters = (r.scope.clone(), r.selection.clone(), test.clone());
+            if let Some((known, tags)) = &*previous_tags.borrow()
+                && known == &filters
+            {
+                return Rc::clone(tags);
+            }
+            let tag = |source| filters.2.as_ref()?.emptied_tag(source);
+            let tags = sources.iter().map(|source| tag(source).map(str::to_owned));
+            let tags = Rc::new(Vec::from_iter(tags));
+            *previous_tags.borrow_mut() = Some((filters, Rc::clone(&tags)));
+            tags
+        };
     let null_on_left = |bare: &language::parser::BareComparison| {
         bare.field.eq_ignore_ascii_case("null") && !query[bare.span.start..].starts_with('"')
     };
@@ -7460,7 +7762,6 @@ fn ground(
                     && comparisons.iter().any(|&(scanned, index)| {
                         let r = &reads[index];
                         std::ptr::eq(scanned, *node)
-                            && r.in_selector.get().is_none()
                             && !r.uncertain_source
                             && (r.target.is_none() || r.target == primary_target)
                             && select(r).is_some_and(|selected| {
@@ -7764,6 +8065,21 @@ fn ground(
                 })
         })
     };
+    // Whether a search finds events that the map lists.
+    let listed = RefCell::new(HashMap::new());
+    let finds_listed = |end: &Rc<SearchSources>| {
+        *listed
+            .borrow_mut()
+            .entry(Rc::as_ptr(end))
+            .or_insert_with(|| {
+                pack_sources.iter().any(|source| {
+                    let finds = |test: &Rc<SourceTest>| {
+                        test.matches(source) != Match::No && test.emptied_tag(source).is_none()
+                    };
+                    overlaps(source, &end.scope) && end.selection.as_ref().is_none_or(finds)
+                })
+            })
+    };
     let mut selected_sources = BTreeMap::new();
     let kind_reads: Vec<_> = reads
         .iter()
@@ -7808,20 +8124,23 @@ fn ground(
             record_stage(&mut clause_fields, r.field.clone(), r.stage_range);
         }
     }
-    for r in distinct_reads(reads) {
+    for mut r in distinct_reads(reads) {
         if r.alternative_read && r.is_direct_deployment_input() && r.field != "@id" {
             alternative_fields.insert(r.field.clone());
         }
         if pack.is_some() {
             record_stage(&mut field_locations, r.field.clone(), r.stage_range);
-            written_at_every_read
-                .entry(r.field.clone())
-                .and_modify(|name| {
-                    if *name != r.written_name {
-                        *name = None;
-                    }
-                })
-                .or_insert(r.written_name.clone());
+            // After groupBy([url.host]), the query itself writes the field that a later step reads.
+            if !r.derived {
+                written_at_every_read
+                    .entry(r.field.clone())
+                    .and_modify(|name| {
+                        if *name != r.written_name {
+                            *name = None;
+                        }
+                    })
+                    .or_insert(r.written_name.clone());
+            }
             let selector = match r.field.as_str() {
                 "#repo" => r.scope.repo.as_ref().map(|repo| (true, repo)),
                 "#type" => r.scope.type_.as_ref().map(|type_| (false, type_)),
@@ -8031,6 +8350,43 @@ fn ground(
             && r.selection
                 .as_ref()
                 .is_some_and(|test| test.tests_tag(&r.field, false));
+        // Sources in which the map saw none of the events that pass. A newer saved search found one,
+        // or the filters leave out every value that the map lists for a tag.
+        let mut unseen = HashSet::new();
+        // That tag, if they do so in every source.
+        let mut emptied = None;
+        // Whether this is a test of a tag in such an alternative, and the search finds other events.
+        let mut fits = false;
+        if filtered && !lenient {
+            let shared = |tags: &[Option<String>]| {
+                let first = tags.first()?;
+                first
+                    .clone()
+                    .filter(|_| tags.iter().all(|tag| tag == first))
+            };
+            // If the search finds no event that the map lists, no alternative helps.
+            let end = r.search.as_ref().filter(|_| source_tag && r.tested);
+            let end = end.and_then(|end| end.get());
+            let found = end.is_some_and(finds_listed);
+            let test = end
+                .filter(|_| !found)
+                .map_or(&r.selection, |end| &end.selection);
+            let tags = left_out_tags(&r, &selected, test);
+            fits = found && tags.iter().all(Option::is_some);
+            if tags.iter().any(Option::is_some) && !fits && !r.is_unreachable() {
+                emptied = shared(&tags);
+                if emptied.is_none() {
+                    let mut tags = tags.iter();
+                    selected.retain(|source| {
+                        let left_out = tags.next().is_some_and(|tag| tag.is_some());
+                        if left_out {
+                            unseen.insert(source.id.as_str());
+                        }
+                        !left_out
+                    });
+                }
+            }
+        }
         if filtered {
             let unknown = || {
                 labels(
@@ -8061,7 +8417,7 @@ fn ground(
                 {
                     let (mut values, mut complete) = (BTreeSet::new(), true);
                     for source in &relevant {
-                        let (known, closed) = tag_values(source, &r.field);
+                        let (known, closed) = known_tags(source, &r.field);
                         values.extend(known.map(String::as_str));
                         complete &= closed;
                     }
@@ -8143,24 +8499,103 @@ fn ground(
                 }
             }
             if !lenient {
-                let missing = unknown();
-                let exact = r.scope.repo.is_some()
-                    && r.scope.type_.is_some()
-                    && matches!(selected.as_slice(), [s] if source_matches_scope_dimensions(s, &r.scope));
+                let missing = if emptied.is_some() {
+                    labels(selected.iter().copied())
+                } else if fits {
+                    Default::default()
+                } else {
+                    unknown()
+                };
+                // The query names the repository and type of the only selected source, as far as
+                // it has them, and no filter leaves open whether its named event passes.
+                let exact = matches!(selected.as_slice(), [source] if {
+                    let own = |tag: &str| tag_identity(source, tag).is_some();
+                    emptied.is_none()
+                        && source_matches_scope_dimensions(source, &r.scope)
+                        && (r.scope.repo.is_some() || !own("#repo"))
+                        && (r.scope.type_.is_some() || !own("#type"))
+                        && r.selection.as_ref().is_none_or(|test| {
+                            let decides = |tag: &str| matches!(tag, "#repo" | "#type") || own(tag);
+                            test.matches_where(source, None, &decides) == Match::Yes
+                        })
+                });
                 if selected.is_empty() || !exact && !missing.is_empty() {
-                    let reason = if selected.is_empty() {
-                        "No mapped source matches these filters.".into()
+                    let own = evidence.map(|evidence| GroundingEvidence {
+                        query_observations: &own_rows,
+                        captured_observations: &[],
+                        ..evidence
+                    });
+                    let basis = if own_rows.is_empty() {
+                        None
+                    } else if is_builtin_field(&r.field) {
+                        Some("language-built-in".into())
                     } else {
-                        format!(
-                            "The map cannot confirm the tag filters for {}. Run field discovery for these sources or use exact source selectors.",
-                            few(&missing)
+                        let own_query = own_query.as_deref();
+                        query_observation_basis(
+                            &r,
+                            &evidence_packs,
+                            own,
+                            context,
+                            own_query,
+                            &mut None,
                         )
+                        .ok()
+                        .flatten()
                     };
-                    record_basis(&mut g, key.clone(), reason);
-                    g.missing.push(key);
-                    continue;
+                    if let Some(basis) = basis {
+                        query_observed |= !is_builtin_field(&r.field);
+                        clause_fields.remove(&r.field);
+                        record_basis(&mut g, key, basis);
+                        continue;
+                    }
+                    if !own_rows.is_empty() && source_tag {
+                        // The rows passed the filter on this tag. The map only has to know the tag.
+                        r.selection = None;
+                    } else {
+                        let reason = if selected.is_empty() {
+                            "No mapped source matches these filters.".into()
+                        } else if let Some(tag) = emptied {
+                            format!(
+                                "These filters leave out every value that the map lists for {tag} in {}.",
+                                few(&missing)
+                            )
+                        } else {
+                            format!(
+                                "The map cannot confirm the tag filters for {}. Run field discovery for these sources or use exact source selectors.",
+                                few(&missing)
+                            )
+                        };
+                        record_basis(&mut g, key.clone(), reason);
+                        g.missing.push(key);
+                        continue;
+                    }
+                }
+                if r.field != "#event_simpleName" {
+                    unseen.extend(selected.iter().filter_map(|source| {
+                        let before = without_found_events.get(&source.id)?;
+                        let test = r.selection.as_ref()?;
+                        let unseen = test.matches(before) == Match::No
+                            || test.emptied_tag(before).is_some() && !r.is_unreachable();
+                        unseen.then_some(source.id.as_str())
+                    }));
                 }
             }
+        }
+        // Every event passes an exclusion if the map found none that has the tag.
+        let untagged = |source: &&environment::LegacySource| {
+            let (mut values, complete) = known_tags(source, &r.field);
+            complete && values.next().is_none() && r.source_match(source) == Match::Yes
+        };
+        if filtered
+            && !lenient
+            && source_tag
+            && r.tested
+            && !selected.is_empty()
+            && selected.iter().all(untagged)
+        {
+            let basis = "no event has it in the measured window, so all events pass".into();
+            record_basis(&mut g, key, basis);
+            continue;
         }
         let compare = pack.is_some() && r.origin == Origin::Deployment;
         let builtin = is_builtin_field(&r.field);
@@ -8783,7 +9218,10 @@ fn ground(
                 sources_by_id
                     .get(f.source_id.as_str())
                     .copied()
-                    .filter(|source| source_matches_requirement(source, &r, !lenient))
+                    .filter(|source| {
+                        source_matches_requirement(source, &r, !lenient)
+                            && !unseen.contains(source.id.as_str())
+                    })
                     .map(|source| {
                         (
                             f,
@@ -8827,9 +9265,12 @@ fn ground(
                 let status = field.map(|field| {
                     pack_field_presence(p, field, source, context.accept_partial_coverage)
                 });
+                let (mut values, complete) = known_tags(source, &r.field);
                 match status {
                     Some((Presence::Observed, _)) => {}
                     Some((Presence::Partial, basis)) => partial = Some(basis),
+                    // The map has the complete list of its values, and that is empty.
+                    _ if complete && values.next().is_none() => unlisted += 1,
                     None if records.get(source.id.as_str()).is_none_or(|fields| {
                         matches!(map_field(fields, &read, &r.field), MapField::Unlisted)
                     }) && sampled(source).is_none()
@@ -9838,7 +10279,7 @@ fn ground(
         };
         let events = match (counted(true), counted(false)) {
             (Some(theirs), Some(own)) => format!(
-                " The last count of events found {theirs} there and {own} in what this query reads."
+                " The last count of events, without the query's other filters, found {theirs} there and {own} here."
             ),
             _ => String::new(),
         };
@@ -12713,7 +13154,7 @@ fn query_observation_basis<'a>(
             observation.source_id == source_id
                 && (!strict
                     || !r.uncertain_source
-                        && !r.filtered_sources()
+                        && !r.selection.as_ref().is_some_and(|test| test.opens_sources())
                         && r.admits_source(r.scope.repo.as_deref(), r.scope.type_.as_deref(), true)
                         && r.event_family_allows(observation.event_family.as_deref(), true)
                     // The rows of this very query passed its event filters.

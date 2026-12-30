@@ -169,9 +169,11 @@ const TEST_BOTH: &str = "test() takes one comparison. For both, write a step for
 const TEST_EITHER: &str = "test() takes one comparison. For either, write a branch for each, as in case { test(a > 1); test(b > 2) }.";
 
 /// The signs of a comparison as people write them, in a filter and in an expression.
-const SIGNS: [(&str, &str, &str); 15] = [
+const SIGNS: [(&str, &str, &str); 17] = [
     ("===", "=", "=="),
     ("!==", "!=", "!="),
+    ("!~", "!=", "!="),
+    ("~", "=", "=="),
     ("= !", "!=", "!="),
     ("! =", "!=", "!="),
     ("=!", "!=", "!="),
@@ -223,15 +225,21 @@ pub(super) enum FilterEdit {
     Blocked,
 }
 
+thread_local! {
+    static CHECKING_EDIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the query at hand only tries out an edit, so that nobody reads advice about it.
+pub(super) fn checking_edit() -> bool {
+    CHECKING_EDIT.get()
+}
+
 pub(super) fn filter_edit(input: &str, range: Range<usize>, replacement: &str) -> FilterEdit {
     if !short(replacement) || input.get(range.clone()).is_none() {
         return FilterEdit::Blocked;
     }
     let mut repaired = input.to_owned();
     repaired.replace_range(range.clone(), replacement);
-    thread_local! {
-        static CHECKING_EDIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
     CHECKING_EDIT.with(|checking| {
         if checking.replace(true) {
             return FilterEdit::Blocked;
@@ -631,20 +639,23 @@ pub(super) fn comparison_call(input: &str, stage: usize, start: usize) -> Option
     Some(reader.filter_advice(range, format!("{FIXED_FILTER_VALUE} {message}")))
 }
 
+/// `host !~ /^\d+$/`, whose regex cannot be read as search text.
+pub(super) fn match_operator_failure(input: &str, stop: &Stop) -> Option<Failure> {
+    let reader = Reader::stopped(input, stop);
+    let (range, message) = reader.starts.iter().find_map(|start| {
+        let start = reader.name(*start)?.start;
+        let c = reader.compare(start).filter(|c| c.written.ends_with('~'))?;
+        let range = c.left.start..c.right.end;
+        let message = range.contains(&stop.pos).then(|| reader.compared(&c))??;
+        Some(reader.filter_advice(range, message))
+    })?;
+    Some(parser::syntax_failure(input, range, message))
+}
+
 /// The failure with a message that says what to write, where the text shows the form without doubt.
 pub(super) fn explain(input: &str, stop: &Stop) -> Option<Failure> {
     let mut diagnostic = stop.failure.diagnostic.clone();
-    let mut starts = vec![stop.stage];
-    let recent = stop.terms.len().saturating_sub(TERMS);
-    starts.extend(stop.terms[recent..].iter().filter(|at| **at > stop.stage));
-    let reader = Reader {
-        input,
-        pos: stop.pos,
-        end: stop.end,
-        stage: stop.stage,
-        starts,
-        call: stop.call.clone(),
-    };
+    let reader = Reader::stopped(input, stop);
     let (range, message) = match diagnostic.message.as_str() {
         _ if diagnostic.code == "CQL_RESERVED_WORD" => {
             reader.membership().or_else(|| reader.value_list())
@@ -667,6 +678,7 @@ pub(super) fn explain(input: &str, stop: &Stop) -> Option<Failure> {
             reader
                 .colon_filter()
                 .or_else(|| reader.quoted_regex())
+                .or_else(|| reader.question_mark())
                 .or_else(|| reader.unread())
         }
         _ => None,
@@ -749,21 +761,41 @@ pub(super) fn power_steps(query: &str, input: &str, exponent: &Value, output: &s
     )
 }
 
-pub(super) fn power_operator(query: &str, base: &Value, exponent: &Value) -> String {
+/// The field that a step assigns `query[start..end]` to, if that is its whole value.
+pub(super) fn assigned_field(query: &str, stage: usize, start: usize, end: usize) -> Option<&str> {
+    let name = query.get(stage..start)?.trim().strip_suffix(":=")?;
+    let rest = filter_scope::trivia(query.get(end..)?);
+    let name = name.trim_end();
+    (bare_field(name) && (rest.is_empty() || rest.starts_with(['|', ';', '}']))).then_some(name)
+}
+
+/// The repair of a power. `assigned` is the field that takes its value.
+pub(super) fn power_operator(
+    query: &str,
+    base: &Value,
+    exponent: &Value,
+    assigned: Option<&str>,
+) -> String {
     let (prepare, input) = if let Value::Word(name) = base {
         (String::new(), name.clone())
     } else {
         let name = unused_calculation_field(query, "power_base");
         (format!("{} := {} | ", name, base.render()), name)
     };
+    let unused = || unused_calculation_field(query, "power_result");
+    let output = assigned.map_or_else(unused, str::to_owned);
     if literal_number(exponent) {
-        format!(
-            "Write {prepare}math:pow({}, exponent={}).",
+        let power = format!(
+            "math:pow({}, exponent={})",
             field(&input),
             exponent.render()
-        )
+        );
+        if prepare.is_empty() {
+            format!("Write {power}.")
+        } else {
+            format!("Write {prepare}{} := {power}.", field(&output))
+        }
     } else {
-        let output = unused_calculation_field(query, "power_result");
         let steps = power_steps(query, &input, exponent, &output);
         if prepare.is_empty() {
             steps
@@ -1348,6 +1380,19 @@ pub(super) fn comparison_placement(
 }
 
 impl<'a> Reader<'a> {
+    fn stopped(input: &'a str, stop: &Stop) -> Self {
+        let mut starts = vec![stop.stage];
+        let recent = stop.terms.len().saturating_sub(TERMS);
+        starts.extend(stop.terms[recent..].iter().filter(|at| **at > stop.stage));
+        Self {
+            input,
+            pos: stop.pos,
+            end: stop.end,
+            stage: stop.stage,
+            starts,
+            call: stop.call.clone(),
+        }
+    }
     fn at(input: &'a str, stage: &Range<usize>, pos: usize) -> Self {
         Self {
             input,
@@ -1638,6 +1683,8 @@ impl<'a> Reader<'a> {
         let (right_value, end) = if self.rest(right).starts_with('/') {
             let (_, end) = parser::read_value(self.input, right)?;
             (Value::String(self.text(right..end).into()), end)
+        } else if written.ends_with('~') {
+            return None;
         } else {
             parser::read_expression(self.input, right, 3)?
         };
@@ -2337,7 +2384,8 @@ impl<'a> Reader<'a> {
             format!("A dot does not join text. Write {cql}.")
         } else {
             let (base, _) = parser::read_expression(base, 0, 0)?;
-            let repair = power_operator(self.input, &base, &exponent);
+            let assigned = assigned_field(self.input, self.stage, start, next_end);
+            let repair = power_operator(self.input, &base, &exponent, assigned);
             format!("CQL has no {sign} operator. {repair}")
         };
         Some((start..next_end, message))
@@ -2797,6 +2845,14 @@ impl<'a> Reader<'a> {
             };
             passes(&cql).then(|| (self.stage..end, format!("{why} Write {cql}.")))
         })
+    }
+
+    /// In `host=web? user=x`, user would be the name of a parameter.
+    fn question_mark(&self) -> Option<Advice> {
+        let name = self.text(0..self.pos).trim_end_matches(parameter_name_char);
+        let mark = name.trim_end().strip_suffix('?')?.len();
+        (mark + 1 < name.len() && self.rest(self.pos).starts_with('='))
+            .then(|| (mark..mark + 1, parser::QUESTION_MARK.into()))
     }
 
     fn quoted_regex(&self) -> Option<Advice> {
@@ -4426,7 +4482,7 @@ fn foreign_repair(
             }
             (
                 format!("text:substring({input}, begin=text:length({input}) - {length})"),
-                "text:substring() counts from the start of the text.",
+                "text:substring() counts from the start and gives no result for a text with fewer characters.",
             )
         }
         ("substr" | "substring" | "mid", [input, begin] | [input, begin, _]) => {
@@ -4622,18 +4678,21 @@ fn foreign_repair(
             "Negate join() to keep events without a match.",
         ),
         ("eventstats", _) if !scalar && !nested => {
+            let grouped = call
+                .args
+                .iter()
+                .any(|arg| arg.name.as_deref() == Some("by"));
             let form = match event_total(call) {
                 Some(cql) => cql,
-                None if call
-                    .args
-                    .iter()
-                    .any(|arg| arg.name.as_deref() == Some("by")) =>
-                {
-                    format!("a form such as {TOTAL_PER_KEY}")
-                }
+                None if grouped => format!("a form such as {TOTAL_PER_KEY}"),
                 None => format!("a form such as {TOTAL}"),
             };
-            return Some(format!("{EVERY_ROW} Write {form}."));
+            let left_out = if grouped {
+                " Events that have none of the group fields are left out."
+            } else {
+                ""
+            };
+            return Some(format!("{EVERY_ROW}{left_out} Write {form}."));
         }
         ("streamstats" | "windowstats", _) if !scalar && !nested => {
             return Some("This function has no direct counterpart. For a running total, write sort(@timestamp, order=asc, limit=max) | accumulate(sum(value)).".into());

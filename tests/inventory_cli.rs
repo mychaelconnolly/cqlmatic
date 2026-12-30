@@ -5922,7 +5922,7 @@ fn an_invalid_scout_request_is_refused_even_when_its_census_is_saved() {
     assert_rejected(
         &dir.0,
         request.clone(),
-        "Quick scouting requires an explicit host search budget of 1..600 seconds.",
+        "Quick scouting requires `max_seconds` from 1 to 600, the time limit of its one search.",
     );
     assert_eq!(fs::read(&state).unwrap(), saved);
     let mut budgeted = request;
@@ -6532,11 +6532,12 @@ fn quick_type_only_sources_use_the_chosen_view_and_complete_only_the_selected_de
     assert_eq!(scout["action"]["search_budget"]["enforced_by"], "mcp-host");
     assert_eq!(scout["action"]["authorization_required"], true);
     assert!(scout["action"]["arguments"].get("max_seconds").is_none());
+    let next = scout["action"]["next_action"].as_str().unwrap();
+    assert!(next.contains("cannot enforce host elapsed time"), "{next}");
+    // An agent must not wait for proof that no client can give.
     assert!(
-        scout["action"]["next_action"]
-            .as_str()
-            .unwrap()
-            .contains("cannot enforce host elapsed time")
+        next.contains("your client is enough and needs no proof"),
+        "{next}"
     );
     let capture = fixture(
         &dir.0,

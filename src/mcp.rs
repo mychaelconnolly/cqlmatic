@@ -953,15 +953,15 @@ pub use native_recovery::{
 };
 pub use session::has_search_allowance;
 pub use session::{
-    CANCEL_REQUESTED, DelegatedCancellation, EndedSearch, SearchEnding, TIME_ESTIMATE,
-    TIME_LIMIT_REACHED, Transport, awaited_probe, bind_inventory_owner, cancellation_report_fields,
-    dispatch, dispatch_inventory, earlier_release_ended, ended_on_unlimited_listing, has_in_flight,
-    init_inventory_resumable, init_resumable, inspect_inventory_owner,
-    inspect_inventory_owner_path, inventory_probe, is_resumable, last_ended_search,
-    native_checkpoint_error, native_resume_sign_in_error, needs_more_time, out_of_time,
-    outstanding_probe, outstanding_probe_id, outstanding_refusal, pause, recover_native_cleanup,
-    resumable_info, resumable_request, resume, resume_inventory, resume_with, run_native,
-    settle_cancelled, step_resumable, time_limit_passed,
+    CANCEL_REQUESTED, DelegatedCancellation, EndedSearch, SEARCH_ESTIMATE, SearchEnding,
+    TIME_ESTIMATE, TIME_LIMIT_REACHED, Transport, awaited_probe, bind_inventory_owner,
+    cancellation_report_fields, dispatch, dispatch_inventory, earlier_release_ended,
+    ended_on_unlimited_listing, has_in_flight, init_inventory_resumable, init_resumable,
+    inspect_inventory_owner, inspect_inventory_owner_path, inventory_probe, is_resumable,
+    last_ended_search, native_checkpoint_error, native_resume_sign_in_error, needs_more_time,
+    out_of_time, outstanding_probe, outstanding_probe_id, outstanding_refusal, pause,
+    recover_native_cleanup, resumable_info, resumable_request, resume, resume_inventory,
+    resume_with, run_native, settle_cancelled, step_resumable, time_limit_passed,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4696,6 +4696,7 @@ mod recovery_tests {
             ("0.1.17", "0.1.18"),
             ("0.1.18", "0.1.19"),
             ("0.1.19", "0.1.20"),
+            ("0.1.20", "0.2.0"),
         ] {
             for resumable in [false, true] {
                 let run = ready_kind(false, resumable);
@@ -4736,7 +4737,7 @@ mod recovery_tests {
 
         let outcomes = [
             "0.1.7", "0.1.8", "0.1.9", "0.1.10", "0.1.11", "0.1.12", "0.1.13", "0.1.14", "0.1.15",
-            "0.1.16", "0.1.17", "0.1.18", "0.1.19",
+            "0.1.16", "0.1.17", "0.1.18", "0.1.19", "0.1.20",
         ]
         .map(|producer| {
             released(&mut state, producer);
@@ -4765,6 +4766,7 @@ mod recovery_tests {
                 ("0.1.17", Err("MCP_STATE_TAMPERED".into())),
                 ("0.1.18", Err("MCP_STATE_TAMPERED".into())),
                 ("0.1.19", Err("MCP_STATE_TAMPERED".into())),
+                ("0.1.20", Err("MCP_STATE_TAMPERED".into())),
             ]
         );
     }
@@ -4873,7 +4875,7 @@ mod recovery_tests {
             ("0.1.17", "0.1.18"),
             ("0.1.18", "0.1.19"),
             ("0.1.19", "0.1.20"),
-            ("0.1.20", "0.1.21"),
+            ("0.1.20", "0.2.0"),
         ] {
             let run = ready_kind(false, true);
             let mut saved = serde_json::to_value(read_state(&run.state).unwrap()).unwrap();
@@ -4931,10 +4933,10 @@ mod recovery_tests {
     #[test]
     fn a_listing_that_an_earlier_release_refused_for_one_name_stays_readable() {
         for (producer, reader) in [
-            (SAMPLELESS_PRODUCER, "0.1.21"),
-            (PREVIOUS_PRODUCER, "0.1.21"),
-            ("0.1.17", "0.1.21"),
-            ("0.1.20", "0.1.21"),
+            (SAMPLELESS_PRODUCER, "0.2.0"),
+            (PREVIOUS_PRODUCER, "0.2.0"),
+            ("0.1.17", "0.2.0"),
+            ("0.1.20", "0.2.0"),
         ] {
             let run = ready_kind(false, true);
             let mut saved = serde_json::to_value(read_state(&run.state).unwrap()).unwrap();
@@ -4995,28 +4997,28 @@ mod recovery_tests {
         // Only the reading build writes the current plan. Earlier releases retain their own plan
         // bindings.
         for (producer, plan, reader, admitted) in [
-            ("0.1.21", DISCOVERY_ALGORITHM, "0.1.21", true),
-            ("0.1.20", DISCOVERY_ALGORITHM, "0.1.21", false),
-            ("0.1.17", DISCOVERY_ALGORITHM, "0.1.21", false),
-            ("0.1.21", DISCOVERY_ALGORITHM, "0.1.20", false),
-            ("0.1.21", WIDE_LISTING_DISCOVERY_ALGORITHM, "0.1.21", true),
-            ("0.1.20", WIDE_LISTING_DISCOVERY_ALGORITHM, "0.1.21", false),
-            ("0.1.21", WIDE_LISTING_DISCOVERY_ALGORITHM, "0.1.22", false),
+            ("0.2.0", DISCOVERY_ALGORITHM, "0.2.0", true),
+            ("0.1.20", DISCOVERY_ALGORITHM, "0.2.0", false),
+            ("0.1.17", DISCOVERY_ALGORITHM, "0.2.0", false),
+            ("0.2.0", DISCOVERY_ALGORITHM, "0.1.20", false),
+            ("0.2.0", WIDE_LISTING_DISCOVERY_ALGORITHM, "0.2.0", true),
+            ("0.1.20", WIDE_LISTING_DISCOVERY_ALGORITHM, "0.2.0", false),
+            ("0.2.0", WIDE_LISTING_DISCOVERY_ALGORITHM, "0.2.1", false),
             ("0.1.17", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.17", true),
-            ("0.1.17", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.21", true),
-            ("0.1.18", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.21", true),
-            ("0.1.19", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.21", true),
+            ("0.1.17", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.2.0", true),
+            ("0.1.18", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.2.0", true),
+            ("0.1.19", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.2.0", true),
             ("0.1.20", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.20", true),
-            ("0.1.20", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.21", true),
-            ("0.1.21", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.21", false),
-            ("0.1.16", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.1.21", false),
-            ("0.1.20", EARLIER_DISCOVERY_ALGORITHM, "0.1.21", false),
-            ("0.1.20", PREVIOUS_DISCOVERY_ALGORITHM, "0.1.21", false),
-            ("0.1.20", SAMPLELESS_DISCOVERY_ALGORITHM, "0.1.21", false),
+            ("0.1.20", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.2.0", true),
+            ("0.2.0", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.2.0", false),
+            ("0.1.16", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.2.0", false),
+            ("0.1.20", EARLIER_DISCOVERY_ALGORITHM, "0.2.0", false),
+            ("0.1.20", PREVIOUS_DISCOVERY_ALGORITHM, "0.2.0", false),
+            ("0.1.20", SAMPLELESS_DISCOVERY_ALGORITHM, "0.2.0", false),
             (
                 "0.1.20",
                 SEPARATE_VOLUME_DISCOVERY_ALGORITHM,
-                "0.1.21",
+                "0.2.0",
                 false,
             ),
             ("0.1.17", EARLIER_DISCOVERY_ALGORITHM, "0.1.18", false),
@@ -5094,6 +5096,12 @@ mod recovery_tests {
                 (result, _) => panic!("{producer} {plan} {reader}: {:?}", result.err()),
             }
         }
+    }
+
+    #[test]
+    #[ignore = "Set CQLMATIC_V0120_BINARY to the unmodified release executable"]
+    fn genuine_version_0120_ended_attempts_are_readable_by_a_later_producer() {
+        assert_genuine_ended_attempt_history("CQLMATIC_V0120_BINARY", "0.1.20", "0.2.0");
     }
 
     #[test]

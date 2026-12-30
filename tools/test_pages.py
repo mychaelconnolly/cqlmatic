@@ -95,7 +95,7 @@ class SiteArtifactTests(unittest.TestCase):
             self.assertEqual(verify.check_directory(out / "site/dist", SOURCE, digest), files)
 
     def test_previous_release_rollback_preserves_identity_checks(self):
-        for version, pages in (("0.1.4", 29), ("0.1.16", 29), ("0.1.16", 30), ("0.1.17", 30), ("0.1.18", 30), ("0.1.19", 30)):
+        for version, pages in (("0.1.4", 29), ("0.1.16", 29), ("0.1.16", 30), ("0.1.17", 30), ("0.1.18", 30), ("0.1.19", 30), ("0.1.20", 30)):
             with self.subTest(version=version, documentation_pages=pages):
                 files, digest = site_files(OLD_SOURCE, version=version, documentation_pages=pages)
                 raw = archive(files)
@@ -172,7 +172,7 @@ class SiteArtifactTests(unittest.TestCase):
 
     def test_zero_build_commit_and_wrong_hosts_are_rejected(self):
         for field, value in (("source_commit", "0" * 40), ("hosts", {"landing": "https://example.com"}),
-                             ("version", "0.2.0"), ("documentation_pages", 28), ("documentation_pages", 31),
+                             ("version", "0.3.0"), ("documentation_pages", 28), ("documentation_pages", 31),
                              ("unexpected_metadata", "synthetic")):
             files, _ = site_files()
             build = json.loads(files["BUILD.json"])

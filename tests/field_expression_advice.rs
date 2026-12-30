@@ -472,6 +472,31 @@ fn concat_separator_advice_preserves_quoted_field_names() {
 }
 
 #[test]
+fn a_path_splits_at_one_backslash() {
+    let form = r#"by="\\\\"."#;
+    for query in [
+        r#"splitString(field=ImageFileName, by="\\\\\\\\", index=-1, as=name)"#,
+        r#"name := splitString(ImageFileName, by="\\\\\\\\", index=-1)"#,
+    ] {
+        let message = expect(query, Outcome::NeedsFix, "CQL_SPLIT_SEPARATOR");
+        assert!(message.contains(form), "{message}");
+    }
+    // The raw text of a JSON event has two, and so can a value that the query took from it.
+    for query in [
+        r#"splitString(field=ImageFileName, by="\\\\", index=-1, as=name)"#,
+        r#"splitString(by="\\\\\\\\", index=-1, as=name)"#,
+        r#"splitString(field=@rawstring, by="\\\\\\\\", index=-1, as=name)"#,
+        r#"regex("path=(?<path>.*)") | splitString(field=path, by="\\\\\\\\", index=-1, as=name)"#,
+    ] {
+        quiet(query, "CQL_SPLIT_SEPARATOR");
+    }
+    let result = check(r#"splitString(field=ImageFileName, by="\\", index=-1, as=name)"#);
+    let found = |d: &&Diagnostic| d.code == "CQL_REGEX_SYNTAX" && d.severity == Severity::Error;
+    let error = result.diagnostics.iter().find(found).unwrap();
+    assert!(error.message.contains(r#"in the quotes: "\\\\"."#));
+}
+
+#[test]
 fn split_separator_metacharacters_need_escaping() {
     for token in ['.', '|', '^', '$'] {
         let query = format!(r#"splitString(field=ip, by="{token}", as=octet)"#);

@@ -148,6 +148,7 @@ pub(in crate::language) fn comment_text(
     let dashes = source.starts_with("--");
     let alone =
         |rest: &str| rest.starts_with(space) || rest.lines().next().is_none_or(str::is_empty);
+    let mut tag = String::new();
     // A longer run of dashes is a comment sign too, but not in `-----BEGIN`.
     let prefix = Some(prefix.trim_start_matches('-'))
         .filter(|rest| dashes && alone(rest))
@@ -179,6 +180,10 @@ pub(in crate::language) fn comment_text(
         {
             return None;
         }
+        // Without its operator, a filter on a tag looks the same.
+        if words.len() == 2 && !dashes {
+            tag = format!("To filter on the tag, write #{name}={first}. ");
+        }
         rest
     } else {
         return None;
@@ -191,7 +196,7 @@ pub(in crate::language) fn comment_text(
     };
     Some((
         at..at + line.trim_end().len(),
-        format!("CQL line comments begin with //. Write {corrected}"),
+        format!("{tag}CQL line comments begin with //. Write {corrected}"),
     ))
 }
 

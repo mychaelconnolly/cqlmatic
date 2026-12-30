@@ -52,7 +52,7 @@
         </div>
         <section class="quick-start" aria-labelledby="quick-start-title">
           <h2 id="quick-start-title">Optional connections</h2>
-          <p>If npm still shows an older version, <a href="https://docs.cqlmatic.dev/setup/#install-from-github">install v0.1.20 from GitHub</a>.</p>
+          <p>If npm still shows an older version, <a href="https://docs.cqlmatic.dev/setup/#install-from-github">install v0.2.0 from GitHub</a>.</p>
           <ul>
             <li>
               <h3>Connect to CrowdStrike's MCP server</h3>
@@ -99,11 +99,11 @@
             </div>
             <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
-              <p class="code-label agent-interpretation"><strong>Agent interpretation</strong><br>Correlate <code>web-edge</code> 5xx POSTs with <code>linux-syslog</code> PHP OOM/SIGSEGV faults and <code>endpoints-prod</code> <code>auditd</code> shell/downloader spawns in order within 10m by <code>host.name</code>, plus a 10m <code>/var/www/*.php</code> write count.</p>
+              <p class="code-label agent-interpretation"><strong>Agent interpretation</strong><br>Correlate <code>web-edge</code> 500/502/503 POSTs with <code>linux-syslog</code> out-of-memory, segfault or exit-code-70 messages and <code>endpoints-prod</code> <code>auditd</code> shell/downloader spawns in order within 10m by <code>host.name</code>, plus a 10m <code>/var/www/*.php</code> write count.</p>
             </div>
             <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
-              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.1.20/examples/php2shell-correlate.plan.json">View agent input</a></p>
+              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.2.0/examples/php2shell-correlate.plan.json">View agent input</a></p>
               <pre tabindex="0" aria-label="Example terminal command"><code><span class="prompt">$</span> cqlmatic generate \
   --plan examples/php2shell-correlate.plan.json</code></pre>
             </div>
@@ -152,7 +152,7 @@
             </div>
             <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
-              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.1.20/examples/node2shell-brotli.plan.json">View agent input</a></p>
+              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.2.0/examples/node2shell-brotli.plan.json">View agent input</a></p>
               <pre tabindex="0" aria-label="Example terminal command"><code><span class="prompt">$</span> cqlmatic generate \
   --plan examples/node2shell-brotli.plan.json</code></pre>
             </div>
@@ -196,11 +196,11 @@
             </div>
             <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
-              <p class="code-label agent-interpretation"><strong>Agent interpretation</strong><br>Filter <code>ProcessRollup2</code> on <code>WEB-*</code>/<code>API-*</code> for web/runtime parents spawning shells or downloaders. Inner-join <code>NetworkConnectIP4</code> on <code>aid</code> and process ID, excluding RFC 1918 ranges with <code>!cidr()</code>, with exact distinct IP counts.</p>
+              <p class="code-label agent-interpretation"><strong>Agent interpretation</strong><br>Filter <code>ProcessRollup2</code> on <code>WEB-*</code>/<code>API-*</code> for web/runtime parents spawning shells or downloaders. Inner-join <code>NetworkConnectIP4</code> on <code>aid</code> and process ID, excluding RFC 1918 ranges with <code>!cidr()</code>, with distinct IP counts.</p>
             </div>
             <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
-              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.1.20/examples/runtime-shell-c2.plan.json">View agent input</a></p>
+              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.2.0/examples/runtime-shell-c2.plan.json">View agent input</a></p>
               <pre tabindex="0" aria-label="Example terminal command"><code><span class="prompt">$</span> cqlmatic generate \
   --plan examples/runtime-shell-c2.plan.json</code></pre>
             </div>
@@ -248,11 +248,11 @@
             </div>
             <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
-              <p class="code-label agent-interpretation"><strong>Agent interpretation</strong><br>Correlate external <code>egress-proxy</code> Brotli responses (<code>!cidr()</code> RFC 1918) with <code>auditd</code> runtime shell spawns and secret-file reads in sequence within 5m by <code>host.name</code>, plus a 10m post-shell external request count.</p>
+              <p class="code-label agent-interpretation"><strong>Agent interpretation</strong><br>Correlate external <code>egress-proxy</code> Brotli responses (<code>!cidr()</code> RFC 1918) with <code>auditd</code> runtime shell spawns and secret-file events in sequence within 5m by <code>host.name</code>, plus a 10m post-shell external request count.</p>
             </div>
             <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
-              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.1.20/examples/node2shell-outbound.plan.json">View agent input</a></p>
+              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.2.0/examples/node2shell-outbound.plan.json">View agent input</a></p>
               <pre tabindex="0" aria-label="Example terminal command"><code><span class="prompt">$</span> cqlmatic generate \
   --plan examples/node2shell-outbound.plan.json</code></pre>
             </div>

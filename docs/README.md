@@ -4,7 +4,7 @@ CQLmatic maps a CrowdStrike NG-SIEM environment into a reusable local snapshot a
 
 Read these guides at [docs.cqlmatic.dev](https://docs.cqlmatic.dev/), visit the [project page](https://cqlmatic.dev/), or use the Markdown files offline with a release archive.
 
-This manual describes **CQLmatic 0.1.20**, JSON contracts **v1**, and executable profile **`cqlmatic-ngsiem-core-v3`**. Earlier packages retain their shipped behavior and installation links. Use `cqlmatic catalog --profile` and command-specific help for the running binary's profile, knowledge revision and limits. The source catalog covers 199 Query candidate names with bounded contracts; these identifiers do not attest to a tenant, execution, completeness, or unrestricted-English accuracy.
+This manual describes **CQLmatic 0.2.0**, JSON contracts **v1**, and executable profile **`cqlmatic-ngsiem-core-v3`**. Earlier packages retain their shipped behavior and installation links. Use `cqlmatic catalog --profile` and command-specific help for the running binary's profile, knowledge revision and limits. The source catalog covers 199 Query candidate names with bounded contracts; these identifiers do not attest to a tenant, execution, completeness, or unrestricted-English accuracy.
 
 Got a link and an “install this” request? Start with [Install with an agent](SETUP.md#install-with-an-agent).
 
@@ -47,7 +47,7 @@ Got a link and an “install this” request? Start with [Install with an agent]
 
 | Operation | Network/authentication | Local effects |
 | --- | --- | --- |
-| Generate/check, catalog, schemas, assess, inspect, status | Offline; no Falcon/model key needed. | Read explicit inputs/state; emit assessments. |
+| Generate/check, catalog, schemas, assess, inspect, status | Offline; no Falcon/model key needed. | Read inputs and state and emit output. With matching confirmed inventory, generation and checking can also save unverified field hints and queue unknown sources. |
 | No-request `setup --json` | Offline; no native capability/config probing. | Read saved setup status without creating state. |
 | Setup detect/select/preview/apply/import | Native capability probes are local; Codex apply can open browser consent. Copilot file writes and Claude add do not authenticate. External selection and report import do not connect to Falcon. | Save setup state and caller-supplied report hash; preview/backup and reviewed local configuration for named hosts. |
 | Inventory actions | Most are local; parser fetch uses a separate protected Falcon API client; emitted scout/discovery probes and separately opted-in fixed capability cases are run by the host's authorized MCP connection. | Save sensitive workflow evidence, snapshots, parser review, cumulative active pack and separate capability observations. |

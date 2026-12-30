@@ -12,21 +12,21 @@ export LOCALAPPDATA="$(mktemp -d)"
 $env:LOCALAPPDATA = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid()))).FullName
 ```
 
-Each request is a complete schema-v1 `GenerateRequest`. Its matching `.cql` file is the actual canonical renderer output. Default generation and checking return `outcome: ready`, `validation.status: accepted`, `validation.execution: not-run`, and exit **0** for every row below. With no pack and no saved inventory these rows carry no grounding warning; `grounding.basis` records the evidence for each field. In that setting the array-map and temporal-correlation rows each carry a warning, so those two exit **1** with `--fail-on-warning`; the other four carry informational diagnostics only and exit **0**.
+Each request is a complete schema-v1 `GenerateRequest`. Its matching `.cql` file is the actual canonical renderer output. Default generation and checking return `outcome: ready`, `validation.status: accepted`, `validation.execution: not-run`, and exit **0** for every row below. With no pack and no saved inventory these rows carry no grounding warning; `grounding.basis` records the evidence for each field. In that setting only temporal-correlation carries a warning and exits **1** with `--fail-on-warning`. The other five carry informational diagnostics only and exit **0**.
 
 | Request / rendered query | Purpose | Expected diagnostics |
 | --- | --- | --- |
-| [aggregation-rate.request.json](aggregation-rate.request.json) / [CQL](aggregation-rate.cql) | Per-host event/failure counts, arithmetic rate, threshold and numeric ranking | `CQL_GROUPBY_LIMIT`, `CQL_TARGET_REQUIREMENT` **info** |
-| [array-map.request.json](array-map.request.json) / [CQL](array-map.cql) | Flat-element binding, explicit squared output, physical-index projection | `CQL_ARRAY_OUTPUT_REUSE` warning; `CQL_TARGET_REQUIREMENT` **info** |
-| [mixed-join.request.json](mixed-join.request.json) / [CQL](mixed-join.cql) | Independent repository source, two ordered key pairs, left join, explicit exports/caps | `CQL_JOIN_COST` **info** |
-| [mixed-table.request.json](mixed-table.request.json) / [CQL](mixed-table.cql) | Declaration preamble, independent repository, explicit table exports, retaining lookup | `CQL_LOOKUP_COMPLETENESS` and 2 `CQL_TARGET_REQUIREMENT` **info** |
-| [temporal-bucket.request.json](temporal-bucket.request.json) / [CQL](temporal-bucket.cql) | UTC fixed buckets, explicit numeric order and preceding neighbor | `CQL_TIME_BUCKET_LIMIT`, `CQL_TARGET_REQUIREMENT` **info** |
-| [temporal-correlation.request.json](temporal-correlation.request.json) / [CQL](temporal-correlation.cql) | Named mandatory queries, include fields/all, equality links and bounded count with signed anchors | `CQL_TIME_WINDOW_RUNTIME` warning; `CQL_CORRELATION_CAPABILITY`, `CQL_TARGET_REQUIREMENT` **info** |
+| [aggregation-rate.request.json](aggregation-rate.request.json) / [CQL](aggregation-rate.cql) | Per-host event/failure counts, arithmetic rate, threshold and numeric ranking | `CQL_GROUPBY_LIMIT` **info** |
+| [array-map.request.json](array-map.request.json) / [CQL](array-map.cql) | Flat-element binding, explicit squared output, physical-index projection | `CQL_IMPLICIT_TAIL` **info** |
+| [mixed-join.request.json](mixed-join.request.json) / [CQL](mixed-join.cql) | Independent repository source, two ordered key pairs, left join, explicit exports/caps | `CQL_JOIN_COST`, `CQL_IMPLICIT_TAIL` **info** |
+| [mixed-table.request.json](mixed-table.request.json) / [CQL](mixed-table.cql) | Declaration preamble, independent repository, explicit table exports, retaining lookup | `CQL_LOOKUP_COMPLETENESS`, `CQL_IMPLICIT_TAIL`, `CQL_TARGET_REQUIREMENT` **info** |
+| [temporal-bucket.request.json](temporal-bucket.request.json) / [CQL](temporal-bucket.cql) | UTC fixed buckets, explicit numeric order and preceding neighbor | `CQL_TIME_BUCKET_LIMIT` **info** |
+| [temporal-correlation.request.json](temporal-correlation.request.json) / [CQL](temporal-correlation.cql) | Named mandatory queries, include fields/all, equality links and bounded count with signed anchors | `CQL_TIME_WINDOW_RUNTIME` warning; `CQL_CORRELATION_CAPABILITY` **info** |
 
 ```sh
 cqlmatic generate --request examples/query-reference/aggregation-rate.request.json --json
 cqlmatic check --file examples/query-reference/aggregation-rate.cql --json
-cqlmatic generate --request examples/query-reference/array-map.request.json --fail-on-warning --json
+cqlmatic generate --request examples/query-reference/temporal-correlation.request.json --fail-on-warning --json
 ```
 
 The last command exits 1 because of its advisory warning. No query is withheld for it. For all cases, the following focused offline check verifies exact renderer output, ready/accepted status, diagnostic codes/severities, and both warning policies. It uses only the Python standard library and the existing binary:
@@ -38,19 +38,16 @@ folder = pathlib.Path('examples/query-reference')
 empty = tempfile.TemporaryDirectory()
 isolated = dict(os.environ, LOCALAPPDATA=empty.name)
 expected = {
-    'aggregation-rate': [('CQL_GROUPBY_LIMIT', 'info'),
-                         ('CQL_TARGET_REQUIREMENT', 'info')],
-    'array-map': [('CQL_ARRAY_OUTPUT_REUSE', 'warning'),
-                  ('CQL_TARGET_REQUIREMENT', 'info')],
-    'mixed-join': [('CQL_JOIN_COST', 'info')],
+    'aggregation-rate': [('CQL_GROUPBY_LIMIT', 'info')],
+    'array-map': [('CQL_IMPLICIT_TAIL', 'info')],
+    'mixed-join': [('CQL_JOIN_COST', 'info'),
+                   ('CQL_IMPLICIT_TAIL', 'info')],
     'mixed-table': [('CQL_LOOKUP_COMPLETENESS', 'info'),
-                    ('CQL_TARGET_REQUIREMENT', 'info'),
+                    ('CQL_IMPLICIT_TAIL', 'info'),
                     ('CQL_TARGET_REQUIREMENT', 'info')],
-    'temporal-bucket': [('CQL_TIME_BUCKET_LIMIT', 'info'),
-                        ('CQL_TARGET_REQUIREMENT', 'info')],
+    'temporal-bucket': [('CQL_TIME_BUCKET_LIMIT', 'info')],
     'temporal-correlation': [('CQL_TIME_WINDOW_RUNTIME', 'warning'),
-                             ('CQL_CORRELATION_CAPABILITY', 'info'),
-                             ('CQL_TARGET_REQUIREMENT', 'info')],
+                             ('CQL_CORRELATION_CAPABILITY', 'info')],
 }
 for name, diagnostics in expected.items():
     canonical = (folder / (name + '.cql')).read_text().rstrip('\n')

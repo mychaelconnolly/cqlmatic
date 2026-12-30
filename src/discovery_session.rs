@@ -384,6 +384,8 @@ pub const TIME_LIMIT_REACHED: &str = "Discovery time limit reached:";
 const MAX_ALLOWANCE: u64 = 3600;
 /// The code of the notice that the searches of a new run may not fit into its time.
 pub const TIME_ESTIMATE: &str = "DISCOVERY_TIME_ESTIMATE";
+/// The code of the notice that a new run may need more searches than its limit.
+pub const SEARCH_ESTIMATE: &str = "DISCOVERY_SEARCH_ESTIMATE";
 /// What a relayed run says when it is paused beside an outstanding search.
 pub const CANCEL_REQUESTED: &str = "Cancel requested; current search finishing. The run's time goes on until you submit the answer of this search. The answer is kept after the time limit too. The host owns remote cancellation and cleanup.";
 
@@ -399,6 +401,20 @@ pub(super) fn time(state: &State) -> Option<Time> {
         used_seconds,
         left_seconds: limit_seconds.saturating_sub(used_seconds),
         limit_seconds,
+    })
+}
+
+/// Say so when a new relayed run may need more searches than its limit, because it fails there.
+fn search_estimate(state: &State) -> Option<Diagnostic> {
+    let searches = discovery::expected_searches(&state.request)?.high;
+    let allowed = state.request.max_queries;
+    let change = if searches > discovery::MAX_QUERIES {
+        "fewer sources".into()
+    } else {
+        format!("max_queries {searches}")
+    };
+    (searches > allowed).then(|| {
+        Diagnostic::warning(SEARCH_ESTIMATE, format!("This run may need up to {searches} searches, and max_queries allows {allowed}. If it needs more, it fails and its answers are lost. It sends only the searches that it needs. Unless the user set this limit, pause the run before its first search and prepare it again with {change}."))
     })
 }
 
@@ -1444,15 +1460,17 @@ fn init_resumable_with_owner(
     state.session = Some(session);
     let probes = pending(&state)?;
     writer.create_new_bytes(&state_bytes(&state)?, MAX_PACK_BYTES)?;
-    let notices = (transport == Transport::Mcp)
-        .then(|| time_estimate(&state))
-        .flatten();
+    let notices = if transport == Transport::Mcp {
+        [search_estimate(&state), time_estimate(&state)]
+    } else {
+        [None, None]
+    };
     Ok(progress(
         &state,
         "needs-probes",
         probes,
         false,
-        notices.into_iter().collect(),
+        notices.into_iter().flatten().collect(),
     ))
 }
 
@@ -4272,7 +4290,7 @@ mod tests {
             );
             fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
             let before = fs::read(&path).unwrap();
-            let history = inspect_state_for_producer(&path, "0.1.21").unwrap();
+            let history = inspect_state_for_producer(&path, "0.2.0").unwrap();
             assert_eq!(history.status, "activated");
             assert!(!has_in_flight(&history));
             assert_eq!(fs::read(&path).unwrap(), before);
@@ -4308,9 +4326,7 @@ mod tests {
                 fs::write(&path, serde_json::to_vec(&altered).unwrap()).unwrap();
                 let before = fs::read(&path).unwrap();
                 assert_eq!(
-                    inspect_state_for_producer(&path, "0.1.21")
-                        .unwrap_err()
-                        .code,
+                    inspect_state_for_producer(&path, "0.2.0").unwrap_err().code,
                     "MCP_STATE_TAMPERED",
                     "{case}"
                 );

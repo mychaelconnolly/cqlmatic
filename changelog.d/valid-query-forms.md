@@ -1,6 +1,0 @@
-- Report optional edge pipes as notes. Accept `NOT` and `not` in bound function calls.
-- Treat single-wildcard lists as all-column table exports. Accept includes on negated joins and report reads of columns that the input lacks.
-- Keep the one-row-per-key proof when ordinary comparisons follow a grouped lookup with preserved keys.
-- Recognize more duration units and report unknown execution windows for anchored and calendar endpoints of `setTimeInterval()`. Spaces before the unit are allowed. Trailing spaces are rejected.
-- Read backtick array paths as mapped field names and emit backticks for special members in generated calls. Write the final `[]` outside backticks.
-- Suggest quotes for unrecognized bare text arguments. Keep quoted `like` values free of split-value warnings.

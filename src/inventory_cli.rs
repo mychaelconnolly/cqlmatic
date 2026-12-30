@@ -624,8 +624,13 @@ fn read_json_bytes(path: &Path) -> Result<Vec<u8>, Diagnostic> {
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, Diagnostic> {
-    serde_json::from_slice(&read_json_bytes(path)?)
-        .map_err(|error| inventory_decode_error(&error.to_string()))
+    let bytes = read_json_bytes(path)?;
+    serde_json::from_slice(&bytes).map_err(|error| state_decode_error(&bytes, &error))
+}
+
+fn state_decode_error(bytes: &[u8], error: &serde_json::Error) -> Diagnostic {
+    storage::misplaced_file(bytes, false)
+        .map_or_else(|| inventory_decode_error(&error.to_string()), fail)
 }
 
 fn inventory_decode_error(message: &str) -> Diagnostic {
@@ -808,8 +813,8 @@ fn read_status_with_history(
     read_consistent_when(
         path,
         |bytes| {
-            let state: InventoryState = serde_json::from_slice(bytes)
-                .map_err(|error| inventory_decode_error(&error.to_string()))?;
+            let state: InventoryState =
+                serde_json::from_slice(bytes).map_err(|error| state_decode_error(bytes, &error))?;
             state.validate()?;
             assess(state)
         },
@@ -6401,6 +6406,7 @@ fn action_brief(action: &Value) -> Value {
                 terminal.clone()
             } else if diagnostic.message.starts_with(mcp::TIME_LIMIT_REACHED)
                 || diagnostic.message == mcp::CANCEL_REQUESTED
+                || diagnostic.code == mcp::SEARCH_ESTIMATE
                 || diagnostic.code == mcp::TIME_ESTIMATE
                 || diagnostic.code == discovery::ACCOUNT_NOTICE
             {
@@ -8283,7 +8289,7 @@ fn apply(
             Ok(
                 match state.prepare_scout_request(environment, start, end, max_seconds, rerun)? {
                     PrepareScoutOutcome::Prepared(plan) => {
-                        json!({"mode":"agent-relayed-mcp","tool":"falcon_search_ngsiem","arguments":plan.arguments,"query_sha256":plan.query_sha256,"search_budget":{"max_queries":1,"max_seconds":plan.max_seconds,"enforced_by":"mcp-host"},"authorization_required":true,"executes_searches":false,"next_action":"This census counts every repository of the view in arguments.repository, not only the ones the user named. Obtain caller authorization for that view and this exact UTC window. Configure the MCP host to enforce one query and an authorized finite time budget, using the displayed max_seconds when present, before running the exact arguments; CQLmatic cannot enforce host elapsed time. Save the entire unedited result and submit import-scout with its path; `arguments` may be omitted, and when given must equal these."})
+                        json!({"mode":"agent-relayed-mcp","tool":"falcon_search_ngsiem","arguments":plan.arguments,"query_sha256":plan.query_sha256,"search_budget":{"max_queries":1,"max_seconds":plan.max_seconds,"enforced_by":"mcp-host"},"authorization_required":true,"executes_searches":false,"next_action":"This census counts every repository of the view in arguments.repository, not only the ones the user named. Obtain caller authorization for that view and this exact UTC window; a request that names both is enough. Run the exact arguments once with your search tool. CQLmatic cannot enforce host elapsed time: the time limit of the tool or of your client is enough and needs no proof. Save the entire unedited result and submit import-scout with its path; `arguments` may be omitted, and when given must equal these."})
                     }
                     PrepareScoutOutcome::Retained(capture) => {
                         json!({"mode":RETAINED_SCOUT_MODE,"retained":true,"arguments":capture.plan.arguments,"query_sha256":capture.plan.query_sha256,"captured":{"retrieved_at":capture.retrieved_at,"rows":capture.row_count,"at_row_ceiling":capture.row_count >= 10_000,"raw_sha256":capture.raw_sha256},"authorization_required":false,"executes_searches":false,"next_action":RETAINED_SCOUT_NEXT})
@@ -11611,7 +11617,7 @@ fn interactive(
             )?;
             output(&extra["arguments"])?;
             notice(&format!(
-                "Limit: 1 search, {} seconds. Your host must enforce it.\nSave the whole response. Then choose Import search results.",
+                "Limit: 1 search, {} seconds. The time limit of the search tool is enough.\nSave the whole response. Then choose Import search results.",
                 extra["search_budget"]["max_seconds"]
             ))?;
         }
@@ -11908,14 +11914,24 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Set CQLMATIC_V0120_NATIVE_HISTORY_DIR to genuine 0.1.20 native outputs"]
+    fn genuine_version_0120_import_reuses_retained_pack_and_proof_after_upgrade() {
+        assert_import_reuses_genuine_history("CQLMATIC_V0120_NATIVE_HISTORY_DIR");
+    }
+
+    #[test]
     #[ignore = "Set CQLMATIC_V0119_NATIVE_HISTORY_DIR to genuine 0.1.19 native outputs"]
     fn genuine_version_0119_import_reuses_retained_pack_and_proof_after_upgrade() {
-        let fixture = PathBuf::from(std::env::var_os("CQLMATIC_V0119_NATIVE_HISTORY_DIR").unwrap());
+        assert_import_reuses_genuine_history("CQLMATIC_V0119_NATIVE_HISTORY_DIR");
+    }
+
+    fn assert_import_reuses_genuine_history(variable: &str) {
+        let fixture = PathBuf::from(std::env::var_os(variable).unwrap());
         let retained_pack = storage::read_pack(&fixture.join("oneshot-pack.json")).unwrap();
         let proof =
             storage::read_bytes(&fixture.join("oneshot-receipt.json"), MAX_STATE_BYTES).unwrap();
         assert_import_reuses_history(
-            upgrade_inventory("genuine"),
+            upgrade_inventory(variable),
             retained_pack,
             proof,
             fixture.join("pack.json"),

@@ -544,6 +544,16 @@ fn json_stderr(text: &str) {
     let escape = escapes_json(&out);
     let _ = writeln!(JsonText { out, escape }, "{text}");
 }
+/// A pipe whose reader ended, such as `head` or a command that is not installed, gets its own text.
+fn output_error(kind: Option<io::ErrorKind>, text: &str) -> Diagnostic {
+    let text = match kind {
+        Some(io::ErrorKind::BrokenPipe) => {
+            "The command after the pipe stopped reading, so this output is cut. To see all of it, run cqlmatic without that command."
+        }
+        _ => text,
+    };
+    Diagnostic::error("OUTPUT_IO", text)
+}
 fn output(value: &impl serde::Serialize, pretty: bool) -> Result<(), Diagnostic> {
     let mut out = json_stdout();
     if pretty {
@@ -551,10 +561,10 @@ fn output(value: &impl serde::Serialize, pretty: bool) -> Result<(), Diagnostic>
     } else {
         serde_json::to_writer(&mut out, value)
     }
-    .map_err(|_| Diagnostic::error("OUTPUT_IO", "Cannot write structured output."))?;
+    .map_err(|error| output_error(error.io_error_kind(), "Cannot write structured output."))?;
     out.write_all(b"\n")
         .and_then(|_| out.flush())
-        .map_err(|_| Diagnostic::error("OUTPUT_IO", "Cannot finish structured output."))
+        .map_err(|error| output_error(Some(error.kind()), "Cannot finish structured output."))
 }
 fn human(text: &str) -> String {
     let mut safe = String::new();
@@ -576,7 +586,7 @@ fn line(text: &str) -> Result<(), Diagnostic> {
     let mut out = io::stdout().lock();
     writeln!(out, "{text}")
         .and_then(|_| out.flush())
-        .map_err(|_| Diagnostic::error("OUTPUT_IO", "Cannot write output."))
+        .map_err(|error| output_error(Some(error.kind()), "Cannot write output."))
 }
 fn persist_discovery(file: std::fs::File, report: &mut discovery::DiscoverReport) {
     if let Err(d) = storage::finish_receipt(file, report) {
@@ -872,8 +882,11 @@ fn read_inventory_state(selected: &Selected) -> Result<InventoryState, Diagnosti
 }
 
 fn parse_inventory_state(data: &[u8]) -> Result<InventoryState, Diagnostic> {
-    let state: InventoryState = serde_json::from_slice(data)
-        .map_err(|_| input_error("Inventory state is invalid JSON."))?;
+    let state: InventoryState = serde_json::from_slice(data).map_err(|_| {
+        input_error(
+            storage::misplaced_file(data, false).unwrap_or("Inventory state is invalid JSON."),
+        )
+    })?;
     state.validate()?;
     Ok(state)
 }

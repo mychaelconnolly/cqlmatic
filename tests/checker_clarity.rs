@@ -42,6 +42,39 @@ fn diags_by_code<'a>(
 }
 
 #[test]
+fn a_correlate_query_cannot_read_the_others() {
+    let query = |step: &str| {
+        format!(
+            "correlate(dns: {{ kind=dns }}, conn: {{ kind=conn{step} | src <=> dns.src }}, within=60s)"
+        )
+    };
+    for step in [
+        " | test(@timestamp > dns.@timestamp)",
+        " | dns.@id=*",
+        " | first := dns.@timestamp",
+    ] {
+        let found = check(&query(step));
+        let found = diags_by_code(&found, "CQL_UNEXPORTED_FIELD");
+        assert_eq!(found.len(), 1, "{step} {found:?}");
+        assert_eq!(found[0].0, Severity::Warning);
+        assert!(found[0].1.contains("sequence=true"), "{}", found[0].1);
+    }
+    // A name with a dot can be a field of the event.
+    let later = query("") + " | test(conn.@timestamp > dns.@timestamp)";
+    let aggregation = "correlate(dns: { kind=dns }, conn: { kind=conn | src <=> dns.src }, aggregation=[all: { test(@timestamp > dns.@timestamp) | count() }], within=60s)";
+    for query in [
+        query(" | dns.question.type=A"),
+        query(" | first := event.@timestamp"),
+        aggregation.into(),
+        later,
+    ] {
+        let found = check(&query);
+        let found = diags_by_code(&found, "CQL_UNEXPORTED_FIELD");
+        assert!(found.is_empty(), "{query} {found:?}");
+    }
+}
+
+#[test]
 fn correlate_exports_labeled_builtin_metadata_not_bare() {
     let base = "correlate(dns: { kind=dns }, conn: { kind=conn | src <=> dns.src }, sequence=true, within=60s)";
 

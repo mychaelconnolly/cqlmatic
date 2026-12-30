@@ -1224,6 +1224,9 @@ fn a_bare_comparison_with_a_mapped_field_name_needs_a_fix() {
         "#repo=beta_repo src.ip=* | join({#repo=alpha_repo src.ip=dest.ip}, field=src.ip, max=10)",
         "#repo=alpha_repo | select([src.ip, dest.ip]) | src.ip=dest.ip",
         r##"#repo=alpha_repo | src.ip=dest.ip | join({in(field="#repo", values=["beta_repo"])}, field=src.ip, max=10)"##,
+        r##"in(field="#repo", values=["alpha_repo"]) | src.ip=dest.ip"##,
+        r#"in(#type, values=["alpha-json", "beta-syslog"]) | src.ip=dest.ip"#,
+        r#"!in(#repo, values=["beta_repo"]) | src.ip=dest.ip"#,
     ] {
         let result = check(query, Some(&pack), false);
         assert_eq!(
@@ -1258,7 +1261,8 @@ fn a_bare_comparison_with_a_mapped_field_name_needs_a_fix() {
         "#repo=alpha_repo | rename(dest.ip, as=old.ip) | src.ip=dest.ip",
         "#repo=alpha_repo | select([src.ip]) | src.ip=dest.ip",
         "#repo=alpha_repo | groupBy([src.ip], function=count()) | src.ip=dest.ip",
-        r##"in(field="#repo", values=["alpha_repo"]) | src.ip=dest.ip"##,
+        r##"in(field="#repo", values=["beta_repo"]) | src.ip=dest.ip"##,
+        r#"!in(#repo, values=["alpha_repo"]) | src.ip=dest.ip"#,
     ] {
         assert_no_warning(query, &pack);
     }
@@ -1572,12 +1576,25 @@ fn a_text_that_is_not_among_the_listed_kinds_needs_an_answer() {
     one_warning(&mixed, "CQL_VALUE_CASE");
     assert!(mixed.grounding.values_not_compared.is_empty());
     // The list of a source that also has the field is needed. One without the field does not count.
-    let both = "(#repo=alpha_repo or #repo=beta_repo) | event.action=LOGIN";
-    let one = check(both, Some(&pack), false);
-    one_warning(&one, "CQL_UNLISTED_VALUE");
     let mut more = fields.clone();
     more.push(field("env:repo:beta", "event.action", true));
-    quiet(both, &pack_from(sources.clone(), more, "synthetic-view"));
+    let open = pack_from(sources.clone(), more, "synthetic-view");
+    for both in [
+        "(#repo=alpha_repo or #repo=beta_repo) | event.action=LOGIN",
+        "in(#repo, values=[alpha_repo, beta_repo]) | event.action=LOGIN",
+        "event.action=LOGIN | in(#type, values=[\"alpha-json\", \"beta-syslog\"])",
+    ] {
+        one_warning(&check(both, Some(&pack), false), "CQL_UNLISTED_VALUE");
+        quiet(both, &open);
+    }
+    one_warning(
+        &check(
+            "in(#repo, values=[alpha_repo]) | event.action=LOGIN",
+            Some(&open),
+            false,
+        ),
+        "CQL_UNLISTED_VALUE",
+    );
     // The source that lists the value is named, also for a number.
     sources[1]["relationship"] = kinds(&["4624", "LOGIN"], false);
     let mut more = fields.clone();
@@ -1628,10 +1645,11 @@ fn membership_selectors_preserve_case_and_unmapped_warnings_in_the_parent_query(
             "#repo=alpha_repo FileName=sample.exe outer.missing=* | join({{#repo=alpha_repo OtherName=another.exe inner.missing=* | {selector}}}, field=src.ip, max=10)"
         );
         let result = check(&query, Some(&pack), false);
-        let case = one_warning(&result, "CQL_VALUE_CASE");
+        let case = warnings(&result, "CQL_VALUE_CASE");
         assert!(
-            case.contains("FileName") && !case.contains("OtherName"),
-            "{query}: {case}"
+            matches!(case.as_slice(), [outer, inner]
+                if outer.contains("FileName") && inner.contains("OtherName")),
+            "{query}: {case:?}"
         );
         let unmapped = one_warning(&result, "CQL_UNMAPPED_FIELD");
         assert!(
@@ -4100,7 +4118,7 @@ fn the_notice_about_a_second_source_gives_the_last_counts() {
     };
     let message = notice(Some(12), Some(3400));
     assert!(
-        message.contains("This query does not read it. The last count of events found 3400 there and 12 in what this query reads. If"),
+        message.contains("This query does not read it. The last count of events, without the query's other filters, found 3400 there and 12 here. If"),
         "{message}"
     );
     for (alpha, gamma) in [(None, Some(3400)), (Some(12), None)] {

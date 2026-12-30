@@ -6,7 +6,7 @@ use cqlmatic::{
     contracts::{Analysis, CheckRequest, Context, Outcome, Severity},
 };
 
-const NOTES: [(&str, &[&str]); 10] = [
+const NOTES: [(&str, &[&str]); 11] = [
     ("kind=conn | groupBy([src])", &["CQL_GROUPBY_LIMIT"]),
     (
         "kind=a | join({kind=b}, field=k, key=k)",
@@ -38,6 +38,10 @@ const NOTES: [(&str, &[&str]); 10] = [
         &["CQL_COLLECT_LIMIT"],
     ),
     ("kind=a | split(items)", &["CQL_SPLIT_SHAPE"]),
+    (
+        "kind=a | parseUrl(link) | groupBy(link.host, limit=max)",
+        &["CQL_URL_WITHOUT_SCHEME"],
+    ),
 ];
 
 fn check(query: &str) -> Analysis {
@@ -68,6 +72,142 @@ fn distinct_count_notes_explain_case_sensitive_values() {
         "{:?}",
         result.diagnostics
     );
+}
+
+#[test]
+fn parse_url_names_the_call_that_also_reads_addresses_without_a_scheme() {
+    let note = |query: &str| {
+        check(query)
+            .diagnostics
+            .into_iter()
+            .find(|d| d.code == "CQL_URL_WITHOUT_SCHEME")
+            .map(|d| d.message)
+    };
+    for (query, call) in [
+        (
+            "parseUrl(link) | groupBy(link.host, limit=max)",
+            r#"parseUri(link, defaultBase="http://")"#,
+        ),
+        (
+            "parseUrl(field=link, as=u) | u.port=443 | count()",
+            r#"parseUri(link, defaultBase="http://", prefix=u)"#,
+        ),
+        (
+            "parseUrl() | table([url.host], limit=max)",
+            r#"parseUri(url, defaultBase="http://")"#,
+        ),
+    ] {
+        let said = note(query).unwrap_or_else(|| panic!("{query}: no note"));
+        assert!(
+            said.ends_with(&format!(" {call} reads both forms.")),
+            "{said}"
+        );
+        // The named call takes the place of the first one.
+        let end = query.find(')').unwrap() + 1;
+        let repaired = check(&format!("{call}{}", &query[end..]));
+        assert_eq!(repaired.outcome, Outcome::Ready, "{call}: {repaired:?}");
+        assert!(
+            !repaired
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_URL_WITHOUT_SCHEME"),
+            "{call}"
+        );
+    }
+    // The named call would lose the parameter.
+    let said = note("parseUrl(field=?{uri=link}, as=u) | u.port=443 | count()").unwrap();
+    assert!(
+        said.ends_with(r#" parseUri() with defaultBase="http://" reads both forms."#),
+        "{said}"
+    );
+    for query in [
+        "parseUrl(link) | groupBy(link.path, limit=max)",
+        "parseUrl(link, as=u) | groupBy(link.host, limit=max)",
+        r#"parseUri(link, defaultBase="http://") | groupBy(link.host, limit=max)"#,
+    ] {
+        assert_eq!(note(query), None, "{query}");
+    }
+}
+
+#[test]
+fn notes_on_joined_sources_say_that_keys_match_only_in_the_same_letter_case() {
+    let remark = |query: &str, code: &str| {
+        let result = check(query);
+        let said: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == code)
+            .map(|d| d.message.as_str())
+            .collect();
+        assert!(!said.is_empty(), "{query}: {:?}", result.diagnostics);
+        said.iter()
+            .find_map(|said| said.split_once(" Keys match only in the same letter case. "))
+            .map(|(_, advice)| advice.to_owned())
+    };
+    let both =
+        "If the two sides may write a host or user name differently, compare lower() of both.";
+    for (query, code, advice) in [
+        (
+            "kind=a | join({kind=b}, field=host.name)",
+            "CQL_JOIN_COST",
+            both,
+        ),
+        (
+            "kind=a | join({kind=b}, field=[id], key=[UserName])",
+            "CQL_JOIN_COST",
+            both,
+        ),
+        (
+            "correlate(a: {kind=a} include: [host.name], b: {kind=b | host.name <=> a.host.name} include: [host.name], within=5m)",
+            "CQL_CORRELATION_CAPABILITY",
+            both,
+        ),
+        // Only the other side of the link names a host.
+        (
+            "correlate(a: {kind=a} include: [host.name], b: {kind=b | source <=> a.host.name} include: [source], within=5m)",
+            "CQL_CORRELATION_CAPABILITY",
+            both,
+        ),
+        (
+            "correlate(a: {kind=a} include: *, b: {kind=b} include: *, within=5m, globalConstraints=[user.name])",
+            "CQL_CORRELATION_CAPABILITY",
+            both,
+        ),
+        (
+            r#"kind=a | match(file="hosts.csv", field=host.name, column=host)"#,
+            "CQL_LOOKUP_COMPLETENESS",
+            "If the two sides may write a host or user name differently, set ignoreCase=true.",
+        ),
+    ] {
+        assert_eq!(remark(query, code).as_deref(), Some(advice), "{query}");
+    }
+    for (query, code) in [
+        // Addresses and identifiers have one written form.
+        ("kind=a | join({kind=b}, field=aid)", "CQL_JOIN_COST"),
+        (
+            "correlate(a: {kind=a} include: [aid], b: {kind=b | aid <=> a.aid} include: [aid], within=5m)",
+            "CQL_CORRELATION_CAPABILITY",
+        ),
+        (
+            r#"kind=a | match(file="ips.csv", field=source.ip, column=ip)"#,
+            "CQL_LOOKUP_COMPLETENESS",
+        ),
+        // The query takes care of it already.
+        (
+            "kind=a | h := lower(host.name) | join({kind=b | h := lower(host.name)}, field=h)",
+            "CQL_JOIN_COST",
+        ),
+        (
+            "correlate(a: {kind=a | host := lower(host)} include: [host], b: {kind=b | host := lower(host) | host <=> a.host} include: [host], within=5m)",
+            "CQL_CORRELATION_CAPABILITY",
+        ),
+        (
+            r#"kind=a | match(file="hosts.csv", field=host.name, column=host, ignoreCase=true)"#,
+            "CQL_LOOKUP_COMPLETENESS",
+        ),
+    ] {
+        assert_eq!(remark(query, code), None, "{query}");
+    }
 }
 
 #[test]

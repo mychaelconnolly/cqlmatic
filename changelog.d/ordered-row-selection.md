@@ -1,4 +1,0 @@
-- Warn when `head` can take rows from the far end of `top`, `bucket` or `timeChart`, and suggest how to select the intended rows.
-- Keep chronological selections and caps that fit every incoming row quiet. Fold compatible typed `head` stages into `top` limits.
-- Warn when a table's default order can select different rows after `sort` or `top`. Note when an uncapped event result keeps the same rows and changes their order.
-- Keep newest-first event tables quiet when their order already agrees with the sort. Warn when an implicit row limit gives fewer rows than a later cap requests.
