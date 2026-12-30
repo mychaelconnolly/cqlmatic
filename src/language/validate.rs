@@ -3851,7 +3851,7 @@ impl Checker<'_> {
         &mut self,
         f: &Filter,
         present: &BTreeSet<String>,
-        facts: &BTreeMap<&str, RequiredValue<'_>>,
+        facts: &BTreeMap<&str, Required<'_>>,
     ) {
         let target = match f {
             Filter::Compare {
@@ -3878,7 +3878,8 @@ impl Checker<'_> {
         if let Some((field, expr)) = target {
             if !present.contains(field) {
                 let tested = super::ast::field(field);
-                let message = if facts.get(field) == Some(&RequiredValue::Absent) {
+                let known = facts.get(field).and_then(|known| known.value);
+                let message = if known == Some(RequiredValue::Absent) {
                     format!(
                         "{expr} also matches missing fields. A filter requires {tested} to be absent. Replace that absence filter with {tested}=* to require a present, nonempty value."
                     )
@@ -6945,6 +6946,24 @@ impl Checker<'_> {
                         );
                     }
                 }
+                // The raw text of a JSON event has two.
+                if pattern == r"\\\\"
+                    && spec.name == "splitString"
+                    && args
+                        .get("field")
+                        .and_then(|field| field.text())
+                        .is_some_and(|field| {
+                            !matches!(field, "@rawstring" | "event.original")
+                                && !self.written.contains(field)
+                        })
+                {
+                    self.emit(
+                        "CQL_SPLIT_SEPARATOR",
+                        r#"This separator is two backslashes in a row. A path has one between its parts. For one, write four in the quotes: by="\\\\"."#,
+                        Some(c),
+                        true,
+                    );
+                }
                 let flags = c
                     .args
                     .iter()
@@ -8895,7 +8914,21 @@ impl Checker<'_> {
                     .iter()
                     .any(|d| d.code == "CQL_UNSUPPORTED_SYNTAX");
             self.bindings = bindings;
-            self.fields = fields;
+            let read = std::mem::replace(&mut self.fields, fields);
+            // No event has a field such as `other.@timestamp`. A name like `dns.question` can be one.
+            let of_another = |field: &&String| {
+                field
+                    .split_once(".@")
+                    .is_some_and(|(other, _)| other != name && names.contains(other))
+            };
+            if !aggregation && let Some(field) = read.iter().find(of_another) {
+                self.emit(
+                    "CQL_UNEXPORTED_FIELD",
+                    format!("Query {name} cannot read other queries of correlate(), so {field} is empty there. For the order in time, write the queries in that order and use sequence=true. Compare other fields after correlate()."),
+                    Some(call),
+                    true,
+                );
+            }
             if aggregation {
                 match ends_in_one_row(pipeline) {
                     Some(true) => {}
@@ -14623,6 +14656,60 @@ enum RequiredValue<'a> {
     Exact(&'a str),
 }
 
+/// A comparison with a number, as the query writes it.
+#[derive(Clone, Copy)]
+struct Limit<'a> {
+    op: &'a str,
+    text: &'a str,
+    number: f64,
+}
+
+impl<'a> Limit<'a> {
+    fn new(op: &'a str, text: &'a str) -> Option<Self> {
+        let number = text
+            .parse()
+            .ok()
+            .filter(|number: &f64| number.is_finite())?;
+        Some(Self { op, text, number })
+    }
+
+    fn strict(&self) -> bool {
+        matches!(self.op, "<" | ">")
+    }
+}
+
+/// What earlier filters require of a field.
+#[derive(Default)]
+struct Required<'a> {
+    value: Option<RequiredValue<'a>>,
+    /// The highest lower limit and the lowest upper limit. An equal number is both.
+    limits: [Option<Limit<'a>>; 2],
+}
+
+impl<'a> Required<'a> {
+    /// Adds a limit, or returns an earlier one that no number meets together with it. Two long
+    /// numbers can be different and still round to the same one. They leave the answer open.
+    fn narrow(&mut self, next: Limit<'a>) -> Option<Limit<'a>> {
+        for (side, sign, opposite) in [(0, 1.0, '<'), (1, -1.0, '>')] {
+            if next.op.starts_with(opposite) {
+                continue;
+            }
+            let beyond = |other: &Limit| sign * next.number > sign * other.number;
+            if let Some(other) = self.limits[1 - side].filter(|other| {
+                beyond(other) || next.text == other.text && (next.strict() || other.strict())
+            }) {
+                return Some(other);
+            }
+            if self.limits[side]
+                .is_none_or(|prior| beyond(&prior) || next.number == prior.number && next.strict())
+            {
+                self.limits[side] = Some(next);
+            }
+        }
+        None
+    }
+}
+
 fn scalar_comparison(filter: &Filter) -> Option<(&str, &str, bool)> {
     let (filter, negated) = match filter {
         Filter::Not(inner) => (inner.as_ref(), true),
@@ -14787,6 +14874,7 @@ pub(super) fn different_exact_values(a: &str, b: &str) -> bool {
 enum ConjunctionConflict<'a> {
     Presence(&'a str),
     Exact(&'a str, &'a str, &'a str),
+    Limits(&'a str, Limit<'a>, Limit<'a>),
 }
 
 impl ConjunctionConflict<'_> {
@@ -14804,6 +14892,32 @@ impl ConjunctionConflict<'_> {
                     "{name}={a} and {name}={b} cannot both match. To match either value, write ({name}={a} or {name}={b})."
                 )
             }
+            Self::Limits(name, a, b) => {
+                let name = field(name);
+                let turned = |limit: Limit| {
+                    let op = match limit.op.strip_prefix('<') {
+                        Some(rest) => format!(">{rest}"),
+                        None => limit.op.replace('>', "<"),
+                    };
+                    format!("{name}{op}{}", limit.text)
+                };
+                let between = format!("{} {}", turned(a), turned(b));
+                let equal = a.op == "=" || b.op == "=";
+                let same = a.text == b.text;
+                let [a, b] = [a, b].map(|limit| format!("{name}{}{}", limit.op, limit.text));
+                let advice = if equal {
+                    format!(
+                        "One of them may name the wrong field. To match either, write ({a} or {b})."
+                    )
+                } else if same {
+                    "Keep only the intended condition.".into()
+                } else {
+                    format!(
+                        "For numbers outside these limits, write ({a} or {b}). For numbers between them, write {between}."
+                    )
+                };
+                format!("{a} and {b} cannot both match. {advice}")
+            }
         };
         if in_alternative {
             message.insert_str(0, "This alternative never matches. ");
@@ -14819,9 +14933,26 @@ pub(super) fn alternative_contradiction(
     check_conjunction(filter, &mut BTreeMap::new(), reported).map(|conflict| conflict.message(true))
 }
 
+/// A comparison such as `bytes>90`. It lets only numbers through.
+fn number_limit(filter: &Filter) -> Option<(&str, Limit<'_>)> {
+    let Filter::Compare {
+        field,
+        op,
+        value: Pattern::Text(text),
+        parameterized: false,
+    } = filter
+    else {
+        return None;
+    };
+    if !op.starts_with(['<', '>']) || field.contains(['[', ']']) {
+        return None;
+    }
+    Some((field, Limit::new(op, text)?))
+}
+
 fn check_conjunction<'a>(
     filter: &'a Filter,
-    required: &mut BTreeMap<&'a str, RequiredValue<'a>>,
+    required: &mut BTreeMap<&'a str, Required<'a>>,
     reported: Option<(&str, &str, &str)>,
 ) -> Option<ConjunctionConflict<'a>> {
     if let Filter::And(terms) = filter {
@@ -14829,35 +14960,35 @@ fn check_conjunction<'a>(
             .iter()
             .find_map(|term| check_conjunction(term, required, reported));
     }
-    let (name, text, equal) = scalar_comparison(filter)?;
-    let next = if text == "*" {
-        if equal {
-            RequiredValue::Present
-        } else {
-            RequiredValue::Absent
-        }
-    } else if equal && exact_filter_value(text) {
-        RequiredValue::Exact(text)
-    } else {
-        return None;
-    };
     use RequiredValue::{Absent, Exact, Present};
-    let prior = required.entry(name).or_insert(next);
-    match (*prior, next) {
+    let (name, next, limit) = if let Some((name, limit)) = number_limit(filter) {
+        (name, Present, Some(limit))
+    } else {
+        let (name, text, equal) = scalar_comparison(filter)?;
+        if text == "*" {
+            (name, if equal { Present } else { Absent }, None)
+        } else if equal && exact_filter_value(text) {
+            (name, Exact(text), Limit::new("=", text))
+        } else {
+            return None;
+        }
+    };
+    let known = required.entry(name).or_default();
+    match (*known.value.get_or_insert(next), next) {
         (Absent, Present | Exact(_)) | (Present | Exact(_), Absent) => {
-            Some(ConjunctionConflict::Presence(name))
+            return Some(ConjunctionConflict::Presence(name));
         }
         (Exact(a), Exact(b)) if different_exact_values(a, b) => {
             let duplicate = reported
                 .is_some_and(|(f, x, y)| f == name && ((x, y) == (a, b) || (y, x) == (a, b)));
-            (!duplicate).then_some(ConjunctionConflict::Exact(name, a, b))
+            return (!duplicate).then_some(ConjunctionConflict::Exact(name, a, b));
         }
-        (Present, Exact(_)) => {
-            *prior = next;
-            None
-        }
-        _ => None,
+        (Present, Exact(_)) => known.value = Some(next),
+        _ => {}
     }
+    let limit = limit?;
+    let other = known.narrow(limit)?;
+    Some(ConjunctionConflict::Limits(name, other, limit))
 }
 
 fn disjoint_inequalities<'a>(
@@ -15131,6 +15262,18 @@ enum Slashes {
     Open,
 }
 
+/// Whether this pattern finds one text only. `\s` finds several, and `\u0007` is a character.
+fn fixed_text(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        let other = |c: char| c.is_ascii_alphanumeric() && c != 'u';
+        if ".+*?()[]{}^$|".contains(c) || c == '\\' && chars.next().is_none_or(other) {
+            return false;
+        }
+    }
+    true
+}
+
 /// One step of that repair.
 fn half_path_escape(pattern: &str) -> Option<String> {
     fn name_char(c: char) -> bool {
@@ -15272,7 +15415,10 @@ fn half_path_escape(pattern: &str) -> Option<String> {
         "^", "(", "|", "\"", "'", "=", ":", ",", ">", " ", r"\s", r"\s+", r"\s*", r"\b", "(?i)",
     ];
 
-    if pattern.contains(r"\Q") {
+    // Generation writes a whole value between these anchors. Its backslashes are data.
+    let value = pattern.strip_prefix(r"\A");
+    let value = value.and_then(|value| value.strip_suffix(r"\z"));
+    if value.is_some_and(fixed_text) || pattern.contains(r"\Q") {
         return None;
     }
     let grouping = grouping_signs(pattern);
@@ -15813,7 +15959,10 @@ fn regex_analysis_with_case(
         }
         fn escape(&mut self, in_class: bool) -> std::result::Result<Escape, (bool, String)> {
             let Some(c) = self.xs.get(self.at).copied() else {
-                return self.err(false, "Trailing regex escape.");
+                return self.err(
+                    false,
+                    r#"Trailing regex escape. For one backslash, write four in the quotes: "\\\\"."#,
+                );
             };
             self.at += 1;
             if "dDsSwWhHvV".contains(c) {

@@ -6147,7 +6147,7 @@ impl InventoryState {
         Ok(self.await_scout(plan))
     }
     /// Prepares the census unless `rerun` is false and a capture of the same environment and
-    /// arguments is saved. The host budget is not part of that identity.
+    /// arguments is saved. The time limit is not part of that identity.
     pub fn prepare_scout_request(
         &mut self,
         environment: EnvironmentId,
@@ -6187,7 +6187,7 @@ impl InventoryState {
     ) -> Result<ScoutPlan, Diagnostic> {
         if self.discovery_mode == DiscoveryMode::Quick && max_seconds.is_none() {
             return Err(fail(
-                "Quick scouting requires an explicit host search budget of 1..600 seconds.",
+                "Quick scouting requires `max_seconds` from 1 to 600, the time limit of its one search.",
             ));
         }
         let environment = environment::normalize_identity(environment)?;
@@ -6225,7 +6225,7 @@ impl InventoryState {
         validate_scout_plan(plan)?;
         if self.discovery_mode == DiscoveryMode::Quick && plan.max_seconds.is_none() {
             return Err(fail(
-                "Prepare Quick scouting with an explicit finite host budget before importing its response.",
+                "Prepare Quick scouting with `max_seconds` before importing its response.",
             ));
         }
         if plan.arguments.repository != self.scout_repository(&plan.environment) {
@@ -8372,22 +8372,22 @@ pub fn advise(state: &InventoryState, status: &mut InventoryStatus, retained: Op
     if steps.is_empty() && detail.scout_awaiting_capture {
         steps.push(if !state.scout_plan_matches_target_and_mode() {
             format!(
-                "{}Use prepare-scout for the confirmed target and current mode, with a finite host budget in Quick.",
+                "{}Use prepare-scout for the confirmed target and current mode, with max_seconds in Quick.",
                 if optional_map { "Full-environment map: " } else { "" }
             )
         } else if optional_map {
-            "Full-environment map: Import any saved response with import-scout, or a completed native scout with import-native-scout. The selected scope is complete, so running this census is optional; run the exact plan once only with authorization and a finite host budget.".into()
+            "Full-environment map: Import any saved response with import-scout, or a completed native scout with import-native-scout. The selected scope is complete, so running this census is optional; run the exact plan once only with authorization for its view and window.".into()
         } else {
-            "Import any saved response with import-scout, or a completed native scout with import-native-scout, first. Otherwise confirm whether the search already ran. If it did not, get authorization and run the exact plan once with a finite host budget.".into()
+            "Import any saved response with import-scout, or a completed native scout with import-native-scout, first. Otherwise confirm whether the search already ran. If it did not, run the exact plan once with your search tool. That needs authorization for its view and window, and no proof of a time limit.".into()
         });
     }
     if steps.is_empty() && state.target.is_none() {
         steps.push(if !state.scouting.is_empty() {
             "Use confirm-target (confirm in the menu) to select saved sources. Use expected for known quiet or missing sources, including when the census returned no rows."
         } else if quick {
-            "Confirm CID, cloud, view, UTC window and finite host budget. Use prepare-scout (scout in the menu) for that view, then import-scout before confirm-target. Relay only with explicit authorization."
+            "Confirm CID, cloud, view and UTC window, unless the request names them, and set a time limit. Use prepare-scout (scout in the menu) for that view, then import-scout before confirm-target. Relay only with authorization for that view and window."
         } else {
-            "Choose Quick in Settings for a restricted view. Full scouting needs explicit search-all authorization even for a named view. Full mapping needs NGSIEM Parsers: READ or saved parser responses. Confirm CID, cloud, view, UTC window and finite host budget. Use prepare-scout (scout in the menu), then import-scout before confirm-target. With API credentials, use prepare-native-scout and import-native-scout instead."
+            "Choose Quick in Settings for a restricted view. Full scouting needs explicit search-all authorization even for a named view. Full mapping needs NGSIEM Parsers: READ or saved parser responses. Confirm CID, cloud, view and UTC window, unless the request names them, and set a time limit. Use prepare-scout (scout in the menu), then import-scout before confirm-target. With API credentials, use prepare-native-scout and import-native-scout instead."
         }.into());
     }
     let blocked = !steps.is_empty();

@@ -6406,6 +6406,7 @@ fn action_brief(action: &Value) -> Value {
                 terminal.clone()
             } else if diagnostic.message.starts_with(mcp::TIME_LIMIT_REACHED)
                 || diagnostic.message == mcp::CANCEL_REQUESTED
+                || diagnostic.code == mcp::SEARCH_ESTIMATE
                 || diagnostic.code == mcp::TIME_ESTIMATE
                 || diagnostic.code == discovery::ACCOUNT_NOTICE
             {
@@ -8288,7 +8289,7 @@ fn apply(
             Ok(
                 match state.prepare_scout_request(environment, start, end, max_seconds, rerun)? {
                     PrepareScoutOutcome::Prepared(plan) => {
-                        json!({"mode":"agent-relayed-mcp","tool":"falcon_search_ngsiem","arguments":plan.arguments,"query_sha256":plan.query_sha256,"search_budget":{"max_queries":1,"max_seconds":plan.max_seconds,"enforced_by":"mcp-host"},"authorization_required":true,"executes_searches":false,"next_action":"This census counts every repository of the view in arguments.repository, not only the ones the user named. Obtain caller authorization for that view and this exact UTC window. Configure the MCP host to enforce one query and an authorized finite time budget, using the displayed max_seconds when present, before running the exact arguments; CQLmatic cannot enforce host elapsed time. Save the entire unedited result and submit import-scout with its path; `arguments` may be omitted, and when given must equal these."})
+                        json!({"mode":"agent-relayed-mcp","tool":"falcon_search_ngsiem","arguments":plan.arguments,"query_sha256":plan.query_sha256,"search_budget":{"max_queries":1,"max_seconds":plan.max_seconds,"enforced_by":"mcp-host"},"authorization_required":true,"executes_searches":false,"next_action":"This census counts every repository of the view in arguments.repository, not only the ones the user named. Obtain caller authorization for that view and this exact UTC window; a request that names both is enough. Run the exact arguments once with your search tool. CQLmatic cannot enforce host elapsed time: the time limit of the tool or of your client is enough and needs no proof. Save the entire unedited result and submit import-scout with its path; `arguments` may be omitted, and when given must equal these."})
                     }
                     PrepareScoutOutcome::Retained(capture) => {
                         json!({"mode":RETAINED_SCOUT_MODE,"retained":true,"arguments":capture.plan.arguments,"query_sha256":capture.plan.query_sha256,"captured":{"retrieved_at":capture.retrieved_at,"rows":capture.row_count,"at_row_ceiling":capture.row_count >= 10_000,"raw_sha256":capture.raw_sha256},"authorization_required":false,"executes_searches":false,"next_action":RETAINED_SCOUT_NEXT})
@@ -11616,7 +11617,7 @@ fn interactive(
             )?;
             output(&extra["arguments"])?;
             notice(&format!(
-                "Limit: 1 search, {} seconds. Your host must enforce it.\nSave the whole response. Then choose Import search results.",
+                "Limit: 1 search, {} seconds. The time limit of the search tool is enough.\nSave the whole response. Then choose Import search results.",
                 extra["search_budget"]["max_seconds"]
             ))?;
         }

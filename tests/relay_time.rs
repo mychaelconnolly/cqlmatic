@@ -549,6 +549,68 @@ fn preparing_a_run_says_when_its_searches_do_not_fit_into_its_time() {
 }
 
 #[test]
+fn preparing_a_run_says_when_it_may_need_more_searches_than_its_limit() {
+    let relay = Relay::new(2, 3600);
+    relay.call(json!({"kind":"pause-discovery"}));
+    relay.call(
+        json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":"sources-and-fields"}),
+    );
+    // These two sources take at most 24 searches each.
+    for (limit, flags) in [
+        (46, &[][..]),
+        (47, &["--brief"]),
+        (48, &[]),
+        (49, &["--brief"]),
+    ] {
+        let mut request = prepare(3600);
+        request["max_queries"] = json!(limit);
+        let output = relay.run(&request, flags);
+        assert!(output.status.success(), "{output:?}");
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let action = &reply["action"];
+        let notices = if flags.is_empty() {
+            &action["relay"]["diagnostics"]
+        } else {
+            &action["diagnostics"]
+        };
+        if limit < 48 {
+            let message = format!(
+                "This run may need up to 48 searches, and max_queries allows {limit}. If it needs more, it fails and its answers are lost. It sends only the searches that it needs. Unless the user set this limit, pause the run before its first search and prepare it again with max_queries 48."
+            );
+            assert_eq!(
+                notices,
+                &json!([{"code":"DISCOVERY_SEARCH_ESTIMATE","severity":"warning","message":message}]),
+                "{reply}"
+            );
+        } else {
+            assert!(
+                notices.as_array().is_none_or(|notices| notices.is_empty()),
+                "{reply}"
+            );
+        }
+        // The next run needs this one to be paused, as the message says.
+        relay.call(json!({"kind":"pause-discovery"}));
+    }
+    // No limit is high enough for these.
+    let mut request = prepare(3600);
+    request["max_queries"] = json!(1000);
+    let relay = Relay::with(42, request.clone());
+    relay.call(json!({"kind":"pause-discovery"}));
+    relay.call(
+        json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":"sources-and-fields"}),
+    );
+    request["max_queries"] = json!(999);
+    let reply = relay.call(request);
+    let notice = &reply["action"]["relay"]["diagnostics"][0];
+    let message = notice["message"].as_str().unwrap();
+    assert!(message.contains("up to 1008 searches"), "{message}");
+    assert!(
+        message.ends_with("prepare it again with fewer sources."),
+        "{message}"
+    );
+}
+
+#[test]
 fn the_cost_shows_the_time_used_and_left() {
     let relay = Relay::new(3, 120);
     let first = relay.next();

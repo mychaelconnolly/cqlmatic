@@ -320,6 +320,25 @@ fn generated_queries_escape_every_character_that_a_query_cannot_hold() {
 }
 
 #[test]
+fn a_value_with_a_star_may_hold_two_backslashes_in_a_row() {
+    for (value, expected) in [
+        (r"*$\\", r"/\A\*\$\\\\\z/"),
+        (r"C:\\Temp\\*", r"/\AC:\\\\Temp\\\\\*\z/"),
+        (r"\\server\share\*", r"/\A\\\\server\\share\\\*\z/"),
+    ] {
+        let result = generate(json!({"mode": "plan", "plan": {
+            "source": {}, "filters": [{"op": "eq", "field": "command", "value": value}]
+        }}));
+        assert_eq!(result.outcome, Outcome::Ready, "{value} {result:?}");
+        let query = result.query.unwrap();
+        assert_eq!(query, format!("command = {expected}"));
+        let request = serde_json::from_value(json!({"schema_version": 1, "query": query}));
+        let checked = app::check(request.unwrap(), None);
+        assert_eq!(checked.outcome, Outcome::Ready, "{checked:?}");
+    }
+}
+
+#[test]
 fn a_backslash_before_an_escaped_character_stays_one_escape() {
     for (pattern, expected) in [
         ("a\\\u{a0}b", r"a\u00A0b"),

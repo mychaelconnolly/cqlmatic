@@ -271,7 +271,7 @@ For Quick, choose the searchable target and depth before starting:
 | Sources only | See which sources have data. |
 | Sources and fields | Also see a sample of fields from each source. |
 
-Confirm the cloud/CID, source IDs, exact target/view, absolute UTC window, finite query/time budgets and authorization before any search. `search-all` is an explicit choice, never automatic authorization. Full scouting emits that target regardless of the saved environment view; without permission for it, use an authorized Quick or selected-source workflow and leave full-map coverage pending. Later query execution must retain its confirmed target and view.
+Confirm the cloud/CID, source IDs, exact target/view, absolute UTC window and authorization before any search. What the user's request names is confirmed. Set finite query/time budgets. `search-all` is an explicit choice, never automatic authorization. Full scouting emits that target regardless of the saved environment view; without permission for it, use an authorized Quick or selected-source workflow and leave full-map coverage pending. Later query execution must retain its confirmed target and view.
 
 **Change mode → Full** lets you switch later without discarding saved evidence. Quick evidence alone does not establish Full completion. See [inventory modes and completion](INVENTORY.md#full-and-quick-discovery).
 

@@ -20,10 +20,10 @@ OPTIONAL ENVIRONMENT INVENTORY  <------------- status --json --brief
   +-> Persistent mode: Full (default) or Quick
   |     Accepted queries -> bounded unverified source/input-field leads
   |     Quick: selected sources -> sources only / sources + fields
-  |     Explicit chosen view or search-all + UTC window + finite host budget
+  |     Explicit chosen view or search-all + UTC window + time limit
   |     Switching to Full retains evidence and opens Full requirements
   |
-  +-> CrowdStrike MCP scouting (one authorized query; host-enforced deadline)
+  +-> CrowdStrike MCP scouting (one authorized query)
   |     Sources + selectors + volume + record kinds + time window
   |                      |
   |                      v

@@ -697,6 +697,12 @@ fn ordinary_phrases_can_start_with_function_names() {
         "neighbor joined",
         "default changed",
         "percentage dropped",
+        "chart values missing",
+        "stats sum mismatch detected",
+        "stats max retries exceeded",
+        "stats min memory reached",
+        "stats of max retries exceeded by user",
+        "stats min max avg",
     ] {
         ready(phrase);
         ready(&format!("ok=1 | {phrase}"));
@@ -709,6 +715,15 @@ fn ordinary_phrases_can_start_with_function_names() {
         "default field=x",
         "session by user",
         "sort opened for root",
+        "stats sum bytes",
+        "stats max bytes by user",
+        "stats sum bytes as total by user",
+        "stats earliest @timestamp latest @timestamp by user",
+        "stats sum bytes avg bytes by user",
+        "stats count avg bytes by host",
+        "stats first user last user by host",
+        "stats sum bytes count by host",
+        "timechart avg cpu max cpu by host",
     ] {
         let query = format!("ok=1 | {phrase}");
         assert!(

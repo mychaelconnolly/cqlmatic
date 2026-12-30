@@ -1598,14 +1598,27 @@ impl SourceTest {
                     return Match::Yes;
                 }
                 let (mut known, complete) = known_tags(source, field);
-                if values.is_empty() || *negative && tag_identity(source, field).is_none() {
-                    return Match::Unknown;
-                }
-                let found = known.any(|value| {
+                let matches = |value: &String| {
                     values
                         .iter()
                         .any(|pattern| filter_text_matches(pattern, value, *ignore_case))
-                });
+                };
+                let open = || values.iter().any(|v| v.contains(['?', '\\']));
+                if values.is_empty() {
+                    return Match::Unknown;
+                }
+                if *negative && tag_identity(source, field).is_none() {
+                    // A complete list confirms an exclusion if it has another value. If it has
+                    // none, no event has the tag, and all of them pass.
+                    let mut known = known.peekable();
+                    let none = known.peek().is_none();
+                    return if complete && (none || !open() && known.any(|value| !matches(value))) {
+                        Match::Yes
+                    } else {
+                        Match::Unknown
+                    };
+                }
+                let found = known.any(matches);
                 // A presence test also reads the field. Its observation can prove presence
                 // without a list of the values, but a complete empty list rules it out.
                 if !complete
@@ -1614,7 +1627,7 @@ impl SourceTest {
                     && values.iter().any(|v| v == "*")
                 {
                     Match::Yes
-                } else if !found && (!complete || values.iter().any(|v| v.contains(['?', '\\']))) {
+                } else if !found && (!complete || open()) {
                     Match::Unknown
                 } else if found != *negative {
                     Match::Yes
@@ -1801,62 +1814,71 @@ impl SourceTest {
         }
     }
 
-    /// The tags that these filters test.
-    fn tags<'a>(&'a self, found: &mut BTreeSet<&'a str>) {
+    /// Calls this for every comparison, with the tag that it tests and the values that it names.
+    fn each_tag<'a>(&'a self, call: &mut impl FnMut(&'a str, &'a [String])) {
         match self {
-            Self::Tag { field, .. } => {
-                found.insert(field);
+            Self::Tag { field, values, .. } => call(field, values),
+            Self::All(parts) | Self::Any(parts) => {
+                parts.iter().for_each(|part| part.each_tag(call))
             }
-            Self::All(parts) | Self::Any(parts) => parts.iter().for_each(|part| part.tags(found)),
             Self::Unknown => {}
         }
     }
 
-    /// Whether an event can pass if the one tag that these filters test has this value.
-    fn passes(&self, value: &str) -> bool {
+    /// Whether an event can pass if this tag has this value, whatever its other tags are. Without
+    /// a value, the tag has one that these filters do not name.
+    fn passes(&self, tag: &str, value: Option<&str>) -> bool {
         match self {
-            Self::All(parts) => parts.iter().all(|part| part.passes(value)),
-            Self::Any(parts) => parts.iter().any(|part| part.passes(value)),
+            Self::All(parts) => parts.iter().all(|part| part.passes(tag, value)),
+            Self::Any(parts) => parts.iter().any(|part| part.passes(tag, value)),
             Self::Tag {
+                field,
                 values,
                 negative,
                 ignore_case,
-                ..
-            } if !values.is_empty() => {
+            } if field == tag && !values.is_empty() => {
                 let open = |text: &String| text.contains(['?', '\\']);
-                let found = |text: &String| filter_text_matches(text, value, *ignore_case);
+                let found = |text: &String| match value {
+                    Some(value) => filter_text_matches(text, value, *ignore_case),
+                    None => !negative && (*ignore_case || text.contains('*')),
+                };
                 values.iter().any(found) != *negative || !negative && values.iter().any(open)
             }
             _ => true,
         }
     }
 
+    /// Whether no event can pass, whatever values the map lists.
+    fn passes_nothing(&self) -> bool {
+        let mut tags = BTreeMap::<_, BTreeSet<_>>::new();
+        self.each_tag(&mut |tag, values| {
+            let named = values.iter().map(|value| Some(value.as_str()));
+            tags.entry(tag).or_default().extend(named.chain([None]));
+        });
+        let mut tags = tags.iter();
+        tags.any(|(tag, values)| values.iter().all(|value| !self.passes(tag, *value)))
+    }
+
     /// Whether none of the values that the map lists for this tag passes, and the list is complete.
     fn leaves_out_listed(&self, source: &environment::LegacySource, tag: &str) -> bool {
         let (known, complete) = known_tags(source, tag);
         let mut known = known.peekable();
-        complete && known.peek().is_some() && !known.any(|value| self.passes(value))
+        complete && known.peek().is_some() && !known.any(|value| self.passes(tag, Some(value)))
     }
 
     /// These filters without the other tags. The map decides whether a comparison of another tag
     /// can pass. `All` of nothing always does, and `Any` of nothing never does.
-    fn only_tag(
-        self: &Rc<Self>,
-        source: &environment::LegacySource,
-        tag: &str,
-        read: &str,
-    ) -> Rc<Self> {
+    fn only_tag(self: &Rc<Self>, source: &environment::LegacySource, tag: &str) -> Rc<Self> {
         let only = |parts: &[Rc<Self>]| {
             let parts = parts.iter();
-            parts.map(|part| part.only_tag(source, tag, read)).collect()
+            parts.map(|part| part.only_tag(source, tag)).collect()
         };
         Rc::new(match &**self {
             Self::All(parts) => Self::All(only(parts)),
             Self::Any(parts) => Self::Any(only(parts)),
             Self::Tag { field, .. } if field == tag => return self.clone(),
             Self::Tag { field, .. }
-                if self.matches(source) == Match::No
-                    || field != read && self.leaves_out_listed(source, field) =>
+                if self.matches(source) == Match::No || self.leaves_out_listed(source, field) =>
             {
                 Self::Any(Vec::new())
             }
@@ -1864,19 +1886,19 @@ impl SourceTest {
         })
     }
 
-    /// A tag for which these filters leave out every value that the map lists for a source. The
-    /// tag that is read counts as known: its values are the evidence for it.
-    fn emptied_tag(
-        self: &Rc<Self>,
-        source: &environment::LegacySource,
-        read: &str,
-    ) -> Option<&str> {
+    /// A tag for which these filters leave out every value that the map lists for a source, if
+    /// possible one for which its own filters do.
+    fn emptied_tag(self: &Rc<Self>, source: &environment::LegacySource) -> Option<&str> {
         let mut tags = BTreeSet::new();
-        self.tags(&mut tags);
-        tags.into_iter().filter(|tag| *tag != read).find(|tag| {
-            self.only_tag(source, tag, read)
-                .leaves_out_listed(source, tag)
-        })
+        self.each_tag(&mut |tag, _| {
+            tags.insert(tag);
+        });
+        let emptied = tags
+            .iter()
+            .find(|tag| self.only_tag(source, tag).leaves_out_listed(source, tag))?;
+        let mut tags = tags.iter();
+        let alone = tags.find(|tag| self.leaves_out_listed(source, tag));
+        Some(alone.unwrap_or(emptied))
     }
 
     // One literal constraint suffices in a conjunction. Every alternative needs one.
@@ -2164,6 +2186,8 @@ struct Requirement {
     field: String,
     written_name: Option<String>,
     case_literals: Vec<String>,
+    /// A comparison or `in()` tests the field here.
+    tested: bool,
     /// The compared texts of which an event must have one. None leaves the comparison open.
     sought: Option<Vec<SoughtValue>>,
     alternative_read: bool,
@@ -2193,6 +2217,17 @@ impl Requirement {
         self.selection.as_ref().is_some_and(|test| {
             self.scope.repo.is_none() && self.scope.type_.is_none() || test.broader_than_exact()
         })
+    }
+
+    /// Whether this read is in an alternative that no event can reach, whatever the map lists. The
+    /// search finds others.
+    fn is_unreachable(&self) -> bool {
+        let nothing = |test: &Option<Rc<SourceTest>>| {
+            let test = test.as_ref();
+            test.is_some_and(|test| test.passes_nothing())
+        };
+        let end = self.search.as_ref().and_then(|end| end.get());
+        nothing(&self.selection) && end.is_some_and(|end| !nothing(&end.selection))
     }
 
     fn named_type_alternatives(&self) -> Option<&Names> {
@@ -3332,6 +3367,7 @@ fn read_requirement(
             field: mapped.clone(),
             written_name: None,
             case_literals,
+            tested: false,
             sought: Some(Vec::new()),
             alternative_read: false,
             derived: if suffix.is_empty() {
@@ -3421,6 +3457,7 @@ fn read_requirement(
         field: field.into(),
         written_name: None,
         case_literals,
+        tested: false,
         sought: Some(Vec::new()),
         alternative_read: false,
         derived,
@@ -3478,6 +3515,7 @@ fn add_array(state: &Flow, array: &str, flat: bool, out: &mut GroundingScan<'_>)
         strict_sources: state.strict_sources.clone(),
         in_selector: state.in_selector.clone(),
         case_literals: Vec::new(),
+        tested: false,
         sought: Some(Vec::new()),
         alternative_read: false,
         derived,
@@ -3530,6 +3568,7 @@ fn unknown_requirement(
         field: field.into(),
         written_name: None,
         case_literals: Vec::new(),
+        tested: false,
         sought: Some(Vec::new()),
         alternative_read: false,
         derived: false,
@@ -4584,6 +4623,7 @@ fn scan_call(
                                 false,
                                 Some(ArrayFieldUse::Filter),
                             );
+                            read.tested = filtering;
                             if filtering && !negated {
                                 read.sought = ignore_case
                                     .filter(|_| {
@@ -4995,6 +5035,7 @@ fn scan_filter_branch(
                 true,
                 Some(ArrayFieldUse::Filter),
             );
+            requirement.tested = true;
             if sought && (*parameterized || !matches!(value, Pattern::Text(_))) {
                 requirement.sought = None;
             }
@@ -6916,6 +6957,20 @@ fn uses_record_kind(pipeline: &Pipeline, field: &str, scope: &Scope) -> bool {
     false
 }
 
+/// Whether this filter leaves out a list of events, as `!=` leaves out one.
+fn leaves_out_events(filter: &Filter) -> bool {
+    match filter {
+        Filter::And(filters) => filters.iter().any(leaves_out_events),
+        Filter::Not(filter) => matches!(&**filter, Filter::Call(call)
+        if crate::catalog::resolve(call).is_some_and(|resolved| {
+            let field = resolved.arguments.get("field");
+            resolved.function.name == "in"
+                && field.is_some_and(|value| fields_of(value) == ["#event_simpleName"])
+        })),
+        _ => false,
+    }
+}
+
 const FEW_KIND_SOURCES: usize = 3;
 
 fn record_kind_gaps(
@@ -6940,6 +6995,8 @@ fn record_kind_gaps(
             _ => None,
         };
         state.restrict_sources(test);
+        with_event.uncertain_source |=
+            matches!(step, Step::Filter(filter) if leaves_out_events(filter));
         match step {
             // `constrain` has read on through the plain filters behind the first one.
             _ if index > 0 && pure(step) && pure(&semantic_steps[index - 1]) => {}
@@ -6975,11 +7032,13 @@ fn record_kind_gaps(
                 && names_scope(source, &state.scope)
                 && state.selection.as_ref().is_none_or(|test| {
                     let matched = test.matches(source);
-                    if exact_scope {
-                        matched != Match::No
-                    } else {
-                        matched == Match::Yes
-                    }
+                    let left_out = context.require_observed && test.emptied_tag(source).is_some();
+                    !left_out
+                        && if exact_scope {
+                            matched != Match::No
+                        } else {
+                            matched == Match::Yes
+                        }
                 })
         })
     {
@@ -7672,6 +7731,23 @@ fn ground(
             Some(selected)
         }
     };
+    // Those reads share this too: for each of these sources, a tag for which the filters leave out
+    // every value that the map lists.
+    let previous_tags = RefCell::new(None);
+    let left_out_tags =
+        |r: &Requirement, sources: &[&environment::LegacySource], test: &Option<Rc<SourceTest>>| {
+            let filters = (r.scope.clone(), r.selection.clone(), test.clone());
+            if let Some((known, tags)) = &*previous_tags.borrow()
+                && known == &filters
+            {
+                return Rc::clone(tags);
+            }
+            let tag = |source| filters.2.as_ref()?.emptied_tag(source);
+            let tags = sources.iter().map(|source| tag(source).map(str::to_owned));
+            let tags = Rc::new(Vec::from_iter(tags));
+            *previous_tags.borrow_mut() = Some((filters, Rc::clone(&tags)));
+            tags
+        };
     let null_on_left = |bare: &language::parser::BareComparison| {
         bare.field.eq_ignore_ascii_case("null") && !query[bare.span.start..].starts_with('"')
     };
@@ -7989,6 +8065,21 @@ fn ground(
                 })
         })
     };
+    // Whether a search finds events that the map lists.
+    let listed = RefCell::new(HashMap::new());
+    let finds_listed = |end: &Rc<SearchSources>| {
+        *listed
+            .borrow_mut()
+            .entry(Rc::as_ptr(end))
+            .or_insert_with(|| {
+                pack_sources.iter().any(|source| {
+                    let finds = |test: &Rc<SourceTest>| {
+                        test.matches(source) != Match::No && test.emptied_tag(source).is_none()
+                    };
+                    overlaps(source, &end.scope) && end.selection.as_ref().is_none_or(finds)
+                })
+            })
+    };
     let mut selected_sources = BTreeMap::new();
     let kind_reads: Vec<_> = reads
         .iter()
@@ -8259,8 +8350,43 @@ fn ground(
             && r.selection
                 .as_ref()
                 .is_some_and(|test| test.tests_tag(&r.field, false));
-        // Sources in which the map saw none of the events that pass. A newer saved search found one.
+        // Sources in which the map saw none of the events that pass. A newer saved search found one,
+        // or the filters leave out every value that the map lists for a tag.
         let mut unseen = HashSet::new();
+        // That tag, if they do so in every source.
+        let mut emptied = None;
+        // Whether this is a test of a tag in such an alternative, and the search finds other events.
+        let mut fits = false;
+        if filtered && !lenient {
+            let shared = |tags: &[Option<String>]| {
+                let first = tags.first()?;
+                first
+                    .clone()
+                    .filter(|_| tags.iter().all(|tag| tag == first))
+            };
+            // If the search finds no event that the map lists, no alternative helps.
+            let end = r.search.as_ref().filter(|_| source_tag && r.tested);
+            let end = end.and_then(|end| end.get());
+            let found = end.is_some_and(finds_listed);
+            let test = end
+                .filter(|_| !found)
+                .map_or(&r.selection, |end| &end.selection);
+            let tags = left_out_tags(&r, &selected, test);
+            fits = found && tags.iter().all(Option::is_some);
+            if tags.iter().any(Option::is_some) && !fits && !r.is_unreachable() {
+                emptied = shared(&tags);
+                if emptied.is_none() {
+                    let mut tags = tags.iter();
+                    selected.retain(|source| {
+                        let left_out = tags.next().is_some_and(|tag| tag.is_some());
+                        if left_out {
+                            unseen.insert(source.id.as_str());
+                        }
+                        !left_out
+                    });
+                }
+            }
+        }
         if filtered {
             let unknown = || {
                 labels(
@@ -8373,16 +8499,15 @@ fn ground(
                 }
             }
             if !lenient {
-                let missing = unknown();
+                let missing = if emptied.is_some() {
+                    labels(selected.iter().copied())
+                } else if fits {
+                    Default::default()
+                } else {
+                    unknown()
+                };
                 // The query names the repository and type of the only selected source, as far as
                 // it has them, and no filter leaves open whether its named event passes.
-                let emptied = match selected.as_slice() {
-                    [source] => r
-                        .selection
-                        .as_ref()
-                        .and_then(|test| test.emptied_tag(source, &r.field)),
-                    _ => None,
-                };
                 let exact = matches!(selected.as_slice(), [source] if {
                     let own = |tag: &str| tag_identity(source, tag).is_some();
                     emptied.is_none()
@@ -8450,11 +8575,27 @@ fn ground(
                         let before = without_found_events.get(&source.id)?;
                         let test = r.selection.as_ref()?;
                         let unseen = test.matches(before) == Match::No
-                            || test.emptied_tag(before, &r.field).is_some();
+                            || test.emptied_tag(before).is_some() && !r.is_unreachable();
                         unseen.then_some(source.id.as_str())
                     }));
                 }
             }
+        }
+        // Every event passes an exclusion if the map found none that has the tag.
+        let untagged = |source: &&environment::LegacySource| {
+            let (mut values, complete) = known_tags(source, &r.field);
+            complete && values.next().is_none() && r.source_match(source) == Match::Yes
+        };
+        if filtered
+            && !lenient
+            && source_tag
+            && r.tested
+            && !selected.is_empty()
+            && selected.iter().all(untagged)
+        {
+            let basis = "no event has it in the measured window, so all events pass".into();
+            record_basis(&mut g, key, basis);
+            continue;
         }
         let compare = pack.is_some() && r.origin == Origin::Deployment;
         let builtin = is_builtin_field(&r.field);
@@ -9124,9 +9265,12 @@ fn ground(
                 let status = field.map(|field| {
                     pack_field_presence(p, field, source, context.accept_partial_coverage)
                 });
+                let (mut values, complete) = known_tags(source, &r.field);
                 match status {
                     Some((Presence::Observed, _)) => {}
                     Some((Presence::Partial, basis)) => partial = Some(basis),
+                    // The map has the complete list of its values, and that is empty.
+                    _ if complete && values.next().is_none() => unlisted += 1,
                     None if records.get(source.id.as_str()).is_none_or(|fields| {
                         matches!(map_field(fields, &read, &r.field), MapField::Unlisted)
                     }) && sampled(source).is_none()

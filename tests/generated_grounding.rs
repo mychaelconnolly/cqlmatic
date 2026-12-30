@@ -359,15 +359,18 @@ fn pack(map: &Seen) -> Pack {
     Pack::new(environment(), "2026-01-10T00:00:00Z".into(), data).unwrap()
 }
 
-/// The map with the complete list of event names for each of its sources. A source that is limited
-/// to one event lists that one.
-fn with_lists(pack: Pack, lists: &[Vec<Name>]) -> Pack {
+/// The map with the complete list of event names for each of its sources, as this query spells
+/// them. A source that is limited to one event lists that one.
+fn with_lists(pack: Pack, lists: &[Vec<Name>], query: &str) -> Pack {
     let mut data = pack.data;
     for (source, list) in iter::zip(&mut data.sources, lists) {
         let event = source["selectors"]["event_family"].as_str();
         let mut names = event.map_or(list.clone(), |event| vec![event]);
         // `spelled` writes one of the names in another way.
-        names.extend(names.contains(&"DnsC").then_some("Dns C?"));
+        let renamed = |name: &&mut &str| **name == "DnsC" && query.contains("Dns C?");
+        for name in names.iter_mut().filter(renamed) {
+            *name = "Dns C?";
+        }
         let names = json!({"field": TAGS[2], "values": names, "truncated": false});
         source["relationship"] = json!({ "record_kinds": [names] });
     }
@@ -722,7 +725,7 @@ fn strict(counts: [u32; 2], fields: Option<Range<usize>>, queries: impl Strategy
             return Ok(false);
         }
         let saved: Vec<_> = results.iter().map(saved).collect();
-        let pack = with_lists(pack(&map), lists.as_deref().unwrap_or_default());
+        let pack = with_lists(pack(&map), lists.as_deref().unwrap_or_default(), &query);
         let result = check(&query, true, &pack, &saved);
         let ready = outcome_without_filter_warnings(&result) == Outcome::Ready;
         prop_assert!(
@@ -771,9 +774,14 @@ fn a_strict_check_needs_a_listed_event_that_the_filters_let_through() {
     let before = prop_oneof![1 => case(drops()), 1 => matched(2, names())];
     let queries = queries(weighted(0.3, before), filter, Just(None));
     let list = subsequence(&["ProcA", "ProcB", "ProcZ", "proca"][..], 1..=2);
-    holds([900, 4], (queries, list), |((query, lets), list)| {
+    let inputs = (queries, any::<bool>(), list);
+    holds([900, 4], inputs, |((text, lets), tag_only, list)| {
+        // Half of the queries read no field but the tag.
+        let reads = READS.iter().filter(|_| tag_only);
+        let text = reads.fold(text, |text, read| text.replace(read, ""));
         // A value that is also the name of a field gets a warning.
-        let query = query.replace("=portNumber", "=web1");
+        let text = text.replace("=portNumber", "=web1");
+        let query = query(&[(text, lets, lets)], false);
         let own = named_source(&query);
         if own == ["", ""] || open(&query) || lets == 0 {
             return Ok(false);
@@ -783,7 +791,7 @@ fn a_strict_check_needs_a_listed_event_that_the_filters_let_through() {
         let result = check(
             &query,
             true,
-            &with_lists(pack, std::slice::from_ref(&list)),
+            &with_lists(pack, std::slice::from_ref(&list), &query),
             &[],
         );
         let ready = outcome_without_filter_warnings(&result) == Outcome::Ready;
@@ -901,7 +909,7 @@ fn a_result_saved_from_a_query_supports_that_query() {
             return Ok(false);
         };
         let map = vec![(source, "", vec![], "unlisted")];
-        let pack = with_lists(pack(&map), list.as_slice());
+        let pack = with_lists(pack(&map), list.as_slice(), &query);
         let result = check(&query, true, &pack, &[saved]);
         let basis = &result.grounding.basis;
         let rests = basis.iter().filter(|x| x.1.contains("query observation"));

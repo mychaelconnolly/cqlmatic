@@ -113,9 +113,12 @@ Every run uses the same inputs. `PROPTEST_RNG_SEED=1 ./dev test --offline --lock
 ```sh
 for run in 1 2 3 4 5 6 7 8 9 10; do
   seed=$(date +%s) && echo "seed $seed"
-  PROPTEST_RNG_SEED=$seed PROPTEST_CASES=100000 ./dev test --release --offline --locked --test 'generated_*' || break
+  PROPTEST_RNG_SEED=$seed PROPTEST_CASES=100000 ./dev test --release --offline --locked \
+    --test 'generated_*' --test invariants --test everyday_slips || break
 done
 ```
+
+`tests/invariants.rs` and `tests/everyday_slips.rs` hold such tests beside ordinary ones. They draw new inputs in every run.
 
 To repeat a failure, set the seed that was printed last and the same `PROPTEST_CASES`.
 

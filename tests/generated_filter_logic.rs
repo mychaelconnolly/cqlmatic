@@ -18,7 +18,7 @@ type Event = [Option<Name>; 4];
 /// The fields. A query cannot write the tag, and only a query writes `kind`.
 const FIELDS: [Name; 4] = ["user", "host", "#type", "kind"];
 /// What an event can have in each field, besides nothing. The tag has one of the first five.
-const VALUES: [Name; 9] = ["al", "bob", "Al", "", "al*", "1", "1.0", "01", "2"];
+const VALUES: [Name; 10] = ["al", "bob", "Al", "", "al*", "1", "1.0", "01", "1.5", "2"];
 
 /// A condition of a filter, with fields as places in `FIELDS`.
 #[derive(Clone, Debug)]
@@ -113,14 +113,17 @@ fn like(pattern: &[u8], text: &[u8]) -> bool {
     }
 }
 
-/// Whether a value passes a comparison other than `!=`. A missing one passes none.
+/// Whether a value passes a comparison other than `!=`. A missing one passes none, and only a number
+/// passes a comparison of numbers.
 fn passes(equal_numbers: bool, op: &str, wanted: &str, value: Option<Name>) -> bool {
     let Some(value) = value else { return false };
     let wanted = wanted.trim_matches('"');
     let numbers = || Some((value.parse::<f64>().ok()?, wanted.parse::<f64>().ok()?));
     match (op, wanted) {
         ("<", _) => numbers().is_some_and(|x| x.0 < x.1),
+        ("<=", _) => numbers().is_some_and(|x| x.0 <= x.1),
         (">", _) => numbers().is_some_and(|x| x.0 > x.1),
+        (">=", _) => numbers().is_some_and(|x| x.0 >= x.1),
         (_, "/^al/") => value.starts_with("al"),
         (_, "/B$/i") => value.ends_with(['b', 'B']),
         _ => {
@@ -313,8 +316,11 @@ fn comparison(fields: Vec<usize>) -> impl Strategy<Value = Cond> {
     let others = vec!["*", "al*", "\"*b\"", "/^al/", "/B$/i"];
     let value = prop_oneof![2 => select(texts), 1 => select(others)];
     let equal = (select(vec!["=", "=", "!="]), value);
-    let number = (select(vec!["<", ">"]), select(vec!["1", "2"]));
-    let test = prop_oneof![8 => equal, 1 => number];
+    let number = (
+        select(vec!["<", "<=", ">", ">="]),
+        select(vec!["1", "1.0", "2"]),
+    );
+    let test = prop_oneof![4 => equal, 1 => number];
     (select(fields), prop::bool::weighted(0.1), test)
         .prop_map(|(field, quoted, (op, value))| Is(field, quoted, op, value))
 }
@@ -481,17 +487,26 @@ fn leaves(step: &Step, field: usize) -> bool {
     }
 }
 
-/// A query is not ready if it asks for two different texts in one field, or that a field is there
-/// and that it is not, and only filters and assignments to other fields stand between the two. Texts
-/// that are the same number are left out.
+/// A query is not ready if it asks for two different texts in one field, for a number that no field
+/// can have, or that a field is there and that it is not, and only filters and assignments to other
+/// fields stand between the two. Texts that are the same number are left out.
 #[test]
 fn two_texts_for_one_field_are_not_ready() {
-    let texts = vec!["al", "\"bob\"", "Al", "\"\"", "1", "\"2\""];
-    let two = subsequence(texts, 2).prop_shuffle();
-    let exists = Just(vec!["*", "not"]).prop_shuffle();
+    let texts = ["al", "\"bob\"", "Al", "\"\"", "1", "\"2\""].map(|text| ("=", text));
+    let two = subsequence(texts.to_vec(), 2).prop_shuffle();
+    let limits = [
+        [("<", "1"), (">", "2")],
+        [("<=", "1"), (">=", "2")],
+        [("<", "2"), (">=", "2")],
+        [("=", "1"), (">", "1")],
+        [("=", "2"), ("<=", "1.0")],
+    ];
+    let limits = select(limits.map(Vec::from).to_vec()).prop_shuffle();
+    let exists = select(vec![("=", "*"), ("<", "2")]);
+    let exists = exists.prop_map(|is| vec![is, ("not", "*")]).prop_shuffle();
     let pair = (
         0..3usize,
-        prop_oneof![2 => two, 1 => exists],
+        prop_oneof![2 => two, 2 => limits, 1 => exists],
         any::<[bool; 2]>(),
     );
     let word = select(vec![" ", " and ", " | "]);
@@ -507,8 +522,8 @@ fn two_texts_for_one_field_are_not_ready() {
             let query = |places: [usize; 2]| {
                 let [first, second] = [0, 1].map(|i| {
                     let is = match values[places[i]] {
-                        "not" => Not(Box::new(Is(field, quoted[i], "=", "*"))),
-                        value => Is(field, quoted[i], "=", value),
+                        ("not", value) => Not(Box::new(Is(field, quoted[i], "=", value))),
+                        (op, value) => Is(field, quoted[i], op, value),
                     };
                     And(" ", beside[i].iter().cloned().chain([is]).collect())
                 });

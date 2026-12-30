@@ -153,16 +153,32 @@ fn simple_identifier(text: &str) -> bool {
     })
 }
 
+/// The fields that every event has.
+fn event_field(name: &str) -> bool {
+    matches!(
+        name,
+        "@timestamp"
+            | "@timestamp.nanos"
+            | "@ingesttimestamp"
+            | "@timezone"
+            | "@rawstring"
+            | "@id"
+            | "#repo"
+            | "#type"
+    )
+}
+
 pub(super) fn field_like_identifier(text: &str) -> bool {
     if let Some(tag) = text.strip_prefix('#') {
         return simple_identifier(tag);
     }
-    simple_identifier(text)
-        && (text.contains(['.', '_'])
-            || text
-                .as_bytes()
-                .windows(2)
-                .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase()))
+    event_field(text)
+        || simple_identifier(text)
+            && (text.contains(['.', '_'])
+                || text
+                    .as_bytes()
+                    .windows(2)
+                    .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase()))
 }
 
 const PARAMETER_DEFAULT: &str = "A parameter default is one word, number or quoted text. For a list, put the brackets around the parameter, as in values=[?{name=\"a\"}].";
@@ -1617,8 +1633,10 @@ impl<'a> Parser<'a> {
                             suffix,
                         )?;
                         let filter = p.and_tail(first, start, 0, suffix)?;
-                        if let Some(filter) = &filter {
-                            p.advise_field_exists_text(filter);
+                        if let Some(filter) = &filter
+                            && !p.advise_field_exists_text(filter)
+                        {
+                            p.advise_event_field_text(start, filter);
                         }
                         Ok(filter.map(Step::Filter))
                     });
@@ -1716,6 +1734,7 @@ impl<'a> Parser<'a> {
                     );
                 }
             }
+            self.advise_event_field_text(first, &filter);
         }
         Ok(Some(Step::Filter(filter)))
     }
@@ -1768,6 +1787,37 @@ impl<'a> Parser<'a> {
             diagnostic,
             unsupported: false,
         }
+    }
+    /// `| @timestamp` searches for that text, which events rarely hold. Another finding of the
+    /// stage has the better advice.
+    fn advise_event_field_text(&mut self, start: usize, filter: &Filter) {
+        let mut terms = self.bare_text_terms.iter();
+        let Some(term) = terms.find(|term| event_field(&self.input[(*term).clone()])) else {
+            return;
+        };
+        let term = term.clone();
+        if self.advisories.iter().any(|advice| {
+            let range = advice.range.as_ref();
+            !advice.informational && range.is_some_and(|range| range.end > start)
+        }) {
+            return;
+        }
+        let name = &self.input[term.clone()];
+        let text = |term: &&Filter| matches!(term, Filter::Text(_));
+        let alone = !matches!(filter, Filter::And(terms) if terms.iter().filter(text).count() > 1);
+        let form = if alone {
+            format!("To require the field, write {name}=*.")
+        } else {
+            // `@rawstring=VALUE` compares the whole event.
+            let value = if name == "@rawstring" {
+                String::new()
+            } else {
+                format!("{name}=VALUE or ")
+            };
+            format!("A filter on the field needs an operator, such as {value}{name}=/REGEX/.")
+        };
+        let message = format!("This searches for the text {name}. {form}");
+        self.advise("CQL_FIELD_EXISTS_TEXT", message, false, Some(term));
     }
     fn advise_field_exists_text(&mut self, filter: &Filter) -> bool {
         let (Filter::And(terms), [field, exists]) = (filter, self.bare_text_terms.as_slice())

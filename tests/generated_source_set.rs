@@ -812,6 +812,7 @@ fn strict_checks_require_the_tags_and_field_on_every_remaining_source() {
         "#Vendor=birch #event.module=mail",
         "in(#Vendor, values=[birch,spruce])",
         "#repo!=lab*",
+        "#Vendor!=hazel",
         "#event.dataset=se*",
     ] {
         let result = check(&map(None), &format!("{filter} | shared=*"), true);
@@ -824,7 +825,8 @@ fn strict_checks_require_the_tags_and_field_on_every_remaining_source() {
     }
     for (pack, query) in [
         (map(Some(1)), "#Vendor=birch | shared=*"),
-        (map(None), "#Vendor!=hazel | shared=*"),
+        (map(Some(1)), "#Vendor!=hazel | shared=*"),
+        (map(None), "#Vendor!=hazel | recipient=*"),
         (map(None), "#Vendor=/bir/ | shared=*"),
         (
             map(None),

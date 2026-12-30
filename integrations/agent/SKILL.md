@@ -37,7 +37,7 @@ Read bundled local guides first. If guidance is missing or unclear and internet 
 
 ## First use or missing map
 
-Basic checking needs no setup or pack. If connection or tool discovery is missing, resume [setup](../../docs/SETUP.md); an already connected host can use `host-managed` and its bound saved tool-discovery report.
+Basic checking needs no setup or pack. If your session has the search tool, a map needs no setup and no saved connection report either. If the connection is missing, resume [setup](../../docs/SETUP.md); an already connected host can use `host-managed` and its bound saved tool-discovery report.
 
 When the user wants a new map and hasn't picked a mode, ask **What should I check?** Use the host's choice picker if available. Otherwise show a numbered list.
 
@@ -49,7 +49,7 @@ Wait for the user to choose. The Full default is not permission. If they choose 
 1. **Sources only** — See which sources have data.
 2. **Sources and fields** — Also see a sample of fields from each source.
 
-Save the selected mode and Quick depth with `set-discovery-mode`. Keep an existing choice when resuming.
+If the user asked for Quick without a depth and isn't there to answer, take **Sources and fields** and say so. Save the selected mode and Quick depth with `set-discovery-mode`. Keep an existing choice when resuming.
 
 For Full, reuse the selected parser source. If unclear, offer a saved device key, an existing key file or saved parser files. MCP sign-in alone can't read parsers. If they lack a key, offer **Help me set up a key**, **Use saved files**, **Switch to Quick**, or **Decide later**. Wait for their choice. For help, follow [parser setup](../../docs/SETUP.md#parser-inventory-is-a-separate-connection) for a separate Falcon client with `NGSIEM Parsers: READ`.
 
@@ -59,7 +59,7 @@ If your session can't access a saved key, guide the user through `cqlmatic env i
 
 For a client that needs `member_cid`, use an existing protected file. After **Use once**, check the latest parser run before attempting another read. After saving, ask them to say **Done**. Never ask for a secret in chat, open a key file or enter keys on their behalf. Saving alone earns no API check. Obtain separate approval before `fetch-parsers-with-saved-key`, with explicit `max_pages`, `max_parsers` and `max_seconds`, using the same inventory and no credentials path. Existing files still work with `fetch-parsers` and `credentials_file`, including optional `member_cid`. Import approved saved responses with `import-parsers`. Review and bind parsers before measuring fields.
 
-For a fresh map, read [inventory](../../docs/INVENTORY.md) and the [mapping checklist](../../docs/MCP-COMPANION.md#agent-mapping-checklist). Confirm the CID, cloud and view with the user. Initialize once, save their mode, then `prepare-scout` → search/import via `import-scout` → `confirm-target` → discovery. A Full scout uses `search-all`: explain that scope and obtain authorization before its search. Quick uses the explicitly chosen view or explicitly authorized `search-all`; confirm sources, absolute UTC window and finite host/query/time budgets. Bind the target before capture. Quick completion covers only the selected scope and depth.
+For a fresh map, read [inventory](../../docs/INVENTORY.md) and the [mapping checklist](../../docs/MCP-COMPANION.md#agent-mapping-checklist). Confirm the CID, cloud, view and window with the user, unless the request names them. Set the query and time limits yourself and report them. Initialize once, save their mode, then `prepare-scout` → search/import via `import-scout` → `confirm-target` → discovery. A Full scout uses `search-all`: explain that scope and obtain authorization before its search. Quick uses the explicitly chosen view or explicitly authorized `search-all`; the time limit of the search tool is enough for the scout. Bind the target before capture. Quick completion covers only the selected scope and depth.
 
 A Falcon MCP user sign-in is tied to one CID and lasts about 12 hours. On reauthentication, have the user choose the map's original CID and confirm it before resuming searches or capture. A view of a parent account can include member accounts.
 

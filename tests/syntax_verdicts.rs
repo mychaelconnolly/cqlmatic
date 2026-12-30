@@ -194,6 +194,78 @@ fn field_exists_text_warning_requires_two_adjacent_bare_terms() {
 }
 
 #[test]
+fn a_built_in_field_on_its_own_is_a_text_search() {
+    let exists = &["CQL_FIELD_EXISTS_TEXT"];
+    assert_check_warnings(
+        "built-in-field-text",
+        &[
+            ("a=1 | @timestamp | count()", exists),
+            ("#type a=1", exists),
+            ("a=1 @id", exists),
+            ("case { @rawstring | b := 1; * }", exists),
+            ("join({ a=1 | @timestamp }, field=b)", exists),
+            ("@timestamp=*", &[]),
+            (r#""@timestamp""#, &[]),
+            ("not @timestamp", &[]),
+            ("@example.com", &[]),
+            ("#general", &[]),
+        ],
+    );
+    let result = check("a=1 | @timestamp | count()");
+    let found = |d: &&Diagnostic| d.code == "CQL_FIELD_EXISTS_TEXT";
+    let diagnostic = result.diagnostics.iter().find(found).unwrap();
+    assert!(diagnostic.message.contains("write @timestamp=*."));
+    let span = diagnostic.span.as_ref().unwrap();
+    assert_eq!((span.start, span.end), (6, 16));
+}
+
+#[test]
+fn a_phrase_with_a_built_in_field_gets_one_finding() {
+    for (query, code, form) in [
+        ("@timestamp gt 0", "CQL_OPERATOR_TEXT", "@timestamp>0."),
+        (
+            "@rawstring contains error",
+            "CQL_OPERATOR_TEXT",
+            "@rawstring=/error/i.",
+        ),
+        ("@rawstring is empty", "CQL_NULL_TEXT", "@rawstring=\"\"."),
+        (
+            "@timestamp exists",
+            "CQL_FIELD_EXISTS_TEXT",
+            "@timestamp=*.",
+        ),
+        (
+            "select @timestamp user",
+            "CQL_BARE_FUNCTION_NAME",
+            "write select()",
+        ),
+        (
+            "sort @timestamp desc",
+            "CQL_BARE_FUNCTION_NAME",
+            "sort(@timestamp, order=desc",
+        ),
+        ("#repo web_logs", "CQL_COMMENT_TEXT", "#repo=web_logs."),
+        (
+            "#repo web_logs | count()",
+            "CQL_FIELD_EXISTS_TEXT",
+            "#repo=VALUE",
+        ),
+        // `@rawstring=VALUE` would compare the whole event.
+        (
+            "@rawstring error | count()",
+            "CQL_FIELD_EXISTS_TEXT",
+            "such as @rawstring=/REGEX/.",
+        ),
+    ] {
+        let mut found = check(query).diagnostics;
+        found.retain(|d| d.severity == Severity::Warning);
+        assert_eq!(found.len(), 1, "{query} {found:?}");
+        assert_eq!(found[0].code, code, "{query}");
+        assert!(found[0].message.contains(form), "{query} {found:?}");
+    }
+}
+
+#[test]
 fn bare_field_name_comparison_warning() {
     let literal = &["CQL_FIELD_COMPARE_LITERAL"];
     assert_check_warnings(
@@ -1701,6 +1773,55 @@ fn quote_boundaries_follow_expression_context() {
 }
 
 #[test]
+fn limits_that_no_number_meets_require_a_fix() {
+    let both = "For numbers outside these limits, write (hour<6 or hour>20). For numbers between them, write hour>6 hour<20.";
+    let either =
+        "One of them may name the wrong field. To match either, write (status=200 or status>=400).";
+    for (query, message) in [
+        ("hour<6 hour>20", both),
+        ("hour<6 | user=* | hour>20", both),
+        (
+            "(hour<6 hour>20) or user=x",
+            "This alternative never matches.",
+        ),
+        ("case { hour<6 hour>20 | low := 1; * }", both),
+        ("status=200 status>=400", either),
+        ("port>5 port<=5", "Keep only the intended condition."),
+        (
+            "port>5 port>9 port<8",
+            "port>9 and port<8 cannot both match.",
+        ),
+        ("port!=* port>5", "both present and absent"),
+    ] {
+        let result = check(query);
+        let found = |d: &&Diagnostic| d.code == "CQL_FILTER_CONTRADICTION";
+        let found: Vec<_> = result.diagnostics.iter().filter(found).collect();
+        assert_eq!(result.outcome, Outcome::NeedsFix, "{query} {result:?}");
+        assert_eq!(found.len(), 1, "{query} {found:?}");
+        assert!(found[0].message.contains(message), "{query} {found:?}");
+    }
+    for query in [
+        "port>=80 port<=80",
+        "x>5 x<6",
+        "x=5 x>=5.0",
+        "x>1e3 x<2000",
+        // A text sets no limit.
+        "x=infinity x<5",
+        // These two round to the same number.
+        "x>1700000000000000000 x<=1700000000000000100",
+        "(hour<6 or hour>20) hour!=3",
+        // An event without the field passes both.
+        "not port<=90 not port>=80",
+        "case { port<80 | low := 1; port>90 | high := 1; * }",
+        "x>90 | x := x/10 | x<80",
+        "port>90 | groupBy(host, function=count(as=port), limit=max) | port<80",
+    ] {
+        let result = check(&format!("{query} | count()"));
+        assert_eq!(result.outcome, Outcome::Ready, "{query} {result:?}");
+    }
+}
+
+#[test]
 fn conflicting_filter_constants_require_a_fix() {
     for (query, code, hint) in [
         (
@@ -2160,6 +2281,8 @@ fn a_regex_that_is_escaped_twice_names_the_single_form() {
         ),
         // Some are escaped more than twice.
         (r"/C:\\\\\\\\Windows/", r"/C:\\Windows/"),
+        // Generation writes a text between these anchors. This is a pattern.
+        (r"/\A.*\\\\cmd\\.exe\z/", r"/\A.*\\cmd\.exe\z/"),
     ] {
         for (before, after) in [
             ("path=", " | count()"),
@@ -2219,6 +2342,8 @@ fn a_regex_that_is_escaped_twice_names_the_single_form() {
         );
     }
     for quiet in [
+        // The text itself has the backslashes.
+        r"path=/\AC:\\\\Temp\\\\\*\z/",
         // A network path starts with two backslashes.
         r"path=/\\\\[^\\]+\\(ADMIN\$|C\$)/",
         r"path=/^\\\\server\\share\\tool\.exe/",
