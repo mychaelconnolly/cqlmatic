@@ -181,10 +181,12 @@ fn case(arm: impl Strategy<Value = Filter>) -> impl Strategy<Value = Filter> {
 }
 
 /// A `match` on this tag, with a comparison of the tag for each arm. An arm takes every event that
-/// it matches, also if it drops them.
+/// it matches, also if it drops them. No arm follows one that takes every event: a check stops such
+/// a query with `CQL_UNREACHABLE_BRANCH`, whatever its evidence is.
 fn matched(tag: usize, arm: impl Strategy<Value = Filter>) -> impl Strategy<Value = Filter> {
     arms(arm).prop_map(move |arms| {
-        let (mut text, mut lets, mut left) = (String::new(), 0, events(tag, |_| true));
+        let all = events(tag, |_| true);
+        let (mut text, mut lets, mut left) = (String::new(), 0, all);
         for ((filter, x, y), passes) in arms {
             let end = ["false", "kind := 1"][usize::from(passes)];
             text += &format!("{filter} => {end}; ");
@@ -192,6 +194,9 @@ fn matched(tag: usize, arm: impl Strategy<Value = Filter>) -> impl Strategy<Valu
                 lets |= left & x;
             }
             left &= y;
+            if x & all == all {
+                break;
+            }
         }
         let text = text.replace(&format!("{}=", TAGS[tag]), "");
         (format!("| {} match {{ {text}}} |", TAGS[tag]), lets, !lets)
