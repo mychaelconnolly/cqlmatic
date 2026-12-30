@@ -543,6 +543,10 @@ fn two_texts_for_one_field_are_not_ready() {
             let place = from_ref(&both).cast();
             let event = run(&both, &[(place, String::new())], [false; 2]).event(place);
             assert!(event.is_none(), "this test is wrong about {text}");
+            // Beside `x=1 x>1`, the other spelling of the number leaves the answer open.
+            if values.iter().all(|value| value.1 == "1") && text.contains("1.0") {
+                return Ok(false);
+            }
             let (result, found) = check(&text)?;
             let blocked = result.outcome == Outcome::NeedsFix;
             prop_assert!(

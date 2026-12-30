@@ -225,15 +225,21 @@ pub(super) enum FilterEdit {
     Blocked,
 }
 
+thread_local! {
+    static CHECKING_EDIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the query at hand only tries out an edit, so that nobody reads advice about it.
+pub(super) fn checking_edit() -> bool {
+    CHECKING_EDIT.get()
+}
+
 pub(super) fn filter_edit(input: &str, range: Range<usize>, replacement: &str) -> FilterEdit {
     if !short(replacement) || input.get(range.clone()).is_none() {
         return FilterEdit::Blocked;
     }
     let mut repaired = input.to_owned();
     repaired.replace_range(range.clone(), replacement);
-    thread_local! {
-        static CHECKING_EDIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
     CHECKING_EDIT.with(|checking| {
         if checking.replace(true) {
             return FilterEdit::Blocked;

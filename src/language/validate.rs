@@ -97,7 +97,7 @@ pub(crate) fn validate_with_evidence(
     query: &str,
     evidence: Evidence<'_>,
 ) -> Report {
-    check(pipeline, query, evidence, true, None)
+    check(pipeline, query, evidence, !advice::checking_edit(), None)
 }
 
 /// Whether the query is accepted, found without advice, so that advice can try what it suggests.

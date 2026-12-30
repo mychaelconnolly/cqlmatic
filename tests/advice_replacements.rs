@@ -2929,3 +2929,17 @@ fn a_sql_statement_gives_its_own_columns_and_keys() {
         );
     }
 }
+
+#[test]
+fn a_correction_for_every_stage_takes_little_time() {
+    let start = std::time::Instant::now();
+    let result = check(&["where x=1"; 100].join(" | "));
+    let time = start.elapsed();
+    let corrected = |diagnostic: &&cqlmatic::contracts::Diagnostic| {
+        diagnostic.code == "CQL_BARE_COMMAND_WORD" && diagnostic.message.contains(" Write x=1.")
+    };
+    let corrected = result.diagnostics.iter().filter(corrected).count();
+    assert_eq!(corrected, 100, "{:?}", result.diagnostics.first());
+    // An unoptimized build needs one to two seconds.
+    assert!(time.as_secs() < 20, "{time:?}");
+}

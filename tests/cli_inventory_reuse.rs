@@ -607,6 +607,8 @@ fn generation_jsonl_and_failed_output_do_not_acknowledge_inventory_work() {
             assert_eq!(failed.status.code(), Some(2), "{failed:?}");
             let error: Value = serde_json::from_slice(&failed.stderr).unwrap();
             assert_eq!(error["code"], "OUTPUT_IO");
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("The command after the pipe"), "{message}");
             let saved: InventoryState = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             assert_eq!(saved.pending_inventory.len(), 2);
             assert!(

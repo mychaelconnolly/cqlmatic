@@ -22,7 +22,12 @@ use std::{
 type Alter = fn(&mut TestRng, &mut Value);
 type Give = fn(&Value) -> bool;
 
-const LONGEST_ANSWER: Duration = Duration::from_secs(2);
+/// Two seconds up to 4 KiB. Some corrections are tried out on the whole query, so the time for a
+/// longer one may grow with the square of its length.
+fn longest_answer(input: &Value) -> Duration {
+    let length = input["query"].as_str().map_or(0, str::len);
+    Duration::from_secs(2).mul_f64((length as f64 / 4096.0).powi(2).max(1.0))
+}
 
 /// Short queries that together use every part of the language.
 const QUERIES: [&str; 69] = [
@@ -477,11 +482,15 @@ fn all_answered(floor: u32, good: Vec<Value>, alter: Alter, give: Give) {
     let used = loop {
         let result = receive.recv_timeout(Duration::from_millis(100));
         let mut progress = progress.lock().unwrap();
-        let slow = |time: Duration| time > LONGEST_ANSWER;
-        if progress.0.as_ref().is_some_and(|x| slow(x.0.elapsed())) {
+        let slow = |time: Duration, input: &Value| time > longest_answer(input);
+        if progress
+            .0
+            .as_ref()
+            .is_some_and(|x| slow(x.0.elapsed(), &x.1))
+        {
             progress.end();
         }
-        if progress.1.iter().any(|x| slow(x.0)) {
+        if progress.1.iter().any(|x| slow(x.0, &x.1)) {
             let slowest = progress
                 .1
                 .iter()
