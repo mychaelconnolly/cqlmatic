@@ -634,6 +634,13 @@ fn a_correlation_aggregate_with_several_rows_shows_a_last_step_that_leaves_one()
         assert!(!message.contains("head"), "{call}: {message}");
         ready(&query(&format!("{first}{rest}")));
     }
+    // With a limit of one, a later filter would test the first row only.
+    let result = check(&query("sort(bytes, limit=10) | user=bob"));
+    let message = &result.diagnostics[0].message;
+    assert!(
+        message.ends_with(" End the query with one aggregate such as count()."),
+        "{message}"
+    );
 }
 
 #[test]

@@ -2075,6 +2075,8 @@ fn a_regex_that_is_escaped_twice_names_the_single_form() {
         r"[\\\/]etc[\\\/]tool\.sh$",
         r"(^|\s)-enc\s+[A-Za-z0-9+\/]{20}",
         r"tool(\.exe)?\s+\/c\s+other",
+        r"(?i)C:\\Temp\\tool\.exe$",
+        r"(?i:C:\\Temp)\\tool\.exe$",
     ] {
         assert!(
             path_warnings(&format!("path=/{right}/i")).is_empty(),
@@ -2101,7 +2103,6 @@ fn a_regex_that_is_escaped_twice_names_the_single_form() {
             r"/\\(Temp|Data\\\\Local\\\\Temp)\\/",
             r"/\\(Temp|Data\\Local\\Temp)\\/",
         ),
-        (r"/\\[A-Z]\\d+\\.exe$/", r"/\\[A-Z]\d+\.exe$/"),
         (r"/bin\\bash\\.exe$/", r"/bin\\bash\.exe$/"),
         (r"/^C:\\bin\\bash\\.exe$/i", r"/^C:\\bin\\bash\.exe$/i"),
         // A network path keeps the two backslashes at its start.
@@ -2116,7 +2117,47 @@ fn a_regex_that_is_escaped_twice_names_the_single_form() {
         (r"/\\tool\\.exe\\s+run/", r"/\\tool\.exe\s+run/"),
         (r"/\\[a-z]+\\[^\\]+\\.exe$/", r"/\\[a-z]+\\[^\\]+\.exe$/"),
         (r"/\\tool(\\.exe)?$/", r"/\\tool(\.exe)?$/"),
-        (r"/\\temp\\.*\\d+\\.log$/", r"/\\temp\\.*\d+\.log$/"),
+        // The account ID starts with a letter that is also an escape, and the brace starts no repeat.
+        (
+            r"/\\USER\\S-1-5-21-\\d+\\Software/",
+            r"/\\USER\\S-1-5-21-\d+\\Software/",
+        ),
+        (
+            r"/\\USER\\S-\\d-\\d+-\\d+\\Software/",
+            r"/\\USER\\S-\d-\d+-\d+\\Software/",
+        ),
+        (
+            r"/CLSID\\\\\\{[0-9A-F-]{36}\\}$/",
+            r"/CLSID\\\{[0-9A-F-]{36}\}$/",
+        ),
+        (
+            r"/(^|\\)System32\\(cmd|other)\\.exe$/",
+            r"/(^|\\)System32\\(cmd|other)\.exe$/",
+        ),
+        // None of these paths is on a network.
+        (r"/^(C|D):\\\\Temp\\tool/", r"/^(C|D):\\Temp\\tool/"),
+        (
+            r"/HKLM:\\\\Software\\Microsoft/",
+            r"/HKLM:\\Software\\Microsoft/",
+        ),
+        (
+            r"/^\\\\Device\\HarddiskVolume\d+\\Windows/",
+            r"/^\\Device\\HarddiskVolume\d+\\Windows/",
+        ),
+        (
+            r"/(^|\\\\)System32\\\\(cmd|other)\\.exe$/",
+            r"/(^|\\)System32\\(cmd|other)\.exe$/",
+        ),
+        // The class holds a quote, a colon and an equals sign, but no JSON key stands before it.
+        (
+            r#"/run["':=]+C:\\\\Windows\\\\Temp/"#,
+            r#"/run["':=]+C:\\Windows\\Temp/"#,
+        ),
+        // `(?:` opens a group. It is not the colon of a JSON key.
+        (
+            r#"/run\s"?\\(?:Temp|Data)\\tool\\.exe/"#,
+            r#"/run\s"?\\(?:Temp|Data)\\tool\.exe/"#,
+        ),
         // Some are escaped more than twice.
         (r"/C:\\\\\\\\Windows/", r"/C:\\Windows/"),
     ] {
@@ -2133,12 +2174,36 @@ fn a_regex_that_is_escaped_twice_names_the_single_form() {
     // These do not tell which backslashes stand for a separator.
     for unclear in [
         r"path=/move\\(\\d+,\s*\\d+\\)/",
+        r"path=/tool\\(1\\)\\.exe$/",
         r"path=/tool(\\[1\\])?\\.exe$/",
         r"path=/\\x64\\d+\\.log$/",
         // `\\b` and `\\n` can be a folder or an escape, and `Windows\\s` a space.
         r"path=/\\bash\\.exe$/",
         r"path=/\\n\\d+\\.txt$/",
         r"path=/C:\\\\Windows\\system32/",
+        r"path=/\\bSystem32\\cmd\\.exe/",
+        // A third backslash can be missing here.
+        r"path=/^C:\\Users\\w+\\Downloads/",
+        r"path=/^CORP\\w+$/",
+        r"path=/^D:\\w+\\tool/",
+        r"path=/\\Users\\[^\\]+\\w+\.exe$/",
+        r"path=/\s\.\\w+\.exe/",
+        r"path=/\\PRINTERS\\d{5}\.SPL$/",
+        r"path=/\\[A-Z]\\d+\\.exe$/",
+        r"path=/\\temp\\.*\\d+\\.log$/",
+        r"path=/\\USER\\S-\\d-\\d+-(\\d+-){1,14}\\d+\\Software/",
+        // Behind the folder, two backslashes can be the start of a network path.
+        r"path=/\\\\[^\\]+\\\\ADMIN\$/",
+        r"path=/C:\\Users\\[^\\]+\\\\AppData\\Local/",
+        r"path=/\\Users\\(?<user>[^\\]+)\\\\Downloads\\/",
+        // The start can be meant for a network path.
+        r"path=/\s\\\\10\.1\.2\.3\\\\C\$/",
+        r"path=/^\\\\server\\\\share/",
+        r#"path=/"\\\\server\\\\share\\\\report\.xlsx"/"#,
+        // `\\~`, `\\"` and `\\$` can stand for a separator and the next character.
+        r"path=/\\.\\~\\$\\w+\\.docx$/",
+        r#"path=/C:\\\\(Temp|Data)\\"/"#,
+        r"path=/C:\\\\(Temp|Data)\\$/",
         // Four backslashes are too many for a separator and the escape behind it.
         r"path=/\\tool\\\\.exe$/",
         r"path=/\\\\Temp\\\\d+\\.log/",
@@ -2160,7 +2225,16 @@ fn a_regex_that_is_escaped_twice_names_the_single_form() {
         r"path=/copy\s+\\\\.*\\share/",
         r"path=/copy\s+.{0,8}\\\\/",
         r"path=/file:\\\\server/",
+        r"path=/copy\s+\S+\s+\\\\server\\share/",
+        r"path=/C:\\Temp\\.*\\\\server\\share/",
         r"path=/\\\\srv\.sh\\share/",
+        r"path=/(?i)\\\\[^\\]+\\ADMIN\$/",
+        r"path=/(?i:\\\\server\\share)/",
+        r#"path=/["'\s]\\\\[^\\]+\\[A-Z]\$/"#,
+        r#"path=/\s["']?\\\\[^\\]+\\tool\.exe/"#,
+        r#"path=/(^|[\s"'=])\\\\[^\\\s]+\\share/"#,
+        r#"path=/(?<=[\s"])\\\\server\\share/"#,
+        r"path=/(?<![\w\\])\\\\server\\share/",
         // The second backslash is optional, or one of two alternatives.
         r"path=/Windows\\\\?System32/",
         r"path=/Windows\\{1,2}System32/",
@@ -2184,6 +2258,14 @@ fn a_regex_that_is_escaped_twice_names_the_single_form() {
         // So has a field with JSON text, for which the regex names a key.
         r#"requestBody=/"path":"C:\\\\Windows\\\\System32/i"#,
         r#"requestBody=/"path"\s*:\s*"C:\\\\Windows/"#,
+        r#"requestBody=/"path"\s?:\s?"C:\\\\Windows/"#,
+        r#"requestBody=/["']path["']\s*:\s*["']C:\\\\Windows/"#,
+        r#"requestBody=/"path"[: ]+"C:\\\\Windows/"#,
+        r#"requestBody=/"path"\s{0,2}:\s{0,2}"C:\\\\Windows/"#,
+        r#"requestBody=/"path"(\s*):(\s*)"C:\\\\Windows/"#,
+        r#"requestBody=/"path"\W+C:\\\\Windows/"#,
+        r#"requestBody=/"path"[^"]+"C:\\\\Windows/"#,
+        r#"requestBody=/"path".*C:\\\\Windows/"#,
     ] {
         assert!(path_warnings(quiet).is_empty(), "{quiet}");
     }

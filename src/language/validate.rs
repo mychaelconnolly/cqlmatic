@@ -8900,17 +8900,22 @@ impl Checker<'_> {
                 match ends_in_one_row(pipeline) {
                     Some(true) => {}
                     Some(false) => {
-                        // After sort() and table(), head(1) returns the newest row and not the first.
-                        let first = list_step(pipeline).and_then(|index| match &pipeline.steps[index] {
+                        // After sort() and table(), head(1) returns the newest row and not the first. With a
+                        // limit of one, a later filter would test only the first row.
+                        let ordered = list_step(pipeline).and_then(|index| match &pipeline.steps[index] {
                             Step::Call(call) if matches!(catalog::resolve(call)?.function.name, "sort" | "table") => {
-                                super::advice::ordered_rows(call, call, "head", 1, |_| true)
+                                Some((call, pipeline.steps[index + 1..].iter().all(retains_rows)))
                             }
                             _ => None,
                         });
-                        let end = first.map_or_else(
-                            || "End the query with one aggregate such as count(), or with head(1).".into(),
-                            |first| format!("For the first row, write {first}. For one result from all rows, end the query with an aggregate such as count()."),
-                        );
+                        let first = ordered.filter(|(_, kept)| *kept).and_then(|(call, _)| {
+                            super::advice::ordered_rows(call, call, "head", 1, |_| true)
+                        });
+                        let end = match first {
+                            Some(first) => format!("For the first row, write {first}. For one result from all rows, end the query with an aggregate such as count()."),
+                            None if ordered.is_some() => "End the query with one aggregate such as count().".into(),
+                            None => "End the query with one aggregate such as count(), or with head(1).".into(),
+                        };
                         self.emit("CQL_CORRELATION_BRANCH",format!("An aggregation query of correlate() must return at most one event, and the last step that sets the number of rows here can return several. {end}"),Some(call),false);
                     }
                     None => self.unsupported("CQL_UNSUPPORTED_CORRELATION_ROWS","The aggregation pipeline must be statically bounded to at most one output row; use a qualified scalar aggregate or explicit head(1).",Some(call),false),
@@ -15069,10 +15074,20 @@ fn regex_path_escape(pattern: &str) -> Option<char> {
 
 /// Whether the pattern looks for a JSON key, as in `"path":"C:\\\\Temp`. The text behind it is escaped.
 fn finds_json_key(pattern: &str) -> bool {
-    pattern.match_indices('"').any(|(at, _)| {
-        pattern[at + 1..]
-            .trim_start_matches([' ', '\\', 's', '*', '+'])
+    let pattern = pattern.replace("(?:", "(");
+    pattern.match_indices(['"', '\'']).any(|(at, _)| {
+        let (before, mut after) = (&pattern[..at], &pattern[at + 1..]);
+        // `["']` is a quote as well.
+        if before.rfind('[') > before.rfind(']') {
+            after = after.split_once(']').map_or("", |(_, after)| after);
+        }
+        let quoted = before.trim_end_matches(['[', '\\']);
+        let start = quoted.trim_end_matches(|c: char| c.is_alphanumeric() || "_.-@$".contains(c));
+        let word = start.len() < quoted.len() && start.ends_with(['"', '\'', ']']);
+        after
+            .trim_start_matches(|c: char| c.is_ascii_digit() || r" \s*+?()[{},".contains(c))
             .starts_with(':')
+            || word && [r"\W", "[^", "."].iter().any(|gap| after.starts_with(gap))
     })
 }
 
@@ -15105,11 +15120,12 @@ enum Slashes {
     Once,
     /// One separator that is escaped twice, as in `Temp\\\\tool`.
     Twice,
-    /// The start of a network path, or one separator that is escaped twice.
+    /// The start of a network path, or one separator in a pattern where nothing is written once.
     Network,
     /// The escape of the next character, written twice, as in `tool\\.exe`.
     Escape,
-    /// An escape in a pattern where nothing is written once, as in `=\\$value`.
+    /// An escape in a pattern where nothing is written once, as in `=\\$value`. In others, `Temp\\w+`
+    /// can lack a third backslash.
     Sign,
     /// Two readings are usual: `\\bin` can be a folder, and `\b` before `in`.
     Open,
@@ -15164,9 +15180,11 @@ fn half_path_escape(pattern: &str) -> Option<String> {
                     .is_some_and(|end| !end.starts_with(r"\\"))
             })
     }
-    /// `\\d+` stands for `\d+`, and `\\data` for a separator and a name.
+    /// `\\d+` stands for `\d+`, and `\\data` or `\\S-1-5-21` for a separator and a name.
     fn letter_escape(after: &str) -> bool {
-        after.starts_with(|c| "bdswBDSWrntzZ".contains(c)) && !after[1..].starts_with(name_char)
+        after.starts_with(|c| "bdswBDSWrntzZ".contains(c))
+            && !after[1..].starts_with(name_char)
+            && !after.starts_with("S-")
     }
     /// Whether a folder starts here, as in `bin\\data`: a name and one more separator.
     fn folder(after: &str) -> bool {
@@ -15193,33 +15211,84 @@ fn half_path_escape(pattern: &str) -> Option<String> {
         }
         (i + 1).min(bytes.len())
     }
+    /// Where a parenthesis behind `\\` belongs to a group, as in `\\(a|b)` and `(a\\)?`. In `\\(a\\)`,
+    /// both can be escapes.
+    fn grouping_signs(pattern: &str) -> Vec<usize> {
+        let (mut found, mut open, mut at) = (Vec::new(), Vec::new(), 0);
+        while let Some(c) = pattern[at..].chars().next() {
+            let behind = pattern[..at].ends_with('\\');
+            at += match c {
+                '\\' if !pattern[at..].starts_with(r"\\") => {
+                    1 + pattern[at + 1..].chars().next().map_or(0, char::len_utf8)
+                }
+                '\\' => 2,
+                '[' => class_length(&pattern[at..]),
+                _ => {
+                    match c {
+                        '(' => open.push((at, behind)),
+                        ')' => match open.pop() {
+                            Some((start, true)) if !behind => found.push(start),
+                            Some((_, false)) if behind => found.push(at),
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                    c.len_utf8()
+                }
+            };
+        }
+        found
+    }
+    /// Whether a class finds the end of a name, as `[\w.-]` and `[^\\\\]` do. A network path can follow
+    /// `["'\s]` or `[^\\]`.
+    fn name_class(class: &str) -> bool {
+        if class.starts_with("[^") {
+            return class.contains(r"\\\\");
+        }
+        let chars = class.trim_matches(['[', ']']).replace('\\', "");
+        ![r"\s", r"\S", r"\W", r"\D", r"\\]"]
+            .iter()
+            .any(|other| class.contains(other))
+            && chars
+                .chars()
+                .all(|c| name_char(c) || "-.%~$(){}".contains(c))
+    }
+    /// The length of a repeat such as `{2,8}`. The brace of a GUID is a character.
+    fn repeat_length(text: &str) -> Option<usize> {
+        let digits = text.strip_prefix('{')?;
+        let end = digits.trim_start_matches(|c: char| c.is_ascii_digit() || c == ',');
+        end.starts_with('}').then_some(text.len() - end.len() + 1)
+    }
+    /// The length of `(`, `(?:`, `(?<name>`, `(?<=` or `(?i)`.
+    fn opening_length(text: &str) -> usize {
+        let kind = text.strip_prefix("(?");
+        let end = kind.and_then(|kind| kind.find([')', ':', '=', '!', '>']));
+        end.map_or(1, |end| end + 3)
+    }
     const X86: &str = r"(x86\\)";
     /// `\w`, `\d` and the signs that a name often ends with.
     const NAME_ESCAPES: &str = "wd)}$-";
-    const NETWORK_START: [&str; 14] = [
-        "^", "(", "|", "\"", "'", "=", ":", ",", ">", " ", r"\s", r"\s+", r"\s*", r"\b",
+    const NETWORK_START: [&str; 15] = [
+        "^", "(", "|", "\"", "'", "=", ":", ",", ">", " ", r"\s", r"\s+", r"\s*", r"\b", "(?i)",
     ];
 
     if pattern.contains(r"\Q") {
         return None;
     }
-    // `\\(a|b)` holds a group. In `\\(a\\)`, both can be escapes.
-    let others = pattern.to_ascii_lowercase().replace(r"\\(x86\\)", "");
-    let escaped = |sign: char| {
-        others
-            .match_indices(r"\\")
-            .any(|(at, _)| !others[..at].ends_with('\\') && others[at + 2..].starts_with(sign))
-    };
-    let both_parentheses = escaped('(') && escaped(')');
-
+    let grouping = grouping_signs(pattern);
     // `shorter` has the parts to write in another way if the separators stand there twice.
     let (mut parts, mut shorter) = (Vec::<String>::new(), Vec::new());
     let mut seen = Vec::new();
     // Whether the pattern escapes something twice for sure, and something once.
     let (mut doubled, mut single) = (false, false);
+    // Whether a network path has to start at a certain place, as in `^\\\\srv`.
+    let mut bound = false;
     let (mut rest, mut last, mut behind_escape) = (pattern, None, false);
-    // Whether the pattern before this place finds the end of a name, as in `Volume\d+` or `(a|b)`.
-    let mut behind_name = false;
+    // Whether the pattern before this place finds the end of a name, as in `Volume\d+` or `(a|b)`,
+    // or a folder: `\\[^\\]+`.
+    let (mut behind_name, mut behind_folder) = (false, false);
+    // For each open group, whether it is a lookaround.
+    let mut groups = Vec::new();
     while let Some(c) = rest.chars().next() {
         let after = rest.trim_start_matches(r"\\");
         let pairs = (rest.len() - after.len()) / 2;
@@ -15251,25 +15320,39 @@ fn half_path_escape(pattern: &str) -> Option<String> {
                 inside = &after[escape..];
             }
             shorter.push((parts.len(), written + inside));
+            let mut before = parts.iter().rev().skip_while(|part| part.starts_with('('));
+            behind_folder = class.starts_with("[^")
+                && class.contains(r"\\")
+                && before.next().is_some_and(|part| part.ends_with(r"\\"));
             parts.push(class.into());
-            behind_name = !class.starts_with("[^") || class.contains(r"\\");
+            behind_name = name_class(class);
+            (rest, last, behind_escape) = (next, None, false);
+            continue;
+        }
+        if pairs == 0 && c == '(' {
+            let (open, next) = rest.split_at(opening_length(rest));
+            // `(?i)` finds no text.
+            if !open.ends_with(')') {
+                groups.push(["(?=", "(?!", "(?<=", "(?<!"].contains(&open));
+                behind_name = false;
+            }
+            parts.push(open.into());
             (rest, last, behind_escape) = (next, None, false);
             continue;
         }
         if pairs == 0 {
             let escape = if c == '\\' { 1 } else { 0 };
-            // `{2,8}` is one step.
-            let repeat = rest.strip_prefix('{').and_then(|text| {
-                let end = text.trim_start_matches(|c: char| c.is_ascii_digit() || c == ',');
-                end.starts_with('}').then_some(rest.len() - end.len() + 1)
-            });
-            let length = repeat.unwrap_or_else(|| {
+            let length = repeat_length(rest).unwrap_or_else(|| {
                 escape + rest[escape..].chars().next().map_or(0, char::len_utf8)
             });
             let (text, next) = rest.split_at(length);
+            let lookaround = c == ')' && groups.pop() == Some(true);
+            // These belong to what stands before them.
+            let closes = "+*?){".contains(c);
+            behind_folder &= closes && !lookaround;
             behind_name = match c {
+                _ if closes => behind_name && !lookaround,
                 '\\' => NAME_ESCAPES.contains(&text[1..]),
-                '+' | '*' | '?' | ')' | '{' => behind_name,
                 _ => name_char(c) || "%~}-".contains(c),
             };
             // A slash needs its own escape in a literal.
@@ -15281,8 +15364,12 @@ fn half_path_escape(pattern: &str) -> Option<String> {
         }
         let before = &pattern[..pattern.len() - rest.len()];
         let named = last.is_some_and(name_char);
-        let chars = before.chars().collect::<Vec<_>>();
-        let drive = is_drive_prefix(&chars, chars.len());
+        let drive = last == Some(':') && {
+            // `(C|D):` holds drives, and PowerShell has `HKLM:`.
+            let name = before.trim_end_matches([')', ':']).to_ascii_lowercase();
+            let chars: Vec<_> = name.chars().chain([':']).collect();
+            is_drive_prefix(&chars, chars.len()) || name.ends_with("hklm") || name.ends_with("hkcu")
+        };
         rest = after;
         if pairs == 1
             && let Some((name, after)) = after.split_at_checked(X86.len())
@@ -15302,16 +15389,27 @@ fn half_path_escape(pattern: &str) -> Option<String> {
             let sign = after.starts_with('$') && after[1..].starts_with(name_char);
             let start =
                 before.is_empty() || NETWORK_START.iter().any(|text| before.ends_with(text));
-            if after.starts_with(['?', '*', '{']) {
+            let root = [r"device\\", r"registry\\"]
+                .iter()
+                .any(|root| after.to_ascii_lowercase().starts_with(root));
+            if after.starts_with(['?', '*']) || repeat_length(after).is_some() {
                 Slashes::Open
             } else if pairs == 2 && (dot || sign || letter_escape(after)) {
                 doubled |= behind_name || drive;
                 Slashes::Open
-            } else if pairs != 3 && file_name(before, after) || behind_name || drive || pairs > 3 {
+            } else if pairs != 3 && (root || file_name(before, after))
+                || behind_name
+                || drive
+                || pairs > 3
+            {
                 Slashes::Twice
             } else if pairs == 2 && start {
+                // Without a text in front, the pattern `\\srv` finds `\\\\srv` as well.
+                bound |= !before.is_empty() && before != "(?i)" && !after.starts_with(')');
                 Slashes::Network
             } else {
+                // `\\[^\\]+\\\\` can go on with a folder, or with a network path behind a space.
+                doubled |= behind_folder;
                 Slashes::Open
             }
         } else if file {
@@ -15321,7 +15419,15 @@ fn half_path_escape(pattern: &str) -> Option<String> {
             Slashes::Escape
         } else if letter_escape(after) && "dswDSW".contains(&after[..1]) && repeated(&after[1..]) {
             doubled = true;
-            Slashes::Escape
+            // No folder ends in `S-1-5-21-` or in `HarddiskVolume`.
+            let volume = after.starts_with('d') && before.to_ascii_lowercase().ends_with("volume");
+            if after.starts_with('s') || before.ends_with('-') || volume {
+                Slashes::Escape
+            } else if drive || behind_name && after.starts_with(['w', 'S']) {
+                Slashes::Open
+            } else {
+                Slashes::Sign
+            }
         } else if drive {
             Slashes::Once
         } else if letter_escape(after) {
@@ -15335,26 +15441,39 @@ fn half_path_escape(pattern: &str) -> Option<String> {
         } else {
             let certain = match after.chars().next() {
                 None | Some('\\') => !after.starts_with(r"\/"),
-                Some('(' | ')') => !both_parentheses,
+                Some('(' | ')') => grouping.contains(&(pattern.len() - after.len())),
                 Some('[') => {
                     // `\\[1\\]` looks for the text `[1]`.
                     let class = &after[..class_length(after)];
                     class.starts_with("[^") || !class.ends_with(r"\\]")
                 }
                 Some('.') => after[1..].starts_with(['*', '+']),
-                Some('b' | '0'..='9') => named || folder(after),
-                // `Session\sManager` has a space between the words.
+                Some('b') => named,
+                Some('0'..='9') => named || folder(after),
+                // `Session\sManager` and `cmd\.exe\srun\.bat` have a space between the words.
                 Some('s') => {
+                    let ending = before
+                        .rsplit_once('.')
+                        .and_then(|(_, end)| file_ending(end));
                     (file_name(before, after) || folder(after))
                         && !after[1..].starts_with(|c: char| c.is_ascii_uppercase())
+                        && !ending.is_some_and(|end| end.trim_matches([')', '?']).is_empty())
                 }
                 Some(c) => name_char(c) && !code(after) && !behind_escape,
             };
-            // A path can end behind a name, as in `Temp\\"`, and a separator can be optional: `\\?`.
-            // In `\\bData`, the capital letter tells that a word starts there.
-            let sign = after.starts_with('.')
-                || !named && !after.starts_with(|c| name_char(c) || "|?*+{".contains(c))
-                || after.starts_with(['b', 's']) && after[1..].starts_with(char::is_uppercase);
+            // Which signs need an escape. Others, as in `\\~`, stand behind a separator. So can these:
+            // a path ends in `Temp\\"` and in `Temp\\$`.
+            let closed = before.ends_with(|c| name_char(c) || ")]}+*?".contains(c));
+            let next = after.chars().nth(1);
+            let sign = match after.chars().next() {
+                Some('.') => true,
+                Some('"' | '\'') => !closed,
+                Some('$') => !named && !matches!(next, None | Some(')' | '|')),
+                Some('^' | '-' | '(' | ')' | '[' | ']' | '}') => !named,
+                // In `\\bData`, the capital letter tells that a word starts there.
+                Some('b' | 's') => next.is_some_and(char::is_uppercase),
+                _ => false,
+            };
             match (certain, sign) {
                 (true, _) => Slashes::Once,
                 (false, true) => Slashes::Sign,
@@ -15370,12 +15489,10 @@ fn half_path_escape(pattern: &str) -> Option<String> {
             Slashes::Twice => pairs,
             _ => 2 * pairs,
         };
-        if slashes == Slashes::Network {
-            shorter.push((parts.len(), r"\\".into()));
-        }
         seen.push(slashes);
         parts.push(r"\".repeat(count));
-        (last, behind_name, behind_escape) = (None, false, slashes == Slashes::Escape);
+        (last, behind_escape) = (None, slashes == Slashes::Escape);
+        (behind_name, behind_folder) = (false, false);
         if behind_escape {
             // The escaped character is no name for the next separator to follow.
             let (escaped, next) = rest.split_at(rest.chars().next().map_or(0, char::len_utf8));
@@ -15389,13 +15506,13 @@ fn half_path_escape(pattern: &str) -> Option<String> {
     if !doubled && !twice {
         return None;
     }
-    if has(Slashes::Open) || has(Slashes::Network) && !once && !twice {
+    if has(Slashes::Open) || has(Slashes::Network) && !once && (!twice || bound) {
         return Some(String::new());
     }
     if !single && !once {
         return Some(pattern.replace(r"\\", r"\"));
     }
-    if has(Slashes::Sign) {
+    if has(Slashes::Sign) || has(Slashes::Network) && twice {
         return Some(String::new());
     }
     if twice {

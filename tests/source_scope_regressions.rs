@@ -1268,8 +1268,17 @@ fn filters_that_leave_out_every_listed_value_leave_no_evidence() {
             "#event_simpleName",
         ),
         ("#Vendor!=acme | #Vendor!=other", "#Vendor"),
+        ("#Vendor=ac* | #Vendor!=acme", "#Vendor"),
+        (
+            "NOT (#repo=scope_example and #event_simpleName=EventA)",
+            "#event_simpleName",
+        ),
         (
             "#Vendor match { acme => false; other => false; * => * }",
+            "#Vendor",
+        ),
+        (
+            "(#Vendor!=acme and #Vendor!=other) or #event_simpleName!=EventA",
             "#Vendor",
         ),
     ] {
@@ -1283,13 +1292,132 @@ fn filters_that_leave_out_every_listed_value_leave_no_evidence() {
     }
     for filters in [
         "#Vendor!=acme",
+        "#Vendor!=acme or #event_simpleName!=EventA",
         "#Vendor match { acme => false; * => * }",
         // The map does not have all values of this tag.
         "#Cut!=one",
+        "#Vendor=/^ac/ | #Vendor!=acme",
         // A case drops nothing with false.
         "case { #event_simpleName=EventA | false; * }",
+        "case { #event_simpleName!=EventA | false; * }",
     ] {
         assert_eq!(basis(filters), OBSERVED, "{filters}");
+    }
+}
+
+#[test]
+fn an_alternative_that_excludes_every_listed_value_does_not_stop_the_query() {
+    let mut data = data();
+    data.sources[0]["relationship"] = json!({"record_kinds": [
+        {"field": "#Vendor", "values": ["acme"], "truncated": false},
+    ]});
+    data.fields.push(observation(SOURCE, "#Vendor"));
+    let pack = pack(data);
+    for (filters, ready) in [
+        ("#Vendor!=acme or aid=x", true),
+        ("case { !in(#Vendor, values=[acme]); aid=x }", true),
+        ("NOT (#Vendor=acme and NOT aid=x)", true),
+        (
+            "case { #Vendor!=acme | kind := \"new\"; * | kind := \"known\" }",
+            true,
+        ),
+        (
+            "case { #Vendor=acme | kind := 1; #Vendor!=acme | kind := 2 }",
+            true,
+        ),
+        ("#Vendor!=acme", false),
+        // Only events that the map does not know reach this read of the field.
+        ("(#Vendor!=acme and aid=y) or #Vendor=acme", false),
+        // The map has all values, and this one is not among them.
+        ("#Vendor=acne or aid=x", false),
+    ] {
+        let query = format!("#repo={REPO} | {filters} | aid=* | count()");
+        let result = check(&query, &pack);
+        assert_eq!(
+            result.outcome == Outcome::Ready,
+            ready,
+            "{query}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_newer_saved_result_adds_its_event_to_the_list_of_the_map() {
+    let saved = saved_result("#event_simpleName=EventB host=*", "host");
+    // The saved search ends on 2026-01-02. The date of an undated list is that of the map.
+    for (window, newer) in [
+        (Some("2025-12-30T00:00:00Z/2025-12-31T00:00:00Z"), true),
+        (None, false),
+    ] {
+        let mut data = data();
+        for dated in [&mut data.sources[0]["evidence"], &mut data.provenance[0]] {
+            dated["observation_window"] = json!(window);
+        }
+        data.sources[0]["relationship"] = json!({"record_kinds": [
+            {"field": "#event_simpleName", "values": ["EventA"], "truncated": false}
+        ]});
+        let pack = pack(data);
+        for (filters, found) in [
+            ("#event_simpleName=EventB", newer),
+            ("#event_simpleName!=EventA", newer),
+            ("#event_simpleName match { EventA => false; * => * }", newer),
+            ("#event_simpleName=EventC", false),
+            ("#event_simpleName=EventA", false),
+        ] {
+            let query = format!("#repo={REPO} | {filters} | host=* | count()");
+            assert_strict(&query, &pack, &saved, found);
+        }
+        // The map saw this field, but not in such an event.
+        let query = format!("#repo={REPO} | #event_simpleName=EventB | aid=* | count()");
+        assert_strict(&query, &pack, &saved, false);
+        for (event, listed) in [("EventA", true), ("EventB", newer), ("EventC", false)] {
+            let query = format!("#repo={REPO} #event_simpleName={event} | count()");
+            let result = check_ordinary(&query, &pack, std::slice::from_ref(&saved));
+            let unlisted = format!("The map does not list #event_simpleName={event}.");
+            let mut messages = result.diagnostics.iter().map(|d| &d.message);
+            assert_eq!(
+                !messages.any(|m| m.starts_with(&unlisted)),
+                listed,
+                "{query}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_newer_result_of_the_same_query_overrules_the_lists_of_the_map() {
+    // The saved search ends on 2026-01-02. The date of an undated list is that of the map.
+    for (window, newer) in [
+        (Some("2025-12-30T00:00:00Z/2025-12-31T00:00:00Z"), true),
+        (None, false),
+    ] {
+        let mut data = data();
+        for dated in [&mut data.sources[0]["evidence"], &mut data.provenance[0]] {
+            dated["observation_window"] = json!(window);
+        }
+        data.sources[0]["relationship"] = json!({"record_kinds": [
+            {"field": "#event_simpleName", "values": ["EventA"], "truncated": false},
+            {"field": "#Vendor", "values": ["acme"], "truncated": false},
+        ]});
+        data.fields.push(observation(SOURCE, "#Vendor"));
+        let pack = pack(data);
+        for filters in [
+            "#Vendor=other",
+            "#Vendor!=acme",
+            "#Vendor=a* #Vendor!=acme",
+            "#event_simpleName=EventA #Vendor=other",
+            "#event_simpleName!=EventA",
+        ] {
+            // The row has the host, and no column for the tag.
+            let saved = saved_result(&format!("{filters} host=*"), "host");
+            let query = format!("#repo={REPO} {filters} host=*");
+            assert_strict(&query, &pack, &saved, newer);
+            assert_strict(&format!("{query} | count()"), &pack, &saved, false);
+        }
+        // The map does not know this tag.
+        let saved = saved_result("#Other=x #Vendor!=acme host=*", "host");
+        let query = format!("#repo={REPO} #Other=x #Vendor!=acme host=*");
+        assert_strict(&query, &pack, &saved, false);
     }
 }
 

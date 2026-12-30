@@ -1437,6 +1437,62 @@ fn known_tags<'a>(
     (identity.into_iter().chain(listed), complete)
 }
 
+/// Whether a saved search is newer than what a map measured for its source.
+fn follows_map(
+    pack: &Pack,
+    source: &environment::LegacySource,
+    observation: &QueryObservation,
+) -> bool {
+    let dates = Vec::from_iter(environment::source_measurement(pack, source));
+    let ids = source.provenance_ids.iter().cloned().collect();
+    measurement_precedes_observation(pack, &ids, &[], &dates, None, observation)
+}
+
+/// The ID that saved searches have for a source of a map.
+fn saved_source_id(source: &environment::LegacySource) -> Option<String> {
+    let selectors = source.selectors.as_ref()?;
+    Some(crate::discovery::source_id(&Scope {
+        repo: selectors.repo.clone(),
+        type_: selectors.type_.clone(),
+        event: None,
+    }))
+}
+
+/// Adds the events that newer saved searches found to the lists that a map has for its sources.
+/// Returns these sources as they were, because the map saw no field in such an event.
+fn list_found_events(
+    map: &mut DecodedPack<'_>,
+    evidence: GroundingEvidence<'_>,
+) -> HashMap<String, environment::LegacySource> {
+    let mut found = HashMap::<&str, Vec<(&String, &QueryObservation)>>::new();
+    let saved = evidence.query_observations.iter();
+    for saved in saved.chain(evidence.captured_observations) {
+        if let Some(event) = &saved.event_family {
+            let events = found.entry(&saved.source_id).or_default();
+            events.push((event, saved));
+        }
+    }
+    let mut unchanged = HashMap::new();
+    for source in map.sources.iter_mut().filter(|_| !found.is_empty()) {
+        let Some(events) = saved_source_id(source).and_then(|id| found.get(id.as_str())) else {
+            continue;
+        };
+        let before = source.clone();
+        let lists = source.relationship.iter_mut();
+        let mut lists = lists.flat_map(|relationship| &mut relationship.record_kinds);
+        let Some(list) = lists.find(|kind| kind.field == "#event_simpleName") else {
+            continue;
+        };
+        for (event, saved) in events {
+            if !list.values.contains(event) && follows_map(map.pack, &before, saved) {
+                list.values.push(event.to_string());
+                unchanged.insert(before.id.clone(), before.clone());
+            }
+        }
+    }
+    unchanged
+}
+
 /// The advice for a filter on texts that are not among all the values the map lists for a field.
 /// The values that look like one of the texts come first, then the most frequent ones. `elsewhere`
 /// holds the other sources that list one of the texts.
@@ -1745,43 +1801,81 @@ impl SourceTest {
         }
     }
 
-    /// The exclusions that every event has to pass.
-    fn exclusions<'a>(&'a self, found: &mut Vec<&'a Self>) {
+    /// The tags that these filters test.
+    fn tags<'a>(&'a self, found: &mut BTreeSet<&'a str>) {
         match self {
-            Self::All(parts) => parts.iter().for_each(|part| part.exclusions(found)),
-            Self::Tag { negative: true, .. } => found.push(self),
-            _ => {}
+            Self::Tag { field, .. } => {
+                found.insert(field);
+            }
+            Self::All(parts) | Self::Any(parts) => parts.iter().for_each(|part| part.tags(found)),
+            Self::Unknown => {}
         }
     }
 
-    /// A tag for which these filters exclude every value that the map lists for a source.
-    fn emptied_tag(&self, source: &environment::LegacySource) -> Option<&str> {
-        let mut exclusions = Vec::new();
-        self.exclusions(&mut exclusions);
-        let excluded = |tag: &str, value: &str| {
-            exclusions.iter().any(|test| match test {
-                Self::Tag {
-                    field,
-                    values,
-                    ignore_case,
-                    ..
-                } => {
-                    field == tag
-                        && values
-                            .iter()
-                            .any(|pattern| filter_text_matches(pattern, value, *ignore_case))
-                }
-                _ => false,
-            })
+    /// Whether an event can pass if the one tag that these filters test has this value.
+    fn passes(&self, value: &str) -> bool {
+        match self {
+            Self::All(parts) => parts.iter().all(|part| part.passes(value)),
+            Self::Any(parts) => parts.iter().any(|part| part.passes(value)),
+            Self::Tag {
+                values,
+                negative,
+                ignore_case,
+                ..
+            } if !values.is_empty() => {
+                let open = |text: &String| text.contains(['?', '\\']);
+                let found = |text: &String| filter_text_matches(text, value, *ignore_case);
+                values.iter().any(found) != *negative || !negative && values.iter().any(open)
+            }
+            _ => true,
+        }
+    }
+
+    /// Whether none of the values that the map lists for this tag passes, and the list is complete.
+    fn leaves_out_listed(&self, source: &environment::LegacySource, tag: &str) -> bool {
+        let (known, complete) = known_tags(source, tag);
+        let mut known = known.peekable();
+        complete && known.peek().is_some() && !known.any(|value| self.passes(value))
+    }
+
+    /// These filters without the other tags. The map decides whether a comparison of another tag
+    /// can pass. `All` of nothing always does, and `Any` of nothing never does.
+    fn only_tag(
+        self: &Rc<Self>,
+        source: &environment::LegacySource,
+        tag: &str,
+        read: &str,
+    ) -> Rc<Self> {
+        let only = |parts: &[Rc<Self>]| {
+            let parts = parts.iter();
+            parts.map(|part| part.only_tag(source, tag, read)).collect()
         };
-        exclusions.iter().find_map(|test| {
-            let Self::Tag { field, .. } = test else {
-                return None;
-            };
-            let (known, complete) = known_tags(source, field);
-            let mut known = known.peekable();
-            (complete && known.peek().is_some() && known.all(|value| excluded(field, value)))
-                .then_some(field.as_str())
+        Rc::new(match &**self {
+            Self::All(parts) => Self::All(only(parts)),
+            Self::Any(parts) => Self::Any(only(parts)),
+            Self::Tag { field, .. } if field == tag => return self.clone(),
+            Self::Tag { field, .. }
+                if self.matches(source) == Match::No
+                    || field != read && self.leaves_out_listed(source, field) =>
+            {
+                Self::Any(Vec::new())
+            }
+            _ => Self::All(Vec::new()),
+        })
+    }
+
+    /// A tag for which these filters leave out every value that the map lists for a source. The
+    /// tag that is read counts as known: its values are the evidence for it.
+    fn emptied_tag(
+        self: &Rc<Self>,
+        source: &environment::LegacySource,
+        read: &str,
+    ) -> Option<&str> {
+        let mut tags = BTreeSet::new();
+        self.tags(&mut tags);
+        tags.into_iter().filter(|tag| *tag != read).find(|tag| {
+            self.only_tag(source, tag, read)
+                .leaves_out_listed(source, tag)
         })
     }
 
@@ -7389,6 +7483,28 @@ fn ground(
             d.decode_needed_fields(&filter);
         }
     }
+    let without_found_events = match (pack.and(decoded.first_mut()), evidence) {
+        (Some(map), Some(evidence)) => list_found_events(map, evidence),
+        _ => HashMap::new(),
+    };
+    // The rows of this very query passed its filters. If they are newer than the map, they overrule
+    // its lists.
+    let own_rows: Vec<_> = evidence
+        .into_iter()
+        .flat_map(|e| e.query_observations.iter().chain(e.captured_observations))
+        .filter(|saved| own_query.as_ref() == Some(&saved.query_sha256))
+        .filter(|saved| {
+            let mut maps = pack.and(decoded.first()).into_iter();
+            maps.all(|map| {
+                let mut sources = map.sources.iter();
+                sources.all(|source| {
+                    saved_source_id(source).as_ref() != Some(&saved.source_id)
+                        || follows_map(map.pack, source, saved)
+                })
+            })
+        })
+        .cloned()
+        .collect();
     let decoded_of = |p: &Pack| {
         decoded
             .iter()
@@ -7917,7 +8033,7 @@ fn ground(
             record_stage(&mut clause_fields, r.field.clone(), r.stage_range);
         }
     }
-    for r in distinct_reads(reads) {
+    for mut r in distinct_reads(reads) {
         if r.alternative_read && r.is_direct_deployment_input() && r.field != "@id" {
             alternative_fields.insert(r.field.clone());
         }
@@ -8143,6 +8259,8 @@ fn ground(
             && r.selection
                 .as_ref()
                 .is_some_and(|test| test.tests_tag(&r.field, false));
+        // Sources in which the map saw none of the events that pass. A newer saved search found one.
+        let mut unseen = HashSet::new();
         if filtered {
             let unknown = || {
                 labels(
@@ -8262,7 +8380,7 @@ fn ground(
                     [source] => r
                         .selection
                         .as_ref()
-                        .and_then(|test| test.emptied_tag(source)),
+                        .and_then(|test| test.emptied_tag(source, &r.field)),
                     _ => None,
                 };
                 let exact = matches!(selected.as_slice(), [source] if {
@@ -8277,22 +8395,64 @@ fn ground(
                         })
                 });
                 if selected.is_empty() || !exact && !missing.is_empty() {
-                    let reason = if selected.is_empty() {
-                        "No mapped source matches these filters.".into()
-                    } else if let Some(tag) = emptied {
-                        format!(
-                            "These filters leave out every value that the map lists for {tag} in {}.",
-                            few(&missing)
-                        )
+                    let own = evidence.map(|evidence| GroundingEvidence {
+                        query_observations: &own_rows,
+                        captured_observations: &[],
+                        ..evidence
+                    });
+                    let basis = if own_rows.is_empty() {
+                        None
+                    } else if is_builtin_field(&r.field) {
+                        Some("language-built-in".into())
                     } else {
-                        format!(
-                            "The map cannot confirm the tag filters for {}. Run field discovery for these sources or use exact source selectors.",
-                            few(&missing)
+                        let own_query = own_query.as_deref();
+                        query_observation_basis(
+                            &r,
+                            &evidence_packs,
+                            own,
+                            context,
+                            own_query,
+                            &mut None,
                         )
+                        .ok()
+                        .flatten()
                     };
-                    record_basis(&mut g, key.clone(), reason);
-                    g.missing.push(key);
-                    continue;
+                    if let Some(basis) = basis {
+                        query_observed |= !is_builtin_field(&r.field);
+                        clause_fields.remove(&r.field);
+                        record_basis(&mut g, key, basis);
+                        continue;
+                    }
+                    if !own_rows.is_empty() && source_tag {
+                        // The rows passed the filter on this tag. The map only has to know the tag.
+                        r.selection = None;
+                    } else {
+                        let reason = if selected.is_empty() {
+                            "No mapped source matches these filters.".into()
+                        } else if let Some(tag) = emptied {
+                            format!(
+                                "These filters leave out every value that the map lists for {tag} in {}.",
+                                few(&missing)
+                            )
+                        } else {
+                            format!(
+                                "The map cannot confirm the tag filters for {}. Run field discovery for these sources or use exact source selectors.",
+                                few(&missing)
+                            )
+                        };
+                        record_basis(&mut g, key.clone(), reason);
+                        g.missing.push(key);
+                        continue;
+                    }
+                }
+                if r.field != "#event_simpleName" {
+                    unseen.extend(selected.iter().filter_map(|source| {
+                        let before = without_found_events.get(&source.id)?;
+                        let test = r.selection.as_ref()?;
+                        let unseen = test.matches(before) == Match::No
+                            || test.emptied_tag(before, &r.field).is_some();
+                        unseen.then_some(source.id.as_str())
+                    }));
                 }
             }
         }
@@ -8917,7 +9077,10 @@ fn ground(
                 sources_by_id
                     .get(f.source_id.as_str())
                     .copied()
-                    .filter(|source| source_matches_requirement(source, &r, !lenient))
+                    .filter(|source| {
+                        source_matches_requirement(source, &r, !lenient)
+                            && !unseen.contains(source.id.as_str())
+                    })
                     .map(|source| {
                         (
                             f,
