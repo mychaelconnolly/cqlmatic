@@ -89,25 +89,39 @@ class UpgradeTests(unittest.TestCase):
 
     def test_routes_each_case_to_its_release_inputs(self):
         archive_case = "genuine_version_0120_upgrade"
+        hosted_case = "genuine_version_020_timed_out_attempt_allows_unrelated_scout"
         earlier_case = "genuine_earlier_upgrade"
         policy_case = "exhaustive_policy_routes"
         writer_case = "genuine_previous_release_resumes"
-        fixture_case = "genuine_version_0119_native_full_checkpoint_adoption"
-        cases = [archive_case, earlier_case, policy_case, writer_case]
+        missing_fixture_case = "genuine_version_0119_native_full_checkpoint_adoption"
+        history_cases = [
+            "genuine_version_020_native_full_checkpoint_adoption",
+            "genuine_version_020_native_proof_negative_controls",
+            "genuine_version_020_retained_one_shot_inventory_survives_upgrade",
+        ]
+        cases = [archive_case, hosted_case, earlier_case, policy_case, writer_case]
         inventory = self.directory / "inventory_upgrade"
         history = self.directory / "native_history"
+        binary = self.directory / "cqlmatic-0.2.0"
         manifest = self.directory / "Cargo.toml"
+        fixture_env = "CQLMATIC_V020_NATIVE_HISTORY_DIR"
         output = io.StringIO()
 
         with (
-            patch.dict(os.environ, {upgrade_tests.PREVIOUS_MANIFEST: "stale"}, clear=True),
+            patch.dict(os.environ, {
+                upgrade_tests.PREVIOUS_MANIFEST: "stale", fixture_env: str(self.directory),
+            }, clear=True),
             patch.object(upgrade_tests.platform, "system", return_value="Linux"),
             patch.object(upgrade_tests.platform, "machine", return_value="x86_64"),
             patch.object(upgrade_tests, "build_harnesses", return_value={
                 ("inventory_upgrade", "test"): inventory, ("native_history", "test"): history,
             }),
-            patch.object(upgrade_tests, "ignored_cases", side_effect=[cases, [fixture_case]]),
-            patch.object(upgrade_tests, "release_binary", side_effect=[self.payload, None, self.payload]) as asset,
+            patch.object(upgrade_tests, "ignored_cases", side_effect=[
+                cases, [missing_fixture_case, *history_cases],
+            ]),
+            patch.object(upgrade_tests, "release_binary", side_effect=[
+                self.payload, binary, None, self.payload,
+            ]) as asset,
             patch.object(upgrade_tests, "previous_manifest", return_value=manifest),
             patch.object(upgrade_tests, "run_cases") as run,
             patch("sys.stdout", output),
@@ -115,16 +129,33 @@ class UpgradeTests(unittest.TestCase):
             upgrade_tests.main()
 
         self.assertEqual(
-            [entry.args[0] for entry in asset.call_args_list], ["0.1.20", "0.1.6", "0.1.7"],
+            [entry.args[0] for entry in asset.call_args_list], ["0.1.20", "0.2.0", "0.1.6", "0.1.7"],
         )
         common_env = run.call_args_list[0].args[2]
         self.assertNotIn(upgrade_tests.PREVIOUS_MANIFEST, common_env)
         self.assertEqual(common_env["CQLMATIC_V0120_BINARY"], str(self.payload))
+        self.assertEqual(common_env["CQLMATIC_V020_BINARY"], str(binary))
+        self.assertEqual(common_env[fixture_env], str(self.directory))
         self.assertEqual(run.call_args_list, [
-            call(inventory, [archive_case, policy_case], common_env),
+            call(inventory, [archive_case, hosted_case, policy_case], common_env),
             call(inventory, [writer_case], {**common_env, upgrade_tests.PREVIOUS_MANIFEST: str(manifest)}),
+            call(history, history_cases, common_env),
         ])
         self.assertIn(f"SKIP {earlier_case}: no Linux x86_64 archive for 0.1.6", output.getvalue())
-        self.assertIn(f"SKIP {fixture_case}: CQLMATIC_V0119_NATIVE_HISTORY_DIR was not supplied",
+        self.assertIn(f"SKIP {missing_fixture_case}: CQLMATIC_V0119_NATIVE_HISTORY_DIR was not supplied",
                       output.getvalue())
-        self.assertIn("3 passed, 2 explicitly skipped", output.getvalue())
+        self.assertIn("7 passed, 2 explicitly skipped", output.getvalue())
+
+    def test_routes_020_native_inputs_by_case(self):
+        fixture = "CQLMATIC_V020_NATIVE_HISTORY_DIR"
+        for target, case, versions in (
+            ("cqlmatic", "import_reuses_retained_pack_and_proof_after_upgrade", ()),
+            ("native_history", "native_full_checkpoint_adoption", ()),
+            ("native_history", "native_proof_negative_controls", ()),
+            ("native_history", "retained_one_shot_inventory_survives_upgrade", ("0.2.0",)),
+        ):
+            with self.subTest(case=case):
+                self.assertEqual(
+                    upgrade_tests.requirements(target, f"module::genuine_version_020_{case}"),
+                    (versions, fixture),
+                )

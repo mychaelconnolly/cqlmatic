@@ -106,24 +106,30 @@ pub fn plan_merge(
     candidate: &Pack,
     skip_conflicts: bool,
 ) -> Result<MergePlan, Diagnostic> {
-    plan_merge_with_owner_evidence(old, candidate, skip_conflicts, |_| {})
+    plan_merge_with_owner_evidence(
+        old,
+        std::borrow::Cow::Borrowed(candidate),
+        skip_conflicts,
+        |_| {},
+    )
 }
 
 pub(crate) fn plan_merge_with_owner_evidence(
     old: Option<&Pack>,
-    candidate: &Pack,
+    candidate: std::borrow::Cow<'_, Pack>,
     skip_conflicts: bool,
     record_owners: impl FnOnce(&mut PackData),
 ) -> Result<MergePlan, Diagnostic> {
     let Some(old) = old else {
         candidate.validate()?;
-        environment::validate_incoming_fields(candidate)?;
+        environment::validate_incoming_fields(&candidate)?;
         return Ok(MergePlan::Updated {
-            pack: Box::new(candidate.clone()),
+            pack: Box::new(candidate.into_owned()),
             notices: Vec::new(),
             skipped: Vec::new(),
         });
     };
+    let candidate = candidate.as_ref();
     if !skip_conflicts {
         return environment::merge_with_notices(old, candidate).map(|(pack, notices)| {
             MergePlan::Updated {

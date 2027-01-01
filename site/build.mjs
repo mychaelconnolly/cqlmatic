@@ -47,6 +47,7 @@ const ASSETS = new Set([
   'favicon.svg', 'theme.js', 'quick-start.js', 'examples.js', 'site.css', 'docs.css', 'github-mark.svg', 'github-mark.LICENSE.txt',
   'agentworks-expert-builder-2026.png', 'setup-discovery-query.png',
   'cqlmatic-benchmark-dark.png', 'cqlmatic-benchmark-light.png',
+  'cqlmatic-performance-dark.png', 'cqlmatic-performance-light.png',
 ]);
 const SOURCE_ROOTS = ['src', 'data', 'schemas', 'examples', 'licenses', 'tests', 'npm', 'tools', '.github'];
 const SOURCE_FILES = new Set([
@@ -56,7 +57,7 @@ const SOURCE_FILES = new Set([
   'site/wrangler.jsonc', 'site/wrangler.docs.jsonc',
 ]);
 const COMPATIBILITY_ANCHORS = new Map([
-  ['README.md', new Map([['try-v020', ['try-v0120', 'try-v0119', 'try-v0118', 'try-v0117', 'try-v0116']]])],
+  ['README.md', new Map([['try-v021', ['try-v020', 'try-v0120', 'try-v0119', 'try-v0118', 'try-v0117', 'try-v0116']]])],
 ]);
 const HTML_TAG = /<[a-z](?:[^>"']|"[^"]*"|'[^']*')*>/gi;
 const escape = value => String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
@@ -263,7 +264,7 @@ function shell({ title, description, route, content, navigation: nav = '', foote
     ${nav ? `<aside class="docs-sidebar">${nav}</aside>` : ''}
     <main id="main" class="docs-main" tabindex="-1">${content}${footer}</main>
   </div>
-  <footer class="site-footer wrap"><p>CQLmatic <span>v0.2.0 documentation</span></p><p><a href="${HOSTS.landing}/">Project home</a> · <a href="${REPOSITORY}">GitHub</a></p></footer>
+  <footer class="site-footer wrap"><p>CQLmatic <span>v0.2.1 documentation</span></p><p><a href="${HOSTS.landing}/">Project home</a> · <a href="${REPOSITORY}">GitHub</a></p></footer>
 </body>
 </html>
 `;
@@ -288,7 +289,7 @@ export function buildSite({ root = ROOT, commit } = {}) {
     for (const document of documents) {
       const content = rewriteHtml(document.html, (href, kind) => resolveLink(root, registry, landing, commit, document, href, kind, assets));
       const html = host === 'landing' ? content : shell({
-        title: document.title, description: `${document.label} for CQLmatic 0.2.0.`, route: document.route,
+        title: document.title, description: `${document.label} for CQLmatic 0.2.1.`, route: document.route,
         navigation: navigation(document.source), content: `<article class="docs-article">${content}</article>`,
         footer: `<p class="docs-source"><a href="${github(commit, document.source)}">View Markdown source</a> · <a href="${github(commit, '', true)}">Source ${commit.slice(0, 12)}</a></p>`,
       });
@@ -299,7 +300,7 @@ export function buildSite({ root = ROOT, commit } = {}) {
   }
   output.set('landing/_redirects', read(root, 'site/public/_redirects'));
   output.set('docs/404.html', Buffer.from(stamp(shell({ title: 'Page not found', description: 'This documentation page could not be found. Return to the CQLmatic documentation index.', route: '/404.html', notFound: true, content: '<article class="docs-article docs-not-found"><h1>That page isn’t here.</h1><p>The address may have changed or the page may not exist.</p><p><a href="/">Return to the documentation index</a></p></article>' }))));
-  output.set('BUILD.json', Buffer.from(`${JSON.stringify({ source_commit: commit, version: '0.2.0', documentation_pages: DOCUMENTS.length, hosts: HOSTS }, null, 2)}\n`));
+  output.set('BUILD.json', Buffer.from(`${JSON.stringify({ source_commit: commit, version: '0.2.1', documentation_pages: DOCUMENTS.length, hosts: HOSTS }, null, 2)}\n`));
   const sums = [...output.keys()].sort().map(path => `${sha256(output.get(path))}  ${path}\n`).join('');
   output.set('SITE-SHA256SUMS', Buffer.from(sums));
   const dist = join(root, 'site/dist');

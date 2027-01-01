@@ -1468,11 +1468,11 @@ fn a_failed_run_is_no_next_step_when_nothing_is_left_to_measure() {
 fn brief_refusals_keep_the_reason_of_an_action_that_takes_no_answer() {
     let dir = Temp::new();
     dir.quick("sources-only", &["synthetic"]);
-    for (max_queries, max_seconds) in [(5000, 60), (10, 0), (10, 7200)] {
+    for (max_queries, max_seconds) in [(10001, 60), (10, 0), (10, 7200)] {
         let mut run = prepare(DAY, max_queries);
         run["max_seconds"] = json!(max_seconds);
         let message = dir.refused(run, true);
-        for range in ["1..1000 queries", "1..3600 seconds"] {
+        for range in ["1..10000 queries", "1..3600 seconds"] {
             assert!(message.contains(range), "{message}");
         }
     }

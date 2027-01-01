@@ -477,8 +477,9 @@ fn native_receipt_header_supported(
         && ([DISCOVERY_ALGORITHM, WIDE_LISTING_DISCOVERY_ALGORITHM].contains(&algorithm)
             && producer == env!("CARGO_PKG_VERSION")
             || retained
-                && algorithm == SHORT_LISTING_DISCOVERY_ALGORITHM
-                && SHORT_LISTING_PRODUCERS.contains(&producer))
+                && ((algorithm == SHORT_LISTING_DISCOVERY_ALGORITHM
+                    && SHORT_LISTING_PRODUCERS.contains(&producer))
+                    || (algorithm == DISCOVERY_ALGORITHM && producer == FIRST_V8_PRODUCER)))
 }
 
 fn one_shot(header: Value, retained: bool) -> Result<Verified, Diagnostic> {
@@ -1139,7 +1140,7 @@ mod tests {
         let query = report.captures[0].probe.query.clone();
         let current = env!("CARGO_PKG_VERSION");
         for producer in [
-            "0.1.16", "0.1.17", "0.1.18", "0.1.19", "0.1.20", current, "999.0.0",
+            "0.1.16", "0.1.17", "0.1.18", "0.1.19", "0.1.20", "0.2.0", current, "999.0.0",
         ] {
             for plan in [
                 DISCOVERY_ALGORITHM,
@@ -1171,6 +1172,7 @@ mod tests {
                     "{producer} {plan}"
                 );
                 let readable = is_current
+                    || plan == DISCOVERY_ALGORITHM && producer == "0.2.0"
                     || plan == SHORT_LISTING_DISCOVERY_ALGORITHM
                         && SHORT_LISTING_PRODUCERS.contains(&producer);
                 assert_eq!(

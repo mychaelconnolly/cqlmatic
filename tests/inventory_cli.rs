@@ -2914,6 +2914,145 @@ fn source_run_request(max_queries: u32) -> Value {
     json!({"kind":"prepare-discovery","start":"2026-01-01T00:00:00Z","end":"2026-01-02T00:00:00Z","max_queries":max_queries,"max_seconds":120})
 }
 
+#[test]
+fn prepare_discovery_sizes_only_an_omitted_query_limit() {
+    let dir = Temp::new();
+    confirm_quick_source(&dir.0, "synthetic");
+    let state_path = dir.0.join("workflow/state.json");
+    let before = fs::read(&state_path).unwrap();
+    let mut request = source_run_request(4);
+    for rejected in [Value::Null, json!(0), json!(10_001)] {
+        let expected = if rejected.is_null() {
+            "max_queries"
+        } else {
+            cqlmatic::discovery::BUDGET_RANGE
+        };
+        request["max_queries"] = rejected;
+        assert_rejected(&dir.0, request.clone(), expected);
+        assert_eq!(fs::read(&state_path).unwrap(), before);
+    }
+    request.as_object_mut().unwrap().remove("max_queries");
+    let prepared = call(&dir.0, request);
+    let relay = &prepared["action"]["relay"];
+    let run = &prepared["status"]["discovery_runs"][0];
+    let checkpoint =
+        cqlmatic::mcp::inspect_state(Path::new(run["state_path"].as_str().unwrap())).unwrap();
+    assert_eq!(relay["cost"]["searches"]["expected_high"], 1, "{relay}");
+    assert_eq!(relay["cost"]["searches"]["used"], 0, "{relay}");
+    assert_eq!(run["max_queries"], 1);
+    assert_eq!(checkpoint.request.max_queries, 1);
+    assert_eq!(checkpoint.request.max_seconds, 120);
+    assert!(!cqlmatic::mcp::has_in_flight(&checkpoint));
+}
+
+#[test]
+fn refused_single_search_guides_a_replacement_with_the_original_limit_choice() {
+    for explicit in [false, true] {
+        let dir = Temp::new();
+        confirm_quick_source(&dir.0, "synthetic");
+        let mut request = source_run_request(1);
+        if !explicit {
+            request.as_object_mut().unwrap().remove("max_queries");
+        }
+        let prepared = call(&dir.0, request.clone());
+        let run = &prepared["status"]["discovery_runs"][0];
+        assert_eq!(run["max_queries"], 1);
+        let probe = call(&dir.0, json!({"kind":"next-probe"}));
+        let refused = fixture(
+            &dir.0,
+            "refused.json",
+            json!({"result":{"error":"Failed to start NGSIEM search: Request failed with status code 403",
+                "details":{"body":{"errors":[{"message":"Synthetic permission refusal"}]},"status_code":403}}}),
+        );
+        let ended = submit_next_answer(&dir.0, &probe, Path::new(&refused));
+        let next = ended["action"]["next_action"].as_str().unwrap();
+        assert!(next.contains("nothing ran"), "{ended}");
+        assert!(next.contains("prepare-discovery"), "{ended}");
+        assert!(
+            next.contains("Keep the user's max_queries if they set one. Otherwise omit it"),
+            "{ended}"
+        );
+        let brief = brief_call(
+            &dir.0,
+            json!({"kind":"discovery-step","run_index":0,"answers":[]}),
+        );
+        assert_eq!(brief["action"]["next_action"], next);
+        let path = run["state_path"].as_str().unwrap();
+        let saved = fs::read(path).unwrap();
+        let replacement = call(&dir.0, request);
+        assert_eq!(replacement["action"]["run_index"], 1);
+        assert_eq!(replacement["status"]["discovery_runs"][1]["max_queries"], 1);
+        assert_eq!(fs::read(path).unwrap(), saved);
+        assert_eq!(
+            relay(&dir.0, replacement, &[], &[], None)["action"]["relay"]["status"],
+            "complete"
+        );
+    }
+}
+
+#[test]
+fn budget_warning_guides_pausing_before_narrowing_with_an_explicit_limit() {
+    for brief in [false, true] {
+        let dir = Temp::new();
+        confirm_two_sources(&dir.0, "sources-and-fields");
+        let mut request = source_run_request(16);
+        request["max_seconds"] = json!(3600);
+        let prepared = if brief {
+            brief_call(&dir.0, request.clone())
+        } else {
+            call(&dir.0, request.clone())
+        };
+        let action = &prepared["action"];
+        let progress = if brief { action } else { &action["relay"] };
+        let searches = &progress["cost"]["searches"];
+        assert!(searches["minimum_all_live"].as_u64().unwrap() <= 16);
+        assert_eq!(searches["below_expected_high"], true);
+        assert_eq!(searches["used"], 0);
+        assert_eq!(
+            progress["diagnostics"][0]["code"],
+            "DISCOVERY_SEARCH_ESTIMATE"
+        );
+        let next = action["next_action"].as_str().unwrap();
+        let (pause, prepare) = next.split_once("prepare-discovery").unwrap();
+        assert!(pause.contains("pause-discovery with run_index=0"), "{next}");
+        assert!(prepare.contains("Keep the user's max_queries"), "{next}");
+
+        let paused = call(&dir.0, json!({"kind":"pause-discovery","run_index":0}));
+        request["source_ids"] = json!([paused["status"]["sources"][0]["source_id"]]);
+        let narrower = call(&dir.0, request);
+        let saved = &narrower["status"]["discovery_runs"];
+        assert_eq!(saved[0]["status"], "paused");
+        assert_eq!(saved[1]["max_queries"], 16);
+        assert_eq!(saved[1]["source_ids"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn prepare_discovery_caps_the_estimated_high_without_reducing_the_scope() {
+    let dir = Temp::new();
+    let expected_sources: Vec<_> = (0..60)
+        .map(|index| json!({"repo":format!("source-{index}")}))
+        .collect();
+    call(
+        &dir.0,
+        json!({"kind":"confirm-target","environment":environment(),"scope":"selected-sources",
+        "context":"Synthetic discovery target","expected_sources":expected_sources}),
+    );
+    let mut request = source_run_request(10_000);
+    request.as_object_mut().unwrap().remove("max_queries");
+    request["value_fields"] = json!(["detail"]);
+    let prepared = call(&dir.0, request);
+    let searches = &prepared["action"]["relay"]["cost"]["searches"];
+    let run = &prepared["status"]["discovery_runs"][0];
+    assert!(searches["expected_high"].as_u64().unwrap() > 10_000);
+    assert!(searches["minimum_all_live"].as_u64().unwrap() <= 10_000);
+    assert_eq!(searches["limit"], 10_000);
+    assert_eq!(searches["below_expected_high"], true);
+    assert_eq!(run["max_queries"], 10_000);
+    assert_eq!(run["source_ids"].as_array().unwrap().len(), 60);
+    assert_eq!(run["value_fields"], json!(["detail"]));
+}
+
 fn completed_legacy_source_run(dir: &Path) -> Value {
     confirm_quick_source(dir, "synthetic");
     let prepared = prepare_source_run(dir);
@@ -3996,6 +4135,13 @@ fn identical_paused_discovery_resumes_its_allowance_instead_of_replacing_it() {
     assert_rejected(
         &dir.0,
         source_run_request(4),
+        "identical discovery request is safely paused",
+    );
+    let mut automatic = source_run_request(4);
+    automatic.as_object_mut().unwrap().remove("max_queries");
+    assert_rejected(
+        &dir.0,
+        automatic,
         "identical discovery request is safely paused",
     );
     assert_eq!(fs::read(&state_path).unwrap(), before);
@@ -7757,7 +7903,7 @@ fn answer_to_paused_run_preserves_discovery_phase_and_can_resume() {
 fn maximum_discovery_query_budget_can_recover_by_selecting_fewer_measurements() {
     let dir = Temp::new();
     confirm_two_sources(&dir.0, "sources-and-fields");
-    let prepared = call(&dir.0, source_run_request(1000));
+    let prepared = call(&dir.0, source_run_request(10_000));
     let checkpoint = Path::new(
         prepared["status"]["discovery_runs"][0]["state_path"]
             .as_str()
@@ -7777,8 +7923,8 @@ fn maximum_discovery_query_budget_can_recover_by_selecting_fewer_measurements() 
     let mut saved: Value = serde_json::from_slice(&fs::read(checkpoint).unwrap()).unwrap();
     let attempt = saved["session"]["attempts"][0].clone();
     assert_eq!(attempt["outcome"], "completed-unusable");
-    // Reproduce a charged allowance without running 1,000 searches.
-    saved["session"]["attempts"] = json!(vec![attempt; 1000]);
+    // Reproduce a charged allowance without running 10,000 searches.
+    saved["session"]["attempts"] = json!(vec![attempt; 10_000]);
     fs::write(checkpoint, serde_json::to_vec(&saved).unwrap()).unwrap();
     call(&dir.0, json!({"kind":"resume-discovery"}));
     let failure = call(&dir.0, json!({"kind":"next-probe","run_index":0}));
@@ -7791,7 +7937,7 @@ fn maximum_discovery_query_budget_can_recover_by_selecting_fewer_measurements() 
         &dir.0,
         json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":"sources-only"}),
     );
-    let fresh = call(&dir.0, source_run_request(1000));
+    let fresh = call(&dir.0, source_run_request(10_000));
     let completed = relay(&dir.0, fresh, &[], &[], None);
     assert_eq!(completed["action"]["relay"]["status"], "complete");
 }

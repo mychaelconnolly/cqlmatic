@@ -335,14 +335,10 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
         ("INVENTORY_INPUT", "Evidence input must differ from inventory state.") => {
             "The evidence and state must be separate files."
         }
-        (
-            "INVENTORY_INPUT",
-            "Cannot resolve evidence path.",
-        ) => "An evidence file is missing or unreadable.",
-        (
-            "INVENTORY_INPUT",
-            UNRESOLVED_DISCOVERY,
-        ) => UNRESOLVED_DISCOVERY,
+        ("INVENTORY_INPUT", "Cannot resolve evidence path.") => {
+            "An evidence file is missing or unreadable."
+        }
+        ("INVENTORY_INPUT", UNRESOLVED_DISCOVERY) => UNRESOLVED_DISCOVERY,
         ("INVENTORY_INPUT" | "INVENTORY_EVIDENCE", inventory::UNRESOLVED_REFRESH) => {
             inventory::UNRESOLVED_REFRESH
         }
@@ -417,9 +413,8 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
             "Reported provider search start must follow exact dispatch and precede settlement.",
         ) => "The reported search start does not fit the attempt.",
         ("INVENTORY_EVIDENCE", message)
-            if message.starts_with(
-                "A lifetime settlement requires host-attested search_started_at.",
-            ) =>
+            if message
+                .starts_with("A lifetime settlement requires host-attested search_started_at.") =>
         {
             "A lifetime settlement needs the host-attested search start."
         }
@@ -496,9 +491,7 @@ fn brief_reason(code: &str, message: &str) -> Option<&'static str> {
             "The active pack was created after the current time."
         }
         ("DISCOVERY_EVIDENCE", msg)
-            if msg.contains(
-                " searches needed when every selected source has events exceed the 1000-query ceiling.",
-            ) =>
+            if msg.ends_with("-query ceiling. Select fewer sources or population fields.") =>
         {
             "The searches needed when every selected source has events exceed the query ceiling."
         }
@@ -2263,8 +2256,7 @@ const ROW_LIMIT_DEADLINE_ACTION: &str =
 /// An earlier release listed a source's fields without a limit, so the same window can work now.
 const EARLIER_LISTING_ACTION: &str = "Prepare a new discovery run with enough time for the selected sources. The same window can work now, because a field listing holds up to 20,000 names.";
 const LEGACY_SEARCH_ACTION: &str = "Confirm the original search outcome with the host. After settlement, prepare a narrower run in a separate inventory.";
-const LARGER_BUDGET_ACTION: &str =
-    "Prepare a new run with a larger max_queries for the full selected scope.";
+const LARGER_BUDGET_ACTION: &str = "Prepare a new run with fewer measurements. Keep any limit the user set. Otherwise omit max_queries for automatic sizing. A larger max_queries requires approval if it exceeds the user's limit.";
 const FEWER_MEASUREMENTS_ACTION: &str = "Prepare a new run with fewer measurements per run.";
 const CURRENT_INVENTORY_ACTION: &str = "Prepare discovery again from the current inventory.";
 const FULL_STEP: &str = "Read the full step output for this run.";
@@ -2843,7 +2835,7 @@ fn failed_source_id(relay: &mcp::State, error: &Diagnostic) -> Option<String> {
 fn query_budget_action(legacy: bool, query_limit: u32) -> &'static str {
     if legacy {
         FULL_STEP
-    } else if query_limit < 1000 {
+    } else if query_limit < discovery::MAX_QUERIES {
         LARGER_BUDGET_ACTION
     } else {
         FEWER_MEASUREMENTS_ACTION
@@ -6109,6 +6101,7 @@ enum DiscoveryStepAdvice {
     Recover,
     LegacyFrontier,
     Reserve,
+    Narrow,
     Resume,
     TimedOut,
     TimedOutAgain,
@@ -6124,14 +6117,16 @@ enum DiscoveryStepAdvice {
 
 /// What `prepare-discovery` needs to measure the same sources again.
 const NEW_RUN_FIELDS: &str =
-    "start, end, max_queries and max_seconds, plus the source_ids and field options of this run";
+    "start, end and max_seconds, plus the source_ids and field options of this run";
+const REPLACEMENT_LIMIT_ADVICE: &str = "Keep the user's max_queries if they set one. Otherwise omit it to size the new run automatically.";
 
 impl DiscoveryStepAdvice {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::Settle,
         Self::Recover,
         Self::LegacyFrontier,
         Self::Reserve,
+        Self::Narrow,
         Self::Resume,
         Self::TimedOut,
         Self::TimedOutAgain,
@@ -6160,32 +6155,35 @@ impl DiscoveryStepAdvice {
             Self::Reserve => format!(
                 "Submit next-probe with run_index={index} to reserve the next probe, or use dispatch-discovery with a probe_id from the full step output."
             ),
+            Self::Narrow => format!(
+                "To narrow the selection, submit pause-discovery with run_index={index} before the first search. Then submit prepare-discovery with the narrower selection. {REPLACEMENT_LIMIT_ADVICE}"
+            ),
             Self::Resume => {
                 format!("Submit resume-discovery with run_index={index} to continue this run.")
             }
             Self::TimedOut => format!(
-                "The last search of run_index={index} timed out. Submit prepare-discovery with a shorter window: {NEW_RUN_FIELDS}. To try the same search once more first, submit resume-discovery with run_index={index}."
+                "The last search of run_index={index} timed out. Submit prepare-discovery with a shorter window: {NEW_RUN_FIELDS}. {REPLACEMENT_LIMIT_ADVICE} To try the same search once more first, submit resume-discovery with run_index={index}."
             ),
             Self::TimedOutAgain => format!(
-                "The last search of run_index={index} timed out, and more searches do not change that. Submit prepare-discovery with a shorter window: {NEW_RUN_FIELDS}."
+                "The last search of run_index={index} timed out, and more searches do not change that. Submit prepare-discovery with a shorter window: {NEW_RUN_FIELDS}. {REPLACEMENT_LIMIT_ADVICE}"
             ),
             Self::RecentTimedOut => format!(
-                "The last search of run_index={index} timed out, although it covers only the last 15 minutes of the window. Submit prepare-discovery with a window that ends at a quieter time or is shorter than 15 minutes: {NEW_RUN_FIELDS}. To try the same search once more first, submit resume-discovery with run_index={index}."
+                "The last search of run_index={index} timed out, although it covers only the last 15 minutes of the window. Submit prepare-discovery with a window that ends at a quieter time or is shorter than 15 minutes: {NEW_RUN_FIELDS}. {REPLACEMENT_LIMIT_ADVICE} To try the same search once more first, submit resume-discovery with run_index={index}."
             ),
             Self::RecentTimedOutAgain => format!(
-                "The last search of run_index={index} timed out, although it covers only the last 15 minutes of the window, and more searches do not change that. Submit prepare-discovery with a window that ends at a quieter time or is shorter than 15 minutes: {NEW_RUN_FIELDS}."
+                "The last search of run_index={index} timed out, although it covers only the last 15 minutes of the window, and more searches do not change that. Submit prepare-discovery with a window that ends at a quieter time or is shorter than 15 minutes: {NEW_RUN_FIELDS}. {REPLACEMENT_LIMIT_ADVICE}"
             ),
             Self::NotStarted => format!(
                 "The search tool refused to start the last search of run_index={index}, so nothing ran. Read its message in the saved result and correct the cause, for example the sign-in, the permission for the confirmed view, a rate limit or the window. Then submit resume-discovery with run_index={index}."
             ),
             Self::NotStartedLast => format!(
-                "The search tool refused to start the last search of run_index={index}, so nothing ran, and this run has no searches left. Read its message in the saved result and correct the cause, for example the sign-in, the permission for the confirmed view, a rate limit or the window. Then submit prepare-discovery: {NEW_RUN_FIELDS}."
+                "The search tool refused to start the last search of run_index={index}, so nothing ran, and this run has no searches left. Read its message in the saved result and correct the cause, for example the sign-in, the permission for the confirmed view, a rate limit or the window. Then submit prepare-discovery with {NEW_RUN_FIELDS}. {REPLACEMENT_LIMIT_ADVICE}"
             ),
             Self::FailedAfterStart => format!(
-                "The last search of run_index={index} started and then failed. Submit resume-discovery with run_index={index} to try it once more. If it fails again, submit prepare-discovery with another window: {NEW_RUN_FIELDS}."
+                "The last search of run_index={index} started and then failed. Submit resume-discovery with run_index={index} to try it once more. If it fails again, submit prepare-discovery with another window: {NEW_RUN_FIELDS}. {REPLACEMENT_LIMIT_ADVICE}"
             ),
             Self::FailedAfterStartAgain => format!(
-                "The last search of run_index={index} started and then failed. Submit prepare-discovery with another window: {NEW_RUN_FIELDS}."
+                "The last search of run_index={index} started and then failed. Submit prepare-discovery with another window: {NEW_RUN_FIELDS}. {REPLACEMENT_LIMIT_ADVICE}"
             ),
             Self::Poll => format!(
                 "Submit next-probe with run_index={index} and no answer, and follow its next_action."
@@ -6390,7 +6388,7 @@ fn action_brief(action: &Value) -> Value {
     .map(|failure| {
         let limit = action["relay"]["cost"]["searches"]["limit"]
             .as_u64()
-            .unwrap_or(1000) as u32;
+            .unwrap_or(u64::from(discovery::MAX_QUERIES)) as u32;
         let (diagnostic, guidance) = relay_failure(&failure, false, limit);
         (failure.code, diagnostic, guidance)
     });
@@ -7404,10 +7402,10 @@ fn preflight_foreign_run(
             value_fields.clone(),
             kind_fields.clone(),
             population_fields.clone(),
-            *max_queries,
+            max_queries.unwrap_or(discovery::MAX_QUERIES),
             *max_seconds,
         )?;
-        if matches_discovery_request(relay, &request)?
+        if matches_discovery_request(relay, &request, max_queries.is_none())?
             && let expected = relay
                 .session
                 .as_ref()
@@ -7431,6 +7429,7 @@ fn preflight_foreign_run(
 fn matches_discovery_request(
     relay: &mcp::State,
     request: &discovery::DiscoverRequest,
+    automatic_query_limit: bool,
 ) -> Result<bool, Diagnostic> {
     use cqlmatic::environment::{exact_time_key, normalize_identity};
 
@@ -7444,6 +7443,9 @@ fn matches_discovery_request(
     retained.start.clone_from(&request.start);
     retained.end.clone_from(&request.end);
     retained.environment = normalize_identity(retained.environment)?;
+    if automatic_query_limit {
+        retained.max_queries = request.max_queries;
+    }
     let serialize = |request: &discovery::DiscoverRequest| {
         serde_json::to_vec(request).map_err(|_| fail("Cannot compare discovery requests."))
     };
@@ -7535,18 +7537,26 @@ fn preflight_prepare_discovery(
     if state.refresh_blocked() {
         return Err(fail(inventory::UNRESOLVED_REFRESH));
     }
-    let request = state.discovery_request(
+    let mut request = state.discovery_request(
         start.clone(),
         end.clone(),
         source_ids,
         value_fields.clone(),
         kind_fields.clone(),
         population_fields.clone(),
-        *max_queries,
+        max_queries.unwrap_or(discovery::MAX_QUERIES),
         *max_seconds,
     )?;
     discovery::check_source_count(&request)?;
-    check_retained_searches_with_prior(state, None, Some(&request), None, now, &mut prior)?;
+    check_retained_searches_with_prior(
+        state,
+        None,
+        Some(&request),
+        max_queries.is_none(),
+        None,
+        now,
+        &mut prior,
+    )?;
     let prior = retained_predecessors(state, &mut prior)?.take_current();
     ensure_reviewed_sources(Some(state), prior.as_ref(), &request)?;
     discovery::admit(
@@ -7554,6 +7564,12 @@ fn preflight_prepare_discovery(
         prior.as_ref().map(|pack| pack.created_at.as_str()),
         now,
     )?;
+    // Admission checked that an all-live run fits under the ceiling before we lower the limit.
+    if max_queries.is_none() {
+        let expected = discovery::expected_searches(&request)
+            .ok_or_else(|| fail("Cannot estimate searches for the selected discovery work."))?;
+        request.max_queries = expected.high.min(discovery::MAX_QUERIES);
+    }
     let Some(prior) = prior else {
         return Ok(Some(PreparedDiscovery {
             request,
@@ -7702,7 +7718,11 @@ fn prepare_discovery(
         events_source_ids: vec![],
     });
     let index = state.discovery_runs.len() - 1;
-    let advice = discovery_step_advice(index, false, false, &output);
+    let advice = if output.cost.searches.below_expected_high == Some(true) {
+        Some(DiscoveryStepAdvice::Narrow.message(index))
+    } else {
+        discovery_step_advice(index, false, false, &output)
+    };
     Ok(json!({"run_index":index,"warning":DISCOVERY_WARNING,"relay":output,"next_action":advice}))
 }
 
@@ -7712,7 +7732,7 @@ fn check_retained_searches(
     selected_run: Option<usize>,
     now: &str,
 ) -> Result<(), Diagnostic> {
-    check_retained_searches_with_prior(state, None, request, selected_run, now, &mut None)
+    check_retained_searches_with_prior(state, None, request, false, selected_run, now, &mut None)
 }
 
 fn check_retained_searches_for_owner(
@@ -7722,7 +7742,7 @@ fn check_retained_searches_for_owner(
     selected_run: Option<usize>,
     now: &str,
 ) -> Result<(), Diagnostic> {
-    check_retained_searches_with_prior(state, owner, request, selected_run, now, &mut None)
+    check_retained_searches_with_prior(state, owner, request, false, selected_run, now, &mut None)
 }
 
 fn retained_predecessors<'a>(
@@ -7739,6 +7759,7 @@ fn check_retained_searches_with_prior(
     state: &InventoryState,
     owner: Option<&Path>,
     request: Option<&discovery::DiscoverRequest>,
+    automatic_query_limit: bool,
     selected_run: Option<usize>,
     now: &str,
     prior: &mut Option<CumulativePack>,
@@ -7784,7 +7805,7 @@ fn check_retained_searches_with_prior(
             && mcp::has_discovery_work_after_resume(&relay)
             && selected_run.is_none()
             && let Some(request) = request
-            && matches_discovery_request(&relay, request)
+            && matches_discovery_request(&relay, request, automatic_query_limit)
                 .map_err(|diagnostic| discovery_run_diagnostic(index, diagnostic))?
         {
             let predecessor = relay
@@ -10795,54 +10816,6 @@ fn exclude_parser_action(state: &InventoryState) -> Result<InventoryAction, Diag
     })
 }
 
-fn query_budget(
-    request: &discovery::DiscoverRequest,
-    default: u32,
-) -> Result<Option<u32>, Diagnostic> {
-    discovery::check_source_count(request)?;
-    let minimum = discovery::expected_searches(request)
-        .ok_or_else(|| fail("Cannot determine the search minimum. Check the discovery selection."))?
-        .minimum_all_live;
-    let ceiling = discovery::MAX_QUERIES;
-    notice(&format!(
-        "If every source has events, you need at least {minimum} searches."
-    ))?;
-    if minimum > ceiling {
-        notice(&format!(
-            "The limit is {ceiling} searches. Choose fewer sources or fields."
-        ))?;
-        return Ok(None);
-    }
-    let label = if default < minimum {
-        format!("Search limit [{minimum} to {ceiling}, b to cancel]")
-    } else {
-        format!("Search limit [{default}, b to cancel]")
-    };
-    loop {
-        let answer = prompt(&label)?;
-        if matches!(answer.as_str(), "b" | "back") {
-            return Ok(None);
-        }
-        let selected = if answer.is_empty() {
-            default
-        } else {
-            match answer.parse::<u32>() {
-                Ok(value) => value,
-                Err(_) => {
-                    notice("Enter a whole number or b to cancel.")?;
-                    continue;
-                }
-            }
-        };
-        if (minimum..=ceiling).contains(&selected) {
-            return Ok(Some(selected));
-        }
-        notice(&format!(
-            "Choose a limit from {minimum} to {ceiling}, or b to cancel."
-        ))?;
-    }
-}
-
 fn confirm_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic> {
     if state.sources.is_empty() {
         return Err(fail(
@@ -10939,7 +10912,7 @@ fn bind_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic> {
         semantic_groups: vec![],
     })
 }
-fn discover_action(state: &InventoryState) -> Result<Option<InventoryAction>, Diagnostic> {
+fn discover_action(state: &InventoryState) -> Result<InventoryAction, Diagnostic> {
     if state.discovery_mode == DiscoveryMode::Quick {
         notice(match state.quick_depth {
             QuickDepth::SourcesOnly => "Quick checks for sources only.",
@@ -10950,37 +10923,16 @@ fn discover_action(state: &InventoryState) -> Result<Option<InventoryAction>, Di
         let (start, end) = search_window()?;
         let source_ids = source_selection(state, true)?;
         let max_seconds = number("Time limit in seconds", 120)?;
-        let request = state.discovery_request(
-            start.clone(),
-            end.clone(),
-            &source_ids,
-            vec![],
-            vec![],
-            vec![],
-            discovery::MAX_QUERIES,
-            max_seconds,
-        )?;
-        let Some(max_queries) = query_budget(
-            &request,
-            if state.quick_depth == QuickDepth::SourcesOnly {
-                10
-            } else {
-                40
-            },
-        )?
-        else {
-            return Ok(None);
-        };
-        return Ok(Some(InventoryAction::PrepareDiscovery {
+        return Ok(InventoryAction::PrepareDiscovery {
             start,
             end,
             source_ids,
             value_fields: vec![],
             kind_fields: vec![],
             population_fields: vec![],
-            max_queries,
+            max_queries: None,
             max_seconds,
-        }));
+        });
     }
     warning("Full can take a while and use many agent tokens. Check your limits.")?;
     let source_ids = source_selection(state, true)?;
@@ -11005,29 +10957,16 @@ fn discover_action(state: &InventoryState) -> Result<Option<InventoryAction>, Di
             })
             .collect()
     };
-    let request = state.discovery_request(
-        start.clone(),
-        end.clone(),
-        &source_ids,
-        value_fields.clone(),
-        kind_fields.clone(),
-        population_fields.clone(),
-        discovery::MAX_QUERIES,
-        max_seconds,
-    )?;
-    let Some(max_queries) = query_budget(&request, 30)? else {
-        return Ok(None);
-    };
-    Ok(Some(InventoryAction::PrepareDiscovery {
+    Ok(InventoryAction::PrepareDiscovery {
         start,
         end,
         source_ids,
         value_fields,
         kind_fields,
         population_fields,
-        max_queries,
+        max_queries: None,
         max_seconds,
-    }))
+    })
 }
 fn manual_refresh_action() -> Result<Option<InventoryAction>, Diagnostic> {
     notice("Your provider must stop each search within 1 to 600 seconds.")?;
@@ -11544,13 +11483,7 @@ fn interactive(
             }
         },
         "bind" => bind_action(&state)?,
-        "discover" => match discover_action(&state)? {
-            Some(action) => action,
-            None => {
-                acknowledge_reminder(pending_reminder.take())?;
-                return Ok(0);
-            }
-        },
+        "discover" => discover_action(&state)?,
         "reconcile" => InventoryAction::Reconcile {
             reviewed_at: discovery::timestamp(),
         },
@@ -11625,11 +11558,26 @@ fn interactive(
             if extra["relay"]["status"] == "needs-probes"
                 && extra["relay"]["probes"]
                     .as_array()
-                    .is_some_and(|p| !p.is_empty())
-                && extra["relay"]["diagnostics"]
-                    .as_array()
-                    .is_none_or(Vec::is_empty) =>
+                    .is_some_and(|p| !p.is_empty()) =>
         {
+            let searches = &extra["relay"]["cost"]["searches"];
+            if let (Some(minimum), Some(high), Some(limit)) = (
+                searches["minimum_all_live"].as_u64(),
+                searches["expected_high"].as_u64(),
+                searches["limit"].as_u64(),
+            ) {
+                notice(&format!(
+                    "If every source has events, you need at least {minimum} searches.\nEstimated upper count: {high} searches. This run allows up to {limit}."
+                ))?;
+            }
+            for message in extra["relay"]["diagnostics"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|diagnostic| diagnostic["message"].as_str())
+            {
+                warning(message)?;
+            }
             notice(&format!(
                 "Run {} ready. No search ran.\nNext, choose More options > Discovery > Run a check with your agent.",
                 extra["run_index"]
@@ -11911,6 +11859,12 @@ mod tests {
         let reply = inventory.action(json!({"kind":"import-pack","pack_file":third_path}));
         assert_eq!(reply["counts"]["sources_added"], 1);
         assert_eq!(RETAINED_PACK_READS.get(), 1);
+    }
+
+    #[test]
+    #[ignore = "Set CQLMATIC_V020_NATIVE_HISTORY_DIR to genuine 0.2.0 native outputs"]
+    fn genuine_version_020_import_reuses_retained_pack_and_proof_after_upgrade() {
+        assert_import_reuses_genuine_history("CQLMATIC_V020_NATIVE_HISTORY_DIR");
     }
 
     #[test]

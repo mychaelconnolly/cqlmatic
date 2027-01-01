@@ -355,10 +355,11 @@ fn row_named(name: &str) -> Option<&'static Row> {
     ROWS.iter().find(|row| row.0.contains(&name))
 }
 
-fn template(
+/// The proposed form before checking where it is used.
+fn template_form(
     site: &FunctionSite<'_>,
     call: &Call,
-    (_, count, pattern, placement, why): &Row,
+    (_, count, pattern, placement, _): &Row,
 ) -> Option<String> {
     let allows_alias = pattern.contains("{alias}");
     let raw = site
@@ -420,6 +421,12 @@ fn template(
         rest = after;
     }
     form.push_str(rest);
+    Some(form)
+}
+
+fn template(site: &FunctionSite<'_>, call: &Call, row: &Row) -> Option<String> {
+    let (_, _, pattern, placement, why) = row;
+    let form = template_form(site, call, row)?;
     // A value expanded into arithmetic needs parentheses inside a larger expression.
     if *pattern == "{0} * 1000" {
         if let Some(target) = site.assigned {
@@ -488,6 +495,62 @@ fn template(
         ));
     }
     Some(message)
+}
+
+/// A candidate for a command assignment. The command adviser checks it in the full pipeline.
+pub(super) fn scalar_assignment(target: &str, source: &str, call: &Call) -> Option<String> {
+    let name = normalized_name(&call.name);
+    if name == "bin"
+        && let [input @ Value::Word(_), Value::Number(size)] = positional(call)?.as_slice()
+    {
+        return numeric_bin(target, input, size);
+    }
+    let form = if let Some(row) = row_named(&name) {
+        if !matches!(row.3, Placement::Call) {
+            return None;
+        }
+        let site = FunctionSite {
+            query: source,
+            stage: None,
+            assigned: Some(target),
+            scalar: true,
+            nested: false,
+        };
+        template_form(&site, call, row)?
+    } else {
+        // Only reuse names whose rounding direction is the same in borrowed syntax.
+        if !matches!(name.as_str(), "floor" | "ceil") {
+            return None;
+        }
+        let spec = catalog_name(&name)?;
+        let (_, args) = source.get(call.start..call.end)?.split_once('(')?;
+        format!("{}({args}", spec.name)
+    };
+    let (Value::Call(rewritten), end) = parser::read_expression(&form, 0, 0)? else {
+        return None;
+    };
+    let resolved = catalog::resolve(&rewritten)?;
+    if end != form.len()
+        || resolved.function.name.starts_with("time:")
+        || resolved.arguments.iter().any(|(name, value)| {
+            matches!(resolved.function.argument_kind(name), Some("f" | "F"))
+                && matches!(value, Value::String(_))
+        })
+    {
+        return None;
+    }
+    Some(format!("{target} := {form}"))
+}
+
+fn numeric_bin(target: &str, input: &Value, size: &str) -> Option<String> {
+    size.parse::<f64>()
+        .is_ok_and(|n| n > 0.0 && n.is_finite())
+        .then(|| {
+            format!(
+                "{target} := {} / {size} | {target} := math:floor({target}) * {size}",
+                input.render()
+            )
+        })
 }
 
 /// A filter function that stands beside other filters needs a step of its own.
@@ -945,12 +1008,8 @@ fn borrowed(site: &FunctionSite<'_>, call: &Call, name: &str, method: bool) -> O
             ("bin", [input, Value::Number(size)])
                 if size.parse::<f64>().is_ok_and(|n| n > 0.0 && n.is_finite()) =>
             {
-                let target = target?;
                 return step(
-                    format!(
-                        "{target} := {} / {size} | {target} := math:floor({target}) * {size}",
-                        input.render()
-                    ),
+                    numeric_bin(target?, input, size)?,
                     "Divide by the width and round down before multiplying back.",
                 );
             }

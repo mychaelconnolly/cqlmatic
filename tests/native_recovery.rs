@@ -883,6 +883,38 @@ fn a_search_without_an_answer_ends_or_pauses_the_run_however_late_its_job_is_del
     }
 }
 
+#[test]
+fn native_search_periods_do_not_consume_the_pause_history_limit() {
+    let _lock = cli_support::lock_signal(&SIGNAL);
+    network::CANCELLED.store(false, Ordering::Relaxed);
+    let run = Run::new(Transport::Native, 10_000);
+    let mut backend = MockBackend {
+        replies: Some(("native-job-2", vec![Err("HTTP_TRANSPORT")].into_iter())),
+        ..Default::default()
+    };
+    let paused = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!((paused.status, paused.answered), ("paused", 1));
+    let mut saved = run.saved();
+    let periods = saved["session"]["periods"].as_array_mut().unwrap();
+    let end = periods.last().unwrap()["end"].clone();
+    // Two charged searches allow two additional periods, but no more.
+    periods.resize(4099, json!({"start":end, "end":end}));
+    run.save(&saved);
+    assert!(mcp::resumable_info(&run.state).is_err());
+    saved["session"]["periods"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(4096);
+    run.save(&saved);
+    mcp::resume(&run.state).unwrap();
+    let done = mcp::run_native(&run.state, &mut backend).unwrap();
+    assert_eq!((done.status, done.answered), ("complete", 2));
+    assert_eq!(backend.starts.len(), 3);
+    assert_eq!(backend.starts[1], backend.starts[2]);
+    assert!(run.saved()["session"]["periods"].as_array().unwrap().len() > 4096);
+    mcp::resumable_info(&run.state).unwrap();
+}
+
 /// After the census, the run knows how many searches its sources take at least. If they cannot fit,
 /// it stops before it pays for any of them.
 #[test]
@@ -904,7 +936,7 @@ fn a_census_that_finds_too_many_sources_stops_the_run_after_one_search() {
         }
         Run::with_request(Transport::Native, serde_json::from_value(request).unwrap())
     };
-    let values: Vec<_> = (0..20).map(|n| format!("field.{n}")).collect();
+    let values: Vec<_> = (0..200).map(|n| format!("field.{n}")).collect();
     for (change, sources, says) in [
         (
             json!({"depth": "full", "max_queries": 200}),
@@ -929,9 +961,9 @@ fn a_census_that_finds_too_many_sources_stops_the_run_after_one_search() {
         ),
         // No run can send that many.
         (
-            json!({"depth": "full", "max_queries": 1000, "value_fields": values}),
+            json!({"depth": "full", "max_queries": 10000, "value_fields": values}),
             50,
-            &["50 sources", "at least 1151 searches", "1000"],
+            &["50 sources", "at least 10151 searches", "at most 10000"],
         ),
     ] {
         let run = census(change.clone());

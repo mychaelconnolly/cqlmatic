@@ -1558,7 +1558,7 @@ pub(crate) fn run_job_with_bounds(
             if CANCELLED.load(Ordering::Relaxed) {
                 return Err(Diagnostic::error("CANCELLED", "Operation cancelled."));
             }
-            let snapshot = backend.poll(view, &job, deadline)?;
+            let mut snapshot = backend.poll(view, &job, deadline)?;
             receipt.polls += 1;
             // Retain the latest nonempty issues per origin without accumulating poll snapshots.
             for (key, value) in [
@@ -1647,8 +1647,8 @@ pub(crate) fn run_job_with_bounds(
                     ));
                 }
                 let events = snapshot
-                    .get("events")
-                    .and_then(Value::as_array)
+                    .get_mut("events")
+                    .and_then(Value::as_array_mut)
                     .ok_or_else(|| {
                         Diagnostic::error(
                             "SEARCH_RESPONSE",
@@ -1663,7 +1663,7 @@ pub(crate) fn run_job_with_bounds(
                         "Result shape or row count exceeds the evidence budget.",
                     ));
                 }
-                receipt.events = events.clone();
+                receipt.events = std::mem::take(events);
                 if !normalize && query.contains("#repo.cid") {
                     crate::discovery::mask_owners(&mut receipt.events);
                 }

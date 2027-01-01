@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 use sha2::{Digest, Sha256};
-use std::fmt::Write;
 
 pub mod app;
 pub mod assess;
@@ -21,11 +20,46 @@ pub mod value_shapes;
 
 /// SHA-256 encoded as 64 lowercase hexadecimal digits for persisted fingerprints.
 pub fn sha256_hex(input: &[u8]) -> String {
-    let mut hex = String::with_capacity(64);
-    for byte in Sha256::digest(input) {
-        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    encode_hex(&Sha256::digest(input))
+}
+
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+pub(crate) fn encode_hex(raw: &[u8]) -> String {
+    let mut out = String::with_capacity(raw.len() * 2);
+    for &byte in raw {
+        out.push(HEX_DIGITS[(byte >> 4) as usize] as char);
+        out.push(HEX_DIGITS[(byte & 0x0f) as usize] as char);
     }
-    hex
+    out
+}
+
+/// Decode pairs in one pass. Values above 15 mark non-hex bytes.
+pub(crate) fn decode_hex(encoded: &str) -> Option<Vec<u8>> {
+    const DIGIT: [u8; 256] = {
+        let mut table = [u8::MAX; 256];
+        let mut i = 0;
+        while i < HEX_DIGITS.len() {
+            let digit = HEX_DIGITS[i];
+            table[digit as usize] = i as u8;
+            table[digit.to_ascii_uppercase() as usize] = i as u8;
+            i += 1;
+        }
+        table
+    };
+    let (pairs, tail) = encoded.as_bytes().as_chunks::<2>();
+    if !tail.is_empty() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(pairs.len());
+    for &[hi, lo] in pairs {
+        let (hi, lo) = (DIGIT[hi as usize], DIGIT[lo as usize]);
+        if (hi | lo) > 15 {
+            return None;
+        }
+        bytes.push(hi << 4 | lo);
+    }
+    Some(bytes)
 }
 
 #[cfg(test)]

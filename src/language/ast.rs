@@ -611,6 +611,25 @@ impl Pattern {
     }
 }
 impl Filter {
+    pub(super) fn any_comparison(
+        &self,
+        matches: &impl Fn(&str, &str, Option<&Pattern>) -> bool,
+    ) -> bool {
+        match self {
+            Self::Compare {
+                field,
+                op,
+                value,
+                parameterized,
+            } => matches(field, op, (!parameterized).then_some(value)),
+            Self::And(terms) | Self::Or(terms) => {
+                terms.iter().any(|term| term.any_comparison(matches))
+            }
+            Self::Not(term) => term.any_comparison(matches),
+            _ => false,
+        }
+    }
+
     pub fn negated_transform(&self) -> Option<&Call> {
         let Self::Not(inner) = self else {
             return None;

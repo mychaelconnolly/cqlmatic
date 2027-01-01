@@ -319,6 +319,60 @@ fn empty_and_non_json_saved_results_have_structured_outcomes() {
 }
 
 #[test]
+fn saved_mcp_envelope_reports_differing_copies() {
+    let dir = TestDir::new();
+    let query = dir.file("query.cql", "count()");
+    let id = "synthetic-trace-marker";
+    let body = json!({"result":[{"_count":"24"}],"trace_id":id});
+    let without_trace = json!({"result":[{"_count":"24"}]});
+    let different_rows = json!({"result":[{"_count":"synthetic-row-marker"}],"trace_id":id});
+    let invalid = json!({"result":[false]});
+    let mismatch = "The text content and structuredContent in the saved MCP result differ. Save the entire MCP tool result again exactly as received and retry.";
+
+    for (text, structured, message) in [
+        (&body, &body, None),
+        (&body, &different_rows, Some(mismatch)),
+        (&body, &without_trace, Some(mismatch)),
+        (&without_trace, &body, Some(mismatch)),
+        (
+            &invalid,
+            &invalid,
+            Some("The saved MCP result has an unsupported shape or exceeds the size limit."),
+        ),
+    ] {
+        let envelope = json!({
+            "content": [{"type": "text", "text": text.to_string()}],
+            "structuredContent": structured,
+        });
+        let saved = dir.file("envelope.json", envelope.to_string());
+        let mut command = binary();
+        command
+            .args(["assess", "--query-file"])
+            .arg(&query)
+            .arg("--result")
+            .arg(saved)
+            .arg("--json");
+        let row = result(&run(command, b""), i32::from(message.is_some()));
+        finding(&row, "RESULT_COMPLETENESS_UNATTESTED", "info");
+        if let Some(message) = message {
+            assert_eq!(row["outcome"], "inconclusive");
+            assert_eq!(row["rows"], 0);
+            assert_eq!(
+                row["findings"][1],
+                json!({"code":"RESULT_SHAPE","severity":"warning","message":message})
+            );
+        } else {
+            assert_eq!(row["outcome"], "no-findings");
+            assert_eq!(row["rows"], 1);
+            assert_eq!(row["findings"].as_array().unwrap().len(), 1);
+        }
+        let report = row.to_string();
+        assert!(!report.contains(id));
+        assert!(!report.contains("synthetic-row-marker"));
+    }
+}
+
+#[test]
 fn host_rendered_repeat_of_one_result_is_assessed_not_rejected() {
     // GitHub Copilot CLI shows an MCP result as text content followed by identical structuredContent.
     let dir = TestDir::new();

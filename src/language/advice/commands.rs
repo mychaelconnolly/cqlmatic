@@ -15,6 +15,7 @@ use row_forms::{lookup, project, rename_fields, sort, top_metric};
 
 const TIMESTAMP_INTRO: &str = "The @timestamp field counts milliseconds.";
 pub(in crate::language) const FILTER_STEP: &str = "Use a field comparison or a test() filter.";
+pub(in crate::language) const MISSING_TOP_PERCENT: &str = "By default, the suggested top() form returns frequencies in _count and has no percent output. Add percent=true to top() before filtering on percent.";
 const SEARCH_WORD: &str = "Leave out search, which is searched as event text.";
 
 pub(in crate::language) fn message(
@@ -23,8 +24,12 @@ pub(in crate::language) fn message(
     projected: Option<&BTreeSet<String>>,
     repairs: Option<&CommandRepairs<'_>>,
     after_aggregate: bool,
+    replacement: &mut Option<String>,
 ) -> Option<String> {
     let source = query.get(range.clone())?;
+    if let Some(message) = sequence_message(source) {
+        return Some(message.into());
+    }
     let after_pipe = query[..range.start]
         .rsplit_once('|')
         .is_some_and(|(_, tail)| super::filter_scope::trivia(tail).is_empty());
@@ -39,6 +44,16 @@ pub(in crate::language) fn message(
     if command_parts(source).0.eq_ignore_ascii_case("where") {
         let cleaned = without_comments(source);
         let (_, body) = command_parts(&cleaned);
+        if let Some(previous) = repairs.and_then(|repairs| {
+            let index = repairs
+                .ranges
+                .binary_search_by_key(&range.start, |r| r.start)
+                .ok()?;
+            query.get(repairs.ranges.get(index.checked_sub(1)?)?.clone())
+        }) && missing_top_percent(previous, body)
+        {
+            return Some(MISSING_TOP_PERCENT.into());
+        }
         if repaired.is_some_and(|step| !step.has_instruction()) {
             return Some("Use a field comparison or a test() filter.".into());
         }
@@ -50,6 +65,7 @@ pub(in crate::language) fn message(
         }
     }
     if let Some(step) = repaired.filter(|step| step.has_instruction()) {
+        *replacement = Some(step.form.clone());
         return Some(step.message(false));
     }
     if after_pipe && let Some(tail) = filter_tail(source, false) {
@@ -119,10 +135,51 @@ pub(in crate::language) fn message(
                 } else {
                     folded_text_note(&form)
                 };
-                Some(format!("{intro} Write {form}.{note}"))
+                let message = format!("{intro} Write {form}.{note}");
+                *replacement = Some(form);
+                Some(message)
             })
             .unwrap_or_else(|| advice.why.into()),
     )
+}
+
+fn sequence_message(source: &str) -> Option<&'static str> {
+    let (command, body) = command_parts(source);
+    if !command.eq_ignore_ascii_case("sequence") {
+        return None;
+    }
+    let body = without_comments(body);
+    let words = words(&body);
+    let first = words.iter().position(|word| word.starts_with('['))?;
+    words[first..]
+        .iter()
+        .all(|clause| {
+            clause
+                .strip_prefix('[')
+                .and_then(|body| body.strip_suffix(']'))
+                .is_some_and(|body| {
+                    matches!(self::words(body).as_slice(), [category, where_word, _, ..]
+                        if safe_field(category).is_some() && where_word.eq_ignore_ascii_case("where"))
+                })
+        })
+        .then_some(concat!(
+            "This is EQL sequence syntax. Use correlate() with sequence=true for ordered events, ",
+            "matching keys across the event queries, and within= to bound the time window."
+        ))
+}
+
+fn missing_top_percent(previous: &str, body: &str) -> bool {
+    if !command_parts(previous).0.eq_ignore_ascii_case("top") {
+        return false;
+    }
+    suggestion(previous, true, false).is_some_and(|advice| {
+        advice.forms[0].as_ref().is_some_and(|form| {
+            !form.starts_with("sort(")
+                && replacement_fields(form).is_some_and(|fields| !fields.keys.contains("percent"))
+        })
+    }) && where_filter(body).is_some_and(|form| {
+        replacement_fields(&form).is_some_and(|fields| fields.reads.contains("percent"))
+    })
 }
 
 /// Whether no comparison in `form` has a word on its right that can also be a field.
@@ -316,7 +373,10 @@ pub(in crate::language) const QUOTE_PHRASE: &str =
     " To search for the phrase, put it in double quotes.";
 
 pub(in crate::language) fn add_example(stage: &str, message: &mut String) {
-    if message.contains(" Write ") || message.contains("such as") || message.contains("for example")
+    if message == MISSING_TOP_PERCENT
+        || message.contains(" Write ")
+        || message.contains("such as")
+        || message.contains("for example")
     {
         return;
     }
@@ -446,15 +506,20 @@ fn suggestion(source: &str, after_pipe: bool, bucketed: bool) -> Option<Suggesti
             if !bare_count && !aggregate_command(&command, &arguments) {
                 return None;
             }
-            let why = if names_aggregate(&arguments, &["stdev", "stddev"]) {
+            let (own, aliased) = grouped(&command, &arguments, bucketed)
+                .map_or((None, None), |(own, aliased)| (Some(own), aliased));
+            let why = if own
+                .as_ref()
+                .is_some_and(|form| form == "count()" || form.starts_with("count(as="))
+            {
+                "Use count() to count matching events."
+            } else if names_aggregate(&arguments, &["stdev", "stddev"]) {
                 "Use groupBy() to aggregate by field. stdDev() divides by the number of events, stdev() by one less."
             } else if names_aggregate(&arguments, &["list", "make_list"]) {
                 "Use groupBy() with collect() to gather values. collect() keeps each value once."
             } else {
                 "Use groupBy() to aggregate by field."
             };
-            let (own, aliased) = grouped(&command, &arguments, bucketed)
-                .map_or((None, None), |(own, aliased)| (Some(own), aliased));
             let intro = |form: &Option<String>, fallback| {
                 if has_time_operand(body) && form.as_ref().is_some_and(|s| s.contains("@timestamp"))
                 {
@@ -521,7 +586,7 @@ fn suggestion(source: &str, after_pipe: bool, bucketed: bool) -> Option<Suggesti
             }
         }
         "let" | "var" | "const" | "set" | "extend" | "eval"
-            if after_pipe || matches!(command.as_str(), "var" | "const") =>
+            if after_pipe || matches!(command.as_str(), "var" | "const" | "eval" | "extend") =>
         {
             let pairs = assignments(body)?;
             let forms: Option<Vec<_>> = pairs
@@ -538,6 +603,8 @@ fn suggestion(source: &str, after_pipe: bool, bucketed: bool) -> Option<Suggesti
                 && pairs.iter().any(|(_, value)| value.starts_with("round("))
             {
                 "Use round() to round to a whole number. Use format() for display with a fixed number of decimal places."
+            } else if command == "eval" {
+                "A CQL assignment needs no eval prefix."
             } else {
                 "Use an assignment to set a field."
             };
@@ -1782,6 +1849,45 @@ pub(in crate::language) fn repair_failure(
             .map(|step| step.message(named)),
     );
     Some(sentences.join(" "))
+}
+
+/// Only outputs and explicit removals affect later map lookups. A word in the
+/// command may instead be an input field, a literal or part of a comment.
+pub(in crate::language) fn command_effect(
+    source: &str,
+    form: Option<&str>,
+) -> (Vec<Step>, BTreeSet<String>) {
+    let mut fields = ReplacementFields::default();
+    if let Some(pipeline) = form.and_then(parser::read_query) {
+        fields.pipeline(&pipeline);
+        for step in &pipeline.steps {
+            if let Step::Call(call) = step
+                && let Some(resolved) = catalog::resolve(call)
+                && let Some(value) = match resolved.function.name {
+                    "drop" => resolved.arguments.get("fields"),
+                    "match" => resolved.arguments.get("include"),
+                    _ => None,
+                }
+            {
+                fields.writes.extend(catalog::fields(value));
+            }
+        }
+        return (pipeline.steps, fields.writes);
+    }
+    // Even when the right-hand expression has no CQL equivalent, the assignment
+    // still names its targets.
+    let cleaned = without_comments(source);
+    let (command, body) = command_parts(&cleaned);
+    if matches!(
+        command.to_ascii_lowercase().as_str(),
+        "eval" | "extend" | "let" | "var" | "const" | "set"
+    ) && let Some(pairs) = assignments(body)
+    {
+        fields
+            .writes
+            .extend(pairs.into_iter().map(|(field, _)| field));
+    }
+    (vec![], fields.writes)
 }
 
 fn replacement_fields(form: &str) -> Option<ReplacementFields> {

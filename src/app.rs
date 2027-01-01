@@ -102,7 +102,7 @@ pub fn generate_with_evidence(
             return result;
         }
     };
-    let (result, held_back) = finish(
+    let (result, held_back, _) = finish(
         result,
         &parsed,
         &query,
@@ -124,6 +124,26 @@ pub fn check_with_evidence(
     evidence: Option<GroundingEvidence<'_>>,
 ) -> Analysis {
     check_inner(request, pack, evidence, CheckOptions::default())
+}
+
+/// Used by the CLI after its pack readers validate the primary and active packs.
+#[doc(hidden)]
+pub fn check_with_validated_packs(
+    request: CheckRequest,
+    pack: Option<&Pack>,
+    evidence: Option<GroundingEvidence<'_>>,
+    batch: Option<&CheckBatch<'_>>,
+) -> Analysis {
+    check_inner(
+        request,
+        pack,
+        evidence,
+        CheckOptions {
+            packs_validated: true,
+            batch,
+            ..CheckOptions::default()
+        },
+    )
 }
 
 /// Checks a query using a pack and inventory observations already validated in this invocation.
@@ -152,6 +172,9 @@ pub fn check_guard_with_window<'a>(
         pack,
         evidence,
         CheckOptions {
+            packs_validated: true,
+            batch: None,
+            borrowed: &[],
             prevalidated: Some(guard.map_or(&[], |g| g.fields.as_slice())),
             window_ms: search_window
                 .and_then(|(start, end)| language::validate::search_window_ms(start, end)),
@@ -160,7 +183,10 @@ pub fn check_guard_with_window<'a>(
 }
 
 #[derive(Clone, Copy, Default)]
-struct CheckOptions<'a> {
+struct CheckOptions<'a, 'map> {
+    borrowed: &'a [language::validate::ReplacedStep],
+    batch: Option<&'a CheckBatch<'map>>,
+    packs_validated: bool,
     prevalidated: Option<&'a [Vec<environment::LegacyField>]>,
     window_ms: Option<u128>,
 }
@@ -169,22 +195,29 @@ fn check_inner(
     request: CheckRequest,
     pack: Option<&Pack>,
     evidence: Option<GroundingEvidence<'_>>,
-    options: CheckOptions<'_>,
+    options: CheckOptions<'_, '_>,
 ) -> Analysis {
-    let mut result = Analysis::failed(
-        request.id,
-        Diagnostic::error("INTERNAL", "Analysis did not complete."),
-    );
-    result.grounding.policy = (&request.context).into();
+    let begin = |id| {
+        let mut result = Analysis::failed(
+            id,
+            Diagnostic::error("INTERNAL", "Analysis did not complete."),
+        );
+        result.grounding.policy = (&request.context).into();
+        if request.schema_version != 1 {
+            result.diagnostics = vec![Diagnostic::error(
+                "REQUEST_VERSION",
+                "Only schema_version=1 is supported.",
+            )];
+        } else {
+            result.diagnostics.clear();
+            result.interpretation.path = "check".into();
+        }
+        result
+    };
+    let mut result = begin(request.id);
     if request.schema_version != 1 {
-        result.diagnostics = vec![Diagnostic::error(
-            "REQUEST_VERSION",
-            "Only schema_version=1 is supported.",
-        )];
         return result;
     }
-    result.diagnostics.clear();
-    result.interpretation.path = "check".into();
     let parsed = if options.prevalidated.is_some() {
         language::parser::parse_with_line_comments(&request.query)
             .map(|(pipeline, comments)| (pipeline, comments, Vec::new()))
@@ -193,15 +226,70 @@ fn check_inner(
     };
     match parsed {
         Ok((pipeline, line_comments, notes)) => {
-            let (mut result, held_back) = finish(
-                result,
-                &pipeline,
-                &request.query,
-                &request.context,
-                pack,
-                evidence,
-                options,
-            );
+            let run =
+                |result, pipeline: &Pipeline, borrowed: &[language::validate::ReplacedStep]| {
+                    finish(
+                        result,
+                        pipeline,
+                        &request.query,
+                        &request.context,
+                        pack,
+                        evidence,
+                        CheckOptions {
+                            borrowed,
+                            ..options
+                        },
+                    )
+                };
+            let (mut result, mut held_back, replacements) = run(result, &pipeline, &[]);
+            // Only a diagnosed command can interrupt filter facts. Accepting its warning
+            // explicitly asks for the original CQL reading of the words and comparisons.
+            if !replacements.is_empty()
+                && result.diagnostics.iter().any(|d| {
+                    matches!(
+                        d.code.as_str(),
+                        "CQL_UNMAPPED_FIELD" | "CQL_FILTER_CONTRADICTION" | "CQL_OR_NO_EFFECT"
+                    )
+                })
+            {
+                let mut diagnostics = Cow::Borrowed(&result.diagnostics);
+                if !line_comments.is_empty() {
+                    answer_blocking_warnings(
+                        diagnostics.to_mut(),
+                        &request.query,
+                        &line_comments,
+                        vec![],
+                    );
+                }
+                let mut borrowed: Vec<_> = replacements
+                    .into_iter()
+                    .filter(|step| {
+                        !step.keeps_filter
+                            && diagnostics
+                                .iter()
+                                .any(|d| step.is_primary(d) && d.severity != Severity::Info)
+                    })
+                    .collect();
+                borrowed.sort_unstable_by_key(|step| step.start());
+                if !borrowed.is_empty() {
+                    let parameters = options
+                        .prevalidated
+                        .is_none()
+                        .then_some(&request.parameters);
+                    let adjusted = diagnostics
+                        .iter()
+                        .any(|d| d.code == "CQL_OR_NO_EFFECT")
+                        .then(|| {
+                            language::parser::after_commands(&request.query, parameters, &borrowed)
+                        })
+                        .flatten();
+                    (result, held_back, _) = run(
+                        begin(result.id.take()),
+                        adjusted.as_ref().unwrap_or(&pipeline),
+                        &borrowed,
+                    );
+                }
+            }
             if options.prevalidated.is_none() {
                 for diagnostic in &mut result.diagnostics {
                     if diagnostic.code == "CQL_UNSUPPORTED_PARAMETER" {
@@ -567,6 +655,7 @@ fn inventory_requirements(query: &str) -> Result<Vec<Requirement>, Diagnostic> {
         false,
         &[],
         &mut Grounding::default(),
+        &[],
     )
     .reads)
 }
@@ -598,6 +687,7 @@ pub fn query_input_fields(
         false,
         &[],
         &mut Grounding::default(),
+        &[],
     )
     .reads;
     for r in reads {
@@ -999,8 +1089,8 @@ fn finish(
     context: &Context,
     pack: Option<&Pack>,
     evidence: Option<GroundingEvidence<'_>>,
-    options: CheckOptions<'_>,
-) -> (Analysis, HeldBack) {
+    options: CheckOptions<'_, '_>,
+) -> (Analysis, HeldBack, Vec<language::validate::ReplacedStep>) {
     let (dropped, unmapped, known_stars, explained_exports, unmapped_groups);
     let mut listed_reads = language::validate::ListedReads::new();
     (
@@ -1016,17 +1106,19 @@ fn finish(
         context,
         pack,
         evidence,
-        options.prevalidated,
+        options,
         &mut listed_reads,
     );
+    let typed = options.prevalidated.unwrap_or_default();
     let samples = OnceCell::new();
     let mapped_fields = OnceCell::new();
+    let typed_names = OnceCell::new();
     let bound_pack = pack.filter(|_| result.grounding.conflicting.is_empty());
     let observed = |field: &str, pattern, any_source| {
         samples
             .get_or_init(|| {
                 bound_pack
-                    .map(|pack| sampled_text_patterns(pack, pipeline))
+                    .map(|pack| sampled_text_patterns(pack, typed, pipeline))
                     .unwrap_or_default()
             })
             .get(field)
@@ -1035,21 +1127,39 @@ fn finish(
             })
     };
     let mapped = |name: &str| {
-        bound_pack.is_some_and(|pack| {
-            mapped_fields
-                .get_or_init(|| {
-                    pack.data
-                        .fields
-                        .iter()
-                        .filter_map(|field| {
-                            let path = field["path"].as_str()?;
-                            let tag = field["is_tag"] == true || path.starts_with('#');
-                            Some((environment::canonical_field_path(path, tag), tag))
-                        })
-                        .collect::<HashSet<_>>()
+        (matches!(name, "index" | "sourcetype")
+            && (result.interpretation.path != "check"
+                || context.confirmed_fields.iter().any(|field| field == name)))
+            || bound_pack.is_some_and(|pack| {
+                let identity = environment::measured_field_identity(name);
+                if !typed.is_empty() {
+                    let names = typed_names.get_or_init(|| {
+                        let mut names = typed
+                            .iter()
+                            .flatten()
+                            .map(|field| {
+                                let tag = field.is_tag == Some(true) || field.path.starts_with('#');
+                                (environment::canonical_field_path(&field.path, tag), tag)
+                            })
+                            .collect::<Vec<_>>();
+                        names.sort_unstable();
+                        names
+                    });
+                    return names.binary_search(&identity).is_ok();
+                }
+                let entries = match options.batch.filter(|b| std::ptr::eq(b.pack, pack)) {
+                    Some(batch) => batch.field_paths().lookup(name),
+                    None => mapped_fields
+                        .get_or_init(|| FieldPaths::new(pack))
+                        .lookup(name),
+                };
+                entries.iter().any(|&(_, i)| {
+                    let field = &pack.data.fields[i];
+                    let path = field["path"].as_str().expect("indexed path");
+                    let tag = field["is_tag"] == true || path.starts_with('#');
+                    (environment::canonical_field_path(path, tag), tag) == identity
                 })
-                .contains(&environment::measured_field_identity(name))
-        })
+            })
     };
     let scoped_times = OnceCell::new();
     let all_times = OnceCell::new();
@@ -1061,7 +1171,7 @@ fn finish(
             &scoped_times
         };
         samples
-            .get_or_init(|| sampled_sensor_times(pack, (!any_source).then_some(pipeline)))
+            .get_or_init(|| sampled_sensor_times(pack, typed, (!any_source).then_some(pipeline)))
             .get(field)
             .copied()
     };
@@ -1075,6 +1185,7 @@ fn finish(
             time_samples: Some(&time_shape),
             window_ms: options.window_ms,
             known_stars: Some(&known_stars),
+            borrowed: options.borrowed,
         },
     );
     result.validation.status = report.status.clone();
@@ -1293,7 +1404,7 @@ fn finish(
         d.code != "CQL_FIELD_COMPARE_LITERAL"
             || d.span.as_ref().is_none_or(|s| !compared.contains(&s.start))
     }));
-    (result, held_back)
+    (result, held_back, report.replaced_steps)
 }
 
 #[derive(Clone, PartialEq)]
@@ -2346,6 +2457,7 @@ struct ScannedRead {
 }
 
 struct GroundingScan<'a> {
+    borrowed: &'a [language::validate::ReplacedStep],
     stage_range: Option<(usize, usize)>,
     lookup_input: Option<Rc<Flow>>,
     projection_names: crate::catalog::ProjectionNames<'a>,
@@ -3149,6 +3261,7 @@ fn map_tags(packs: &[&DecodedPack<'_>]) -> Rc<BTreeSet<String>> {
     Rc::new(tags)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn requirements<'a>(
     p: &'a Pipeline,
     query: &'a str,
@@ -3157,8 +3270,10 @@ fn requirements<'a>(
     ignore_event: bool,
     packs: &[&'a DecodedPack<'a>],
     grounding: &'a mut Grounding,
+    borrowed: &'a [language::validate::ReplacedStep],
 ) -> GroundingReads {
     let mut out = GroundingScan {
+        borrowed,
         stage_range: None,
         lookup_input: None,
         projection_names: crate::catalog::ProjectionNames::new(p),
@@ -3973,6 +4088,7 @@ fn null_comparison_advice(
             false,
             &[],
             &mut Grounding::default(),
+            &[],
         );
         (!remaining.reads.iter().any(|r| {
             r.removed
@@ -4029,6 +4145,15 @@ fn correlation_input_fields(
     }
 }
 
+// Every grounding pass stops at the first catch-all, even when its body drops all events.
+fn reachable_arms(arms: &[(Pattern, Pipeline)]) -> &[(Pattern, Pipeline)] {
+    let end = arms
+        .iter()
+        .position(|(pattern, _)| matches!(pattern, Pattern::Any))
+        .map_or(arms.len(), |index| index + 1);
+    &arms[..end]
+}
+
 fn correlation_inputs(
     pipeline: &Pipeline,
     mut state: Flow,
@@ -4037,6 +4162,7 @@ fn correlation_inputs(
 ) -> Option<Flow> {
     // Trace only paths that have not aggregated. The ordinary scan records all query reads.
     let mut trace = GroundingScan {
+        borrowed: out.borrowed,
         stage_range: None,
         lookup_input: None,
         projection_names: crate::catalog::ProjectionNames::new(pipeline),
@@ -4084,7 +4210,7 @@ fn correlation_inputs(
                 .filter(|branch| !crate::assess::rejects_all(branch))
                 .filter_map(|branch| correlation_inputs(branch, state.clone(), args, out))
                 .collect::<Vec<_>>(),
-            Step::Match { field, arms } => arms
+            Step::Match { field, arms } => reachable_arms(arms)
                 .iter()
                 .enumerate()
                 .filter(|(_, (_, branch))| !crate::assess::rejects_all(branch))
@@ -5570,7 +5696,8 @@ fn event_filters(
             Step::Case(arms) => arms.iter().map(|x| arm(&x.steps)).collect(),
             Step::Match { field, arms } => {
                 let mut dropped = Vec::new();
-                arms.iter()
+                reachable_arms(arms)
+                    .iter()
                     .map(|taken @ (pattern, x)| {
                         let mut found = arm(&x.steps);
                         let filter = arm_filter(field, pattern).map(Step::Filter);
@@ -5880,6 +6007,12 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                 }
             }
         }
+        if !strict
+            && let Some(range) = p.step_ranges.get(index)
+            && let Some(command) = language::validate::ReplacedStep::at(out.borrowed, range.start)
+        {
+            state.conditional.extend(command.changed.iter().cloned());
+        }
         out.lookup_input = None;
         if let Step::Assign { field, value } = step
             && let Some(call) = crate::catalog::aliased_call(field, value)
@@ -5956,6 +6089,7 @@ fn scan_pipeline(p: &Pipeline, mut state: Flow, out: &mut GroundingScan<'_>) -> 
                 state = merge_branches(&state, passing_arms(results), out.ignore_event);
             }
             Step::Match { field, arms } => {
+                let arms = reachable_arms(arms);
                 let tag = state.selects_tag(field) && !is_builtin_field(field);
                 if arms.iter().any(|(pattern, _)| match pattern {
                     Pattern::Any | Pattern::Predicate { .. } => false,
@@ -7173,8 +7307,12 @@ fn common_stage(
 /// that the query's own source filters can select.
 fn sampled_text_patterns(
     pack: &Pack,
+    typed: &[Vec<environment::LegacyField>],
     pipeline: &Pipeline,
 ) -> HashMap<String, HashSet<(language::validate::TextPattern, bool)>> {
+    if pack.data.values.is_empty() {
+        return HashMap::new();
+    }
     let mut own = Flow::default();
     let filters = pipeline
         .steps
@@ -7210,6 +7348,16 @@ fn sampled_text_patterns(
                 ),
             ))
         })
+        .chain(typed.iter().flatten().map(|field| {
+            (
+                field.id.as_str(),
+                (
+                    field.path.as_str(),
+                    field.is_tag,
+                    !others.contains(&field.source_id),
+                ),
+            )
+        }))
         .collect();
     let mut patterns = HashMap::<_, HashSet<_>>::new();
     for value in &pack.data.values {
@@ -7231,6 +7379,7 @@ fn sampled_text_patterns(
 
 fn sampled_sensor_times(
     pack: &Pack,
+    typed: &[Vec<environment::LegacyField>],
     pipeline: Option<&Pipeline>,
 ) -> HashMap<String, language::validate::TimeShape> {
     use language::validate::{SENSOR_TIME_FIELDS, TimeShape};
@@ -7252,26 +7401,32 @@ fn sampled_sensor_times(
         HashSet::new()
     };
     let mut times = HashMap::<String, TimeShape>::new();
-    for field in &pack.data.fields {
-        let Some(name) = field["path"]
-            .as_str()
-            .filter(|name| SENSOR_TIME_FIELDS.contains(name))
-        else {
-            continue;
-        };
-        if field["is_tag"].as_bool() == Some(true)
-            || field["evidence_kind"] != "observed"
-            || field["coverage"]["observed"].as_bool() == Some(false)
-            || field["source_id"]
+    let raw = pack
+        .data
+        .fields
+        .iter()
+        .filter(|field| {
+            field["path"]
                 .as_str()
-                .is_some_and(|id| excluded.contains(id))
+                .is_some_and(|name| SENSOR_TIME_FIELDS.contains(&name))
+        })
+        .filter_map(|value| environment::field(value).ok())
+        .map(Cow::Owned);
+    let decoded = typed
+        .iter()
+        .flatten()
+        .filter(|field| SENSOR_TIME_FIELDS.contains(&field.path.as_str()))
+        .map(Cow::Borrowed);
+    for field in decoded.chain(raw) {
+        if field.is_tag == Some(true)
+            || field.evidence_kind != "observed"
+            || field.coverage.as_ref().and_then(|c| c.observed) == Some(false)
+            || excluded.contains(&field.source_id)
         {
             continue;
         }
-        let Some(shapes) = field["value_shapes"].as_array() else {
-            continue;
-        };
-        let shape = match shapes.as_slice() {
+        let name = field.path.as_str();
+        let shape = match field.value_shapes.as_slice() {
             [] => continue,
             [item] if item == "epoch_s" => TimeShape::Seconds,
             [item] if item == "epoch_ms" => TimeShape::Milliseconds,
@@ -7317,9 +7472,10 @@ fn ground(
     context: &Context,
     pack: Option<&Pack>,
     evidence: Option<GroundingEvidence<'_>>,
-    prevalidated: Option<&[Vec<environment::LegacyField>]>,
+    options: CheckOptions<'_, '_>,
     listed_reads: &mut language::validate::ListedReads,
 ) -> GroundingResult {
+    let prevalidated = options.prevalidated;
     let mut g = Grounding {
         policy: context.into(),
         ..Grounding::default()
@@ -7331,7 +7487,7 @@ fn ground(
     }
     if let Some(p) = pack {
         g.pack_id = Some(p.content_digest.clone());
-        if prevalidated.is_none() && p.validate().is_err() {
+        if !options.packs_validated && p.validate().is_err() {
             g.conflicting
                 .push("Pack integrity or version validation failed.".into());
             return (
@@ -7404,7 +7560,7 @@ fn ground(
         }
         if let Some(active) = evidence.active_pack {
             let same_pack = pack.is_some_and(|p| std::ptr::eq(p, active));
-            if (prevalidated.is_none() && !same_pack && active.validate().is_err())
+            if (!options.packs_validated && !same_pack && active.validate().is_err())
                 || &active.environment != evidence.environment
             {
                 g.conflicting
@@ -7503,6 +7659,7 @@ fn ground(
             !context.require_observed && !decoded.is_empty(),
             &kind_decoded,
             &mut g,
+            options.borrowed,
         )
     };
     let lenient = !context.require_observed;
@@ -7539,7 +7696,7 @@ fn ground(
             lenient,
         );
         for d in &mut decoded {
-            d.decode_needed_fields(&filter);
+            d.decode_needed_fields(&filter, options.batch);
         }
     }
     let without_found_events = match (pack.and(decoded.first_mut()), evidence) {
@@ -7808,6 +7965,15 @@ fn ground(
         })
     });
     let map_index = OnceCell::new();
+    let index_for = |p: &Pack| {
+        if let Some(batch) = options.batch.filter(|b| std::ptr::eq(b.pack, p)) {
+            return batch.proofs.get_or_init(|| MapIndex::new(batch.pack, &[]));
+        }
+        map_index.get_or_init(|| {
+            let map = decoded_of(p);
+            MapIndex::new(map.pack, map.typed)
+        })
+    };
     // With a sampled listing, the names that it has.
     let mut listing_cache = BTreeMap::<&str, (SourceListing, Vec<String>)>::new();
     let listings = std::cell::LazyCell::new(|| {
@@ -7815,6 +7981,17 @@ fn ground(
     });
     let sampled = |source: &environment::LegacySource| listings.as_ref()?.sampled(source);
     let field_names = OnceCell::new();
+    let listed_fields = || {
+        if let Some(batch) = options
+            .batch
+            .filter(|b| pack.is_some_and(|p| std::ptr::eq(b.pack, p)))
+        {
+            return batch.names.get_or_init(|| listed_names(batch.pack, &[]));
+        }
+        field_names.get_or_init(|| {
+            primary.map_or_else(BTreeMap::new, |map| listed_names(map.pack, map.typed))
+        })
+    };
     let mut dropped = BTreeMap::new();
     let mut unexported = BTreeMap::<Exporter, BTreeSet<String>>::new();
     let mut unexported_locations = BTreeMap::new();
@@ -8705,7 +8882,7 @@ fn ground(
                                 !partial && zero.observation_window.as_deref() == Some(window)
                             }),
                         MapField::Unlisted => {
-                            let index = map_index.get_or_init(|| MapIndex::new(decoded_of(p)));
+                            let index = index_for(p);
                             source_listing(p, index, source, bound_inventory)
                                 == SourceListing::Complete
                                 && sampled(source).is_none()
@@ -8914,7 +9091,7 @@ fn ground(
             {
                 // The events have the field themselves.
                 clause_fields.remove(&r.field);
-                let index = || map_index.get_or_init(|| MapIndex::new(decoded_of(p)));
+                let index = || index_for(p);
                 let seen = coverage
                     .iter()
                     .filter(|(_, status, _)| matches!(status, Some(MapField::Listed)))
@@ -8981,7 +9158,7 @@ fn ground(
                         )
                     })
                 }));
-                let known = field_names.get_or_init(|| listed_names(decoded_of(p)));
+                let known = listed_fields();
                 let mut hint = None;
                 let mut near_all = !candidates.is_empty();
                 let near = candidates.iter().any(|s| {
@@ -9071,13 +9248,12 @@ fn ground(
                     let open = if unproven {
                         let (listing, known) =
                             listing_cache.entry(source.id.as_str()).or_insert_with(|| {
-                                let index = map_index.get_or_init(|| MapIndex::new(decoded_of(p)));
+                                let index = index_for(p);
                                 match source_listing(p, index, source, bound_inventory) {
                                     SourceListing::Complete | SourceListing::Unknown
                                         if sampled(source).is_some() =>
                                     {
-                                        let names =
-                                            field_names.get_or_init(|| listed_names(decoded_of(p)));
+                                        let names = listed_fields();
                                         let known = names.get(source.id.as_str());
                                         let known = known.into_iter().flatten();
                                         let known = known.map(|&(path, tag)| map_path(path, tag));
@@ -9274,12 +9450,8 @@ fn ground(
                     None if records.get(source.id.as_str()).is_none_or(|fields| {
                         matches!(map_field(fields, &read, &r.field), MapField::Unlisted)
                     }) && sampled(source).is_none()
-                        && source_listing(
-                            p,
-                            map_index.get_or_init(|| MapIndex::new(decoded_of(p))),
-                            source,
-                            bound_inventory,
-                        ) == SourceListing::Complete =>
+                        && source_listing(p, index_for(p), source, bound_inventory)
+                            == SourceListing::Complete =>
                     {
                         unlisted += 1;
                     }
@@ -9738,14 +9910,17 @@ fn ground(
             // Only a query that a check of its own accepts on this map is worth offering.
             let accepted = |query: &str| {
                 language::parser::parse(query).is_ok_and(|pipeline| {
-                    let checked = Some(prevalidated.unwrap_or_default());
                     let (g, _, warnings, ..) = ground(
                         &pipeline,
                         query,
                         context,
                         pack,
                         evidence,
-                        checked,
+                        CheckOptions {
+                            packs_validated: true,
+                            prevalidated: Some(prevalidated.unwrap_or_default()),
+                            ..options
+                        },
                         &mut Default::default(),
                     );
                     g.missing.is_empty()
@@ -9985,8 +10160,7 @@ fn ground(
     let mut unmapped_groups = BTreeMap::<_, BTreeSet<String>>::new();
     for (sources, group) in unmapped_fields {
         let sources = few(&sources);
-        let field_names =
-            field_names.get_or_init(|| primary.map_or_else(BTreeMap::new, listed_names));
+        let field_names = listed_fields();
         let from_inventory = evidence
             .and_then(|e| e.active_pack)
             .zip(pack)
@@ -11372,15 +11546,17 @@ struct AdviceGroup<'a> {
     fields: BTreeSet<String>,
 }
 
-fn listed_names<'a>(map: &'a DecodedPack<'_>) -> BTreeMap<&'a str, Vec<(&'a str, bool)>> {
+type ListedNames<'a> = BTreeMap<&'a str, Vec<(&'a str, bool)>>;
+
+fn listed_names<'a>(pack: &'a Pack, typed: &'a [Vec<environment::LegacyField>]) -> ListedNames<'a> {
     let mut names = BTreeMap::<_, Vec<_>>::new();
-    for field in map.typed.iter().flatten().filter(|field| listed(field)) {
+    for field in typed.iter().flatten().filter(|field| listed(field)) {
         names.entry(field.source_id.as_str()).or_default().push((
             field.path.as_str(),
             field.is_tag == Some(true) || field.path.starts_with('#'),
         ));
     }
-    for field in &map.pack.data.fields {
+    for field in &pack.data.fields {
         let coverage = &field["coverage"];
         if field["evidence_kind"] == "observed"
             && coverage["observed"] == false
@@ -11948,9 +12124,8 @@ struct MapIndex<'a> {
 }
 
 impl<'a> MapIndex<'a> {
-    fn new(map: &DecodedPack<'a>) -> Self {
-        let proofs: HashMap<_, _> = map
-            .pack
+    fn new(pack: &'a Pack, typed: &'a [Vec<environment::LegacyField>]) -> Self {
+        let proofs: HashMap<_, _> = pack
             .data
             .provenance
             .iter()
@@ -11992,7 +12167,7 @@ impl<'a> MapIndex<'a> {
                 .entry(window)
                 .or_default() += 1;
         };
-        for field in map.typed.iter().flatten() {
+        for field in typed.iter().flatten() {
             if field_is_observed(field)
                 && let Some(window) = &field.observation_window
             {
@@ -12004,7 +12179,7 @@ impl<'a> MapIndex<'a> {
                 add(&field.source_id, pid, doc_only);
             }
         }
-        for field in &map.pack.data.fields {
+        for field in &pack.data.fields {
             let doc_only =
                 field["evidence_kind"] == "documented" && field["coverage"]["observed"].is_null();
             let ids = field["provenance_ids"].as_array().into_iter().flatten();
@@ -12814,6 +12989,87 @@ impl<'a> FieldFilter<'a> {
     }
 }
 
+/// An index over the immutable explicit map shared by successive JSONL requests.
+/// The active inventory can change between requests and must be read separately.
+#[doc(hidden)]
+pub struct CheckBatch<'a> {
+    pack: &'a Pack,
+    fields: OnceCell<FieldPaths<'a>>,
+    names: OnceCell<ListedNames<'a>>,
+    proofs: OnceCell<MapIndex<'a>>,
+}
+
+impl<'a> CheckBatch<'a> {
+    pub fn new(pack: &'a Pack) -> Self {
+        Self {
+            pack,
+            fields: OnceCell::new(),
+            names: OnceCell::new(),
+            proofs: OnceCell::new(),
+        }
+    }
+
+    fn field_paths(&self) -> &FieldPaths<'a> {
+        self.fields.get_or_init(|| FieldPaths::new(self.pack))
+    }
+}
+
+struct FieldPaths<'a> {
+    paths: Vec<(&'a str, usize)>,
+    sources: HashSet<&'a str>,
+}
+
+impl<'a> FieldPaths<'a> {
+    fn new(pack: &'a Pack) -> Self {
+        let mut paths = Vec::with_capacity(pack.data.fields.len());
+        let mut sources = HashSet::new();
+        for (i, field) in pack.data.fields.iter().enumerate() {
+            if let Some(path) = field["path"].as_str() {
+                paths.push((path.trim_start_matches('#'), i));
+            }
+            if let Some(source) = field["source_id"].as_str() {
+                sources.insert(source);
+            }
+        }
+        paths.sort_unstable();
+        Self { paths, sources }
+    }
+
+    fn lookup(&self, name: &str) -> &[(&'a str, usize)] {
+        let name = name.trim_start_matches('#');
+        let start = self.paths.partition_point(|&(path, _)| path < name);
+        let rest = &self.paths[start..];
+        &rest[..rest.partition_point(|&(path, _)| path == name)]
+    }
+
+    fn candidates(&self, filter: &FieldFilter<'_>) -> Option<Vec<usize>> {
+        // Logical array reads can match many different concrete subscripts.
+        let normalized = filter
+            .needed_map_paths
+            .iter()
+            .chain(&filter.doc_parent_prefixes);
+        if !filter.array_reqs.is_empty()
+            || !filter.array_map_reads.is_empty()
+            || normalized.clone().any(|name| name.contains('['))
+        {
+            return None;
+        }
+        let mut rows = Vec::new();
+        for name in filter
+            .exact_trimmed
+            .iter()
+            .copied()
+            .chain(normalized.map(String::as_str))
+        {
+            rows.extend(self.lookup(name).iter().map(|&(_, i)| i));
+        }
+        // Restore pack order, retaining distinct records for the same name.
+        rows.sort_unstable();
+        rows.dedup();
+        Some(rows)
+    }
+}
+
 struct DecodedPack<'a> {
     typed: &'a [Vec<environment::LegacyField>],
     pack: &'a Pack,
@@ -12842,7 +13098,11 @@ impl<'a> DecodedPack<'a> {
         }
     }
 
-    fn decode_needed_fields(&mut self, filter: &FieldFilter<'_>) {
+    fn decode_needed_fields(
+        &mut self,
+        filter: &FieldFilter<'_>,
+        batch: Option<&'a CheckBatch<'_>>,
+    ) {
         self.fields.clear();
         self.sources_with_fields.clear();
         for field in self.typed.iter().flatten() {
@@ -12856,15 +13116,30 @@ impl<'a> DecodedPack<'a> {
                 self.fields.push(field.clone());
             }
         }
-        for value in &self.pack.data.fields {
-            if let Some(sid) = value.get("source_id").and_then(serde_json::Value::as_str) {
-                self.sources_with_fields.insert(sid);
-            }
+        let mut decode = |value: &serde_json::Value| {
             if filter.matches(value)
                 && let Ok(field) =
                     <environment::LegacyField as serde::Deserialize>::deserialize(value)
             {
                 self.fields.push(field);
+            }
+        };
+        if let Some(paths) = batch
+            .filter(|b| std::ptr::eq(b.pack, self.pack))
+            .map(CheckBatch::field_paths)
+            && let Some(rows) = paths.candidates(filter)
+        {
+            self.sources_with_fields
+                .extend(paths.sources.iter().copied());
+            for i in rows {
+                decode(&self.pack.data.fields[i]);
+            }
+        } else {
+            for value in &self.pack.data.fields {
+                if let Some(sid) = value.get("source_id").and_then(serde_json::Value::as_str) {
+                    self.sources_with_fields.insert(sid);
+                }
+                decode(value);
             }
         }
         self.types_absent.clear();

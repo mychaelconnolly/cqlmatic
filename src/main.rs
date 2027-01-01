@@ -1326,7 +1326,12 @@ fn analyze_generate(
     )
 }
 
-fn analyze_check(mut request: CheckRequest, common: &Common, pack: Option<&Pack>) -> Analysis {
+fn analyze_check(
+    mut request: CheckRequest,
+    common: &Common,
+    pack: Option<&Pack>,
+    batch: Option<&app::CheckBatch<'_>>,
+) -> Analysis {
     request.context = context(request.context, common);
     let base_context = request.context.clone();
     let query = request.query.clone();
@@ -1379,7 +1384,7 @@ fn analyze_check(mut request: CheckRequest, common: &Common, pack: Option<&Pack>
             )
         });
         let primary = pack.or_else(|| quick.as_ref().and_then(|quick| quick.active_pack.as_ref()));
-        let result = app::check_with_evidence(req, primary, evidence);
+        let result = app::check_with_validated_packs(req, primary, evidence, batch);
         (quick, target_applied, notice, fingerprint, result)
     };
     let (mut quick, mut target_applied, mut notice, fingerprint, mut result) = eval(&base_context);
@@ -1748,11 +1753,12 @@ fn check(args: CheckArgs) -> Result<i32, Diagnostic> {
         ));
     }
     let p = pack(&args.common)?;
+    let batch = p.as_ref().map(app::CheckBatch::new);
     if args.common.jsonl {
         let mut stream = args.brief.then(|| check_brief::BriefStream::new(true));
         return jsonl(
             &args.common,
-            |r: CheckRequest| analyze_check(r, &args.common, p.as_ref()),
+            |r: CheckRequest| analyze_check(r, &args.common, p.as_ref(), batch.as_ref()),
             false,
             stream.as_mut(),
         );
@@ -1800,7 +1806,7 @@ fn check(args: CheckArgs) -> Result<i32, Diagnostic> {
             },
         }
     };
-    let analysis = analyze_check(request, &args.common, p.as_ref());
+    let analysis = analyze_check(request, &args.common, p.as_ref(), batch.as_ref());
     if args.brief {
         let compact = check_brief::BriefStream::new(false).render(&analysis);
         output(&compact, false)?;

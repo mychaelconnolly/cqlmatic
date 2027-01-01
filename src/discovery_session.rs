@@ -362,8 +362,16 @@ impl Session {
         Ok(())
     }
 
+    fn period_limit(&self) -> usize {
+        // Native searches each open a period. A relay keeps one open across searches.
+        match self.transport {
+            Transport::Native => MAX_ACTIVE_PERIODS + self.attempts_len(),
+            Transport::Mcp => MAX_ACTIVE_PERIODS,
+        }
+    }
+
     fn open_clock(&mut self, now: String, max_seconds: Option<u64>) -> Result<(), Diagnostic> {
-        if self.periods.len() >= MAX_ACTIVE_PERIODS {
+        if self.periods.len() >= self.period_limit() {
             return Err(error(
                 "LOCAL_SIZE",
                 "Discovery pause history reached its bounded limit.",
@@ -408,13 +416,8 @@ pub(super) fn time(state: &State) -> Option<Time> {
 fn search_estimate(state: &State) -> Option<Diagnostic> {
     let searches = discovery::expected_searches(&state.request)?.high;
     let allowed = state.request.max_queries;
-    let change = if searches > discovery::MAX_QUERIES {
-        "fewer sources".into()
-    } else {
-        format!("max_queries {searches}")
-    };
     (searches > allowed).then(|| {
-        Diagnostic::warning(SEARCH_ESTIMATE, format!("This run may need up to {searches} searches, and max_queries allows {allowed}. If it needs more, it fails and its answers are lost. It sends only the searches that it needs. Unless the user set this limit, pause the run before its first search and prepare it again with {change}."))
+        Diagnostic::warning(SEARCH_ESTIMATE, format!("This run may need up to {searches} searches, and max_queries allows {allowed}. If it needs more, the run fails and cannot resume. It sends only the searches that it needs. To narrow the selection, pause the run before its first search and prepare it again with fewer sources. Keep any limit the user set."))
     })
 }
 
@@ -804,7 +807,7 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
     if state.schema_version != 3
         || session.binding_sha256 != binding(state, session)?
         || session.periods.is_empty()
-        || session.periods.len() > MAX_ACTIVE_PERIODS
+        || session.periods.len() > session.period_limit()
         || session.attempts.len() > state.request.max_queries as usize
         || (session.transport == Transport::Mcp && !session.captures.is_empty())
         || (session.transport == Transport::Native && !state.answers.is_empty())
@@ -853,6 +856,8 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
     // The attempt that completed each probe.
     let mut completed_probes = BTreeMap::new();
     let mut last_dispatch = environment::parse_time(&state.created_at)?;
+    let prior_v8 = state.producer_version == FIRST_V8_PRODUCER
+        && state.discovery_algorithm == DISCOVERY_ALGORITHM;
     let historical_ended_attempts = matches!(
         state.producer_version.as_str(),
         "0.1.8"
@@ -930,7 +935,7 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
         if ended(&attempt.outcome)
             && (session.transport != Transport::Mcp
                 || attempt.terminal.is_none()
-                || (state.producer_version != producer && !historical_ended_attempts))
+                || (state.producer_version != producer && !historical_ended_attempts && !prior_v8))
         {
             return Err(tampered());
         }
@@ -968,7 +973,7 @@ fn validate_at(state: &State, producer: &str, now: &str) -> Result<(), Diagnosti
             return Err(tampered());
         }
         if state.producer_version != producer
-            && !(state.discovery_algorithm == SHORT_LISTING_DISCOVERY_ALGORITHM
+            && !((state.discovery_algorithm == SHORT_LISTING_DISCOVERY_ALGORITHM || prior_v8)
                 && session.transport == Transport::Native)
             && (attempt.dispatch_phase.is_some()
                 || attempt.dispatch_ended_at.is_some()
@@ -1489,6 +1494,9 @@ pub(super) fn check_census(state: &State) -> Result<(), Diagnostic> {
     let Some(session) = &state.session else {
         return Ok(());
     };
+    if !state.request.census {
+        return Ok(());
+    }
     let answers = accepted_rows(state)?;
     let open = usize::from(has_in_flight(state));
     let lost = session.attempts_len().saturating_sub(answers.len() + open);
@@ -2289,19 +2297,6 @@ fn complete_result(
     Ok(normalized)
 }
 
-pub fn step_resumable(
-    path: &Path,
-    answers: &[(String, PathBuf)],
-) -> Result<StepOutput, Diagnostic> {
-    let writer = storage::Writer::acquire(path)?;
-    let mut state = read_state(path)?;
-    if state.session.is_none() {
-        drop(writer);
-        return super::step(path, answers);
-    }
-    step_resumable_locked(&writer, &mut state, answers, false)
-}
-
 fn step_legacy_locked(
     writer: &storage::Writer,
     state: &mut State,
@@ -2438,7 +2433,7 @@ fn new_owner_notice(
     Ok(Some(notice))
 }
 
-fn step_resumable_locked(
+pub(super) fn step_resumable_locked(
     writer: &storage::Writer,
     state: &mut State,
     answers: &[(String, PathBuf)],

@@ -132,6 +132,10 @@ def ignored_cases(executable):
     return cases
 
 
+def release_env_prefix(version):
+    return f"CQLMATIC_V{version.replace('.', '')}"
+
+
 def requirements(target, case):
     name = case.rsplit("::", 1)[-1]
     if name.startswith("genuine_previous_release"):
@@ -144,16 +148,18 @@ def requirements(target, case):
         return (), PREVIOUS_KNOWLEDGE
     if name == "version_0120_discovery_inventory_with_a_measured_tab_opens_after_upgrade":
         return ("0.1.20",), "CQLMATIC_V0120_DISCOVERY_FIXTURE_DIR"
-    match = re.fullmatch(r"genuine_version_01([0-9]+)_(.+)", name)
+    match = re.fullmatch(r"genuine_version_0([12])([0-9]+)_(.+)", name)
     if match:
-        patch, purpose = match.groups()
+        minor, patch, purpose = match.groups()
+        version = f"0.{minor}.{patch}"
+        fixture = f"{release_env_prefix(version)}_NATIVE_HISTORY_DIR"
         if purpose == "import_reuses_retained_pack_and_proof_after_upgrade":
-            return (), f"CQLMATIC_V01{patch}_NATIVE_HISTORY_DIR"
-        version = (f"0.1.{patch}",)
+            return (), fixture
         if target == "native_history":
-            fixture = "CQLMATIC_NATIVE_HISTORY_DIR" if patch == "16" else f"CQLMATIC_V01{patch}_NATIVE_HISTORY_DIR"
-            return version if purpose.startswith("retained_one_shot_") else (), fixture
-        return version, None
+            if version == "0.1.16":
+                fixture = "CQLMATIC_NATIVE_HISTORY_DIR"
+            return (version,) if purpose.startswith("retained_one_shot_") else (), fixture
+        return (version,), None
     raise ValueError(f"No release inputs defined for {target}::{case}")
 
 
@@ -203,7 +209,7 @@ def main():
                 case_env = dict(env)
                 for version, binary in binaries.items():
                     if binary is not None:
-                        case_env[f"CQLMATIC_V{version.replace('.', '')}_BINARY"] = str(binary)
+                        case_env[f"{release_env_prefix(version)}_BINARY"] = str(binary)
                 if needs_source:
                     if previous is None:
                         previous = previous_manifest(directory, env)

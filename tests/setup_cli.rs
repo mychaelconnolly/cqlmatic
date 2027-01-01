@@ -543,6 +543,7 @@ fn host_managed_import_requires_bound_report_and_exact_available_tool() {
         "{connections:?}"
     );
     assert!(handoff.contains("search-all"));
+    assert!(handoff.contains("omit max_queries unless the user set a search limit"));
     assert!(handoff.contains("set search_started_at to the answer's arrival time"));
     assert!(handoff.contains("recorded_at is at least the retained provider lifetime later"));
     assert!(handoff.contains("submit the answer as result_file and keep the case unknown"));

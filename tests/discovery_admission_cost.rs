@@ -425,7 +425,7 @@ fn admission_is_read_only() {
     assert!(discovery::admit(&wider, None, now).is_err());
     wider.max_queries = 2;
     discovery::admit(&wider, None, now).unwrap();
-    // Above the 1,000-query ceiling no limit helps: fewer sources do.
+    // A caller can allow more than 1,000 searches, but never more than 10,000.
     let fields = plain("p", 4000);
     let names: Vec<String> = (0..5).map(|index| format!("explicit-{index}")).collect();
     let selections: Vec<Value> = names
@@ -438,15 +438,31 @@ fn admission_is_read_only() {
         "population_fields":selections,"max_queries":1000,"max_seconds":60}))
     .unwrap();
     assert_eq!(estimate(&explicit).1, 5 * 204);
-    let ceiling = discovery::admit(&explicit, None, now).unwrap_err();
+    let small = discovery::admit(&explicit, None, now).unwrap_err();
+    assert!(small.message.contains("Set max_queries to at least 1020."));
+    explicit.max_queries = 10_000;
+    discovery::validate_request(&explicit).unwrap();
+    discovery::admit(&explicit, None, now).unwrap();
+    explicit.max_queries = 10_001;
     assert_eq!(
-        ceiling.message,
-        "The 1020 searches needed when every selected source has events exceed the 1000-query ceiling. Select fewer sources or population fields."
+        discovery::validate_request(&explicit).unwrap_err().message,
+        discovery::BUDGET_RANGE
     );
+    explicit.max_queries = 1000;
     explicit.sources.pop();
     explicit.population_fields.pop();
     assert_eq!(estimate(&explicit).1, 4 * 204);
     discovery::admit(&explicit, None, now).unwrap();
+    let names = plain("repo", 100);
+    let wide = self::request(
+        &names.iter().map(String::as_str).collect::<Vec<_>>(),
+        json!({"max_queries":10000, "value_fields":plain("value", 100)}),
+    );
+    let ceiling = discovery::admit(&wide, None, now).unwrap_err();
+    assert!(
+        ceiling.message.contains("exceed the 10000-query ceiling"),
+        "{ceiling:?}"
+    );
     // A predecessor created at the same instant admits the run, but activation still needs a
     // candidate created after it.
     let pack = read_active_pack(&dir);
@@ -2244,7 +2260,7 @@ fn reachable_cost_matrix() {
     let listed = Source::live(&["kind.0001", "user"]);
     assert!(plan(&omitted, &World::of(&[("synthetic", listed)])).is_err());
 
-    // Above the 1,000-search ceiling: five Full sources can take 1,120 searches and 100 Quick
+    // Above the selected 1,000-search budget: five Full sources can take 1,120 searches and 100 Quick
     // sources 2,500. The highest total within the limit completes; the most exhausts it.
     let names: Vec<String> = (0..5).map(|index| format!("full-{index}")).collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -2277,6 +2293,9 @@ fn reachable_cost_matrix() {
             .message
             .contains("Discovery budget exhausted")
     );
+    let mut allowed = r;
+    allowed.max_queries = 10_000;
+    assert_eq!(witness(&allowed, &most).0.len(), planned.len());
 
     let names: Vec<String> = (0..100).map(|index| format!("quick-{index:03}")).collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();

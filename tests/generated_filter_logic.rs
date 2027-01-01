@@ -413,10 +413,11 @@ fn holds<T: Debug>(
 /// about has seen an event. `tempting` says whether a query looks as if it deserved a report.
 fn try_reports(
     counts: [u32; 2],
-    code: &str,
+    finding: (&str, Option<&str>),
     places: impl Fn(&Steps, &Parts) -> Vec<Place>,
     tempting: impl Fn(&Parts) -> bool,
 ) {
+    let (code, prefix) = finding;
     holds(counts, queries(), |query| {
         let text = text(&query);
         let parts = Parts::default().steps(&query);
@@ -436,7 +437,10 @@ fn try_reports(
             }
         }
         let (result, found) = check(&text)?;
-        let reported = result.diagnostics.iter().any(|x| x.code == code);
+        let reported = result
+            .diagnostics
+            .iter()
+            .any(|x| x.code == code && prefix.is_none_or(|prefix| x.message.starts_with(prefix)));
         prop_assert!(
             !reported,
             "\n{text}\nmust not get {code}, see these events:\n{why}{found}"
@@ -458,16 +462,26 @@ fn a_reported_contradiction_lets_no_event_through() {
         ]
         .concat()
     };
-    try_reports([1400, 73], "CQL_FILTER_CONTRADICTION", places, Parts::clash);
+    try_reports(
+        [1400, 73],
+        ("CQL_FILTER_CONTRADICTION", None),
+        places,
+        Parts::clash,
+    );
 }
 
-/// A check reports a filter without effect only if some `or` of the query drops no event.
+/// An unconditional report requires some `or` of the query that drops no event.
 #[test]
-fn a_reported_filter_without_effect_has_an_or_that_drops_nothing() {
+fn a_reported_unconditional_or_drops_nothing() {
     let negative = |text: &str| text.contains("!=") || text.contains("not ");
     let tempting = |parts: &Parts| parts.ors.iter().any(|x| negative(&x.1));
     let ors = |_: &Steps, parts: &Parts| parts.ors.clone();
-    try_reports([800, 29], "CQL_FILTER_NO_EFFECT", ors, tempting);
+    try_reports(
+        [800, 29],
+        ("CQL_FILTER_NO_EFFECT", Some("This OR always matches")),
+        ors,
+        tempting,
+    );
 }
 
 /// A check reports an unreachable branch only if a branch of a `case` or `match` takes no event.
@@ -475,7 +489,12 @@ fn a_reported_filter_without_effect_has_an_or_that_drops_nothing() {
 fn a_reported_unreachable_branch_takes_no_event() {
     let tempting = |parts: &Parts| parts.branches.len() > 1 && parts.clash();
     let branches = |_: &Steps, parts: &Parts| parts.branches.clone();
-    try_reports([800, 17], "CQL_UNREACHABLE_BRANCH", branches, tempting);
+    try_reports(
+        [800, 17],
+        ("CQL_UNREACHABLE_BRANCH", None),
+        branches,
+        tempting,
+    );
 }
 
 /// Whether a step is a filter, or an assignment to another field than this one.
@@ -742,18 +761,20 @@ fn rewrites_match_the_original_rows_as_groups() {
 /// passes. Removing an always-true OR preserves matching, and a contradictory AND passes no event.
 #[test]
 fn a_diagnostic_inside_an_alternative_has_the_reported_effect() {
-    let inputs = (0..2usize, any::<bool>(), any::<bool>(), 0..4usize);
-    holds([200, 50], inputs, |(name, inequality, same, depth)| {
+    let inputs = (0..2usize, any::<[bool; 4]>(), 0..4usize);
+    let try_input = |(name, variants, depth): (usize, [bool; 4], usize)| {
+        let [inequality, same, distributed, negative_guard] = variants;
         let op = if inequality { "!=" } else { "=" };
         let second = if same { "al" } else { "bob" };
         let terms = vec![Is(name, false, op, "al"), Is(name, false, op, second)];
-        let predicate = if inequality {
-            Or(true, terms)
-        } else {
-            And(" ", terms)
-        };
-        let guard = Is(2, false, "=", "al");
+        let guard = Is(2, false, if negative_guard { "!=" } else { "=" }, "al");
         let in_branch = |part| And(" ", vec![guard.clone(), part]);
+        let distributed = inequality && distributed;
+        let predicate = match (inequality, distributed) {
+            (true, true) => Or(true, terms.into_iter().map(in_branch).collect()),
+            (true, false) => Or(true, terms),
+            (false, _) => And(" ", terms),
+        };
         let alternate = Is(2, false, "=", "bob");
         let wrap = |part| {
             let branch = in_branch(part);
@@ -764,7 +785,11 @@ fn a_diagnostic_inside_an_alternative_has_the_reported_effect() {
             filter
         };
         let filter = wrap(predicate.clone());
-        let without = wrap(And(" ", vec![]));
+        let without = wrap(if distributed {
+            guard.clone()
+        } else {
+            And(" ", vec![])
+        });
         let query = condition(&filter);
         let (result, found) = check(&query)?;
         let code = if inequality {
@@ -793,7 +818,8 @@ fn a_diagnostic_inside_an_alternative_has_the_reported_effect() {
         let expected = if inequality { equivalent } else { !can_pass };
         prop_assert_eq!(reports, usize::from(expected), "{}\n{}", query, found);
         Ok(expected)
-    });
+    };
+    holds([200, 50], inputs, try_input);
 }
 
 /// Read the native subset this property generates, so assertions run the actual printed form.

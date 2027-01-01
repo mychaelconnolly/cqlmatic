@@ -678,6 +678,23 @@ fn unreadable_query_text(input: &str) -> Option<Failure> {
     })
 }
 
+pub(crate) fn after_commands(
+    input: &str,
+    parameters: Option<&BTreeMap<String, String>>,
+    borrowed: &[super::validate::ReplacedStep],
+) -> Option<Pipeline> {
+    for composition in [false, true] {
+        let mut p = Parser::new(input, 0, composition);
+        p.parameters = parameters;
+        p.bound_rewrites = true;
+        p.borrowed = borrowed;
+        if let Ok(pipeline) = p.query() {
+            return Some(pipeline);
+        }
+    }
+    None
+}
+
 fn parse_pipeline<'a>(
     input: &'a str,
     function_composition: bool,
@@ -716,6 +733,7 @@ fn parse_pipeline<'a>(
 }
 
 struct Parser<'a> {
+    borrowed: &'a [super::validate::ReplacedStep],
     input: &'a str,
     pos: usize,
     depth: usize,
@@ -724,6 +742,7 @@ struct Parser<'a> {
     bound_rewrites: bool,
     named_query_kind: PipelineKind,
     advisories: Vec<Advisory>,
+    null_phrases: Vec<(usize, String)>,
     bare_text_terms: Vec<Range<usize>>,
     /// Where the alternatives after the first start in the last `or`; empty when it had one term.
     or_starts: Vec<usize>,
@@ -825,6 +844,7 @@ impl<'a> Parser<'a> {
     fn new(input: &'a str, pos: usize, function_composition: bool) -> Self {
         Self {
             input,
+            borrowed: &[],
             pos,
             depth: 0,
             nodes: 0,
@@ -832,6 +852,7 @@ impl<'a> Parser<'a> {
             bound_rewrites: false,
             named_query_kind: PipelineKind::Subquery,
             advisories: vec![],
+            null_phrases: vec![],
             bare_text_terms: vec![],
             or_starts: vec![],
             mixed_groups: precedence::MixedGroups::new(),
@@ -1459,6 +1480,7 @@ impl<'a> Parser<'a> {
                 &steps,
                 &step_ranges,
                 &p.parameter_starts,
+                p.borrowed,
                 std::mem::replace(&mut p.mixed_groups, enclosing_groups),
                 &mut advisories,
             );
@@ -1672,9 +1694,17 @@ impl<'a> Parser<'a> {
         self.rewind(start);
         self.space();
         let first = self.pos;
+        let earlier = self.null_phrases.len();
         let Some(filter) = self.and(suffix)? else {
             return Ok(None);
         };
+        // A comparison anywhere in this filter identifies a plain word as a field,
+        // even when the null phrase is parenthesized or the value is a parameter.
+        for (index, name) in self.null_phrases.drain(earlier..) {
+            if filter.any_comparison(&|field, _, _| field == name) {
+                self.advisories[index].informational = false;
+            }
+        }
         let filter_end = suffix.filter_end.unwrap_or(self.pos);
         if self.probe(filter_end, |p| p.looks_like_sql(first, &filter)) {
             self.advise(
@@ -2229,9 +2259,35 @@ impl<'a> Parser<'a> {
                     if let Some(name) = null_field {
                         let field_like =
                             field_like_identifier(name) || word == "IS" && !all_capitals(name);
-                        if field_like || terms.len() == 3 {
+                        // Only adjacent bare words extend a phrase. The parser already
+                        // knows the token positions, including comments between tokens.
+                        let bare = |i: usize| match terms.get(i)? {
+                            Filter::Text(Pattern::Text(word))
+                                if self.input[starts[i]..].starts_with(word) =>
+                            {
+                                Some(starts[i]..starts[i] + word.len())
+                            }
+                            _ => None,
+                        };
+                        let end = self.input.len() - after_target.len();
+                        let before = index
+                            .checked_sub(1)
+                            .and_then(bare)
+                            .and_then(|word| self.input.get(word.end..start));
+                        let after =
+                            bare(index + 3).and_then(|word| self.input.get(end..word.start));
+                        if field_like
+                            || before
+                                .into_iter()
+                                .chain(after)
+                                .all(|gap| !super::advice::filter_scope::trivia(gap).is_empty())
+                        {
+                            if !field_like {
+                                self.null_phrases
+                                    .push((self.advisories.len(), name.to_owned()));
+                            }
                             let replacement = presence_filter(name, !negated != negated_name);
-                            self.advise("CQL_NULL_TEXT", format!("This searches event text. Write {replacement}. To search for the phrase, put it in double quotes."), !field_like, Some(start..self.input.len() - after_target.len()));
+                            self.advise("CQL_NULL_TEXT", format!("This searches event text. Write {replacement}. To search for the phrase, put it in double quotes."), !field_like, Some(start..end));
                         }
                         continue;
                     }

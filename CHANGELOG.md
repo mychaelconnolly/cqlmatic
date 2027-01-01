@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.1
+
+- Explain how to fix pasted commands, source selectors and null checks, and avoid follow-up warnings caused by treating a pasted command as a filter.
+- Catch ineffective exclusions even when both alternatives repeat the same source filters. Keep unreachable match branches out of field checks.
+- Explain how to save a search answer again when its text and structured content disagree. Guide agents to check field coverage on the selected event kind.
+- Calculate the search allowance for new inventory runs from the selected sources and fields unless a limit is supplied.
+- Raise the per-run discovery search budget ceiling from 1,000 to 10,000.
+- Speed up repeated query checks on large maps and reduce peak memory when saving discovery results.
+- Keep field names, timestamp units and sampled text available to the search guard on large maps.
+
 ## 0.2.0
 
 ### Checking queries

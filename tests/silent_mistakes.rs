@@ -2156,3 +2156,182 @@ fn paired_row_advice_distinguishes_shared_and_disjoint_outputs() {
         "{result:?}"
     );
 }
+
+#[test]
+fn source_selectors_from_other_languages_are_not_silent_text_searches() {
+    for query in [
+        "index=main sourcetype=ShipLog route=coastal | count()",
+        "sourcetype=\"ShipLog\" | count()",
+        "#repo=ships | index=fleet-* | count()",
+        "SecurityEvent | route=coastal | count()",
+        "DeviceProcessEvents | count()",
+        "FROM logs-* | route=coastal | count()",
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.outcome,
+            Outcome::NeedsFix,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        let warning = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CQL_FOREIGN_STEP")
+            .unwrap();
+        assert!(warning.message.contains("#Vendor") && warning.message.contains("#event.module"));
+        let accepted = format!(
+            "{query}\n// cqlmatic accept CQL_FOREIGN_STEP: these names are intentional here"
+        );
+        assert_eq!(check(&accepted).outcome, Outcome::Ready, "{accepted}");
+    }
+    for query in [
+        "index=12",
+        "index=\"42\"",
+        "index=*",
+        "index!=main",
+        "tag=index",
+        "index := \"main\" | index=main",
+        "rename(old, as=sourcetype) | sourcetype=main",
+        "SecurityEvent",
+        "\"SecurityEvent\" | count()",
+        "SecurityEvent error | count()",
+        "from here | count()",
+        "\"FROM logs-*\" | count()",
+        "FROM \"logs-*\" | count()",
+        "route=coastal | SecurityEvent | count()",
+        "index=/main/",
+        "index=3.14",
+    ] {
+        let result = check(query);
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_FOREIGN_STEP"),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn a_comparison_in_the_same_filter_identifies_a_plain_null_field() {
+    for (query, expected) in [
+        ("user is null or user=root | count()", "user!=*"),
+        ("not user is null or user=root", "user=*"),
+        ("(not user is null) or user=root", "user=*"),
+        ("null is user or user=root", "user!=*"),
+        ("user is null and user=?{name=root}", "user!=*"),
+        (
+            r#"user=root and user is null and "login failed""#,
+            "user!=*",
+        ),
+        (
+            r#"user=root and user is null and /* login text */ ("login failed")"#,
+            "user!=*",
+        ),
+        (
+            "user=root and user is null and /* status */ error",
+            "user!=*",
+        ),
+        ("error and /* status */ user is null user=root", "user!=*"),
+        (r#""login failed" user is null user=root"#, "user!=*"),
+        ("user is not null and user=root", "user=*"),
+        ("user=root or (user is null)", "user!=*"),
+        ("user is null or (host=a user=root)", "user!=*"),
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.outcome,
+            Outcome::NeedsFix,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == "CQL_NULL_TEXT"
+                && d.severity == Severity::Warning
+                && d.message.contains(expected)),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    for query in [
+        "user is null | count()",
+        "user is null and host=a | count()",
+        "user is null or host=\"user=root\"",
+        "user is null | user=root",
+    ] {
+        let result = check(query);
+        assert_eq!(
+            result.outcome,
+            Outcome::Ready,
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_NULL_TEXT" && d.severity == Severity::Info),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    for query in [
+        "error user is null and user=root",
+        "error /* detail */ user is null and user=root",
+        "user=root and user is null /* detail */ error",
+    ] {
+        assert_eq!(check(query).outcome, Outcome::Ready, "{query}");
+    }
+    assert_eq!(
+        check("\"user is null\" or user=root").outcome,
+        Outcome::Ready
+    );
+}
+
+#[test]
+fn intentional_field_names_are_not_source_selectors() {
+    let generated = app::generate(
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1, "input": {"mode":"plan","plan":{
+                "source":{}, "filters":[{"op":"eq","field":"index","value":"main"}]
+            }}
+        }))
+        .unwrap(),
+        None,
+    );
+    assert_eq!(generated.outcome, Outcome::Ready, "{generated:?}");
+    for name in ["index", "sourcetype"] {
+        let query = format!(r#"{name}="main" | count()"#);
+        let result = app::check(
+            CheckRequest {
+                schema_version: 1,
+                id: None,
+                query,
+                parameters: Default::default(),
+                context: Context {
+                    confirmed_fields: vec![name.into()],
+                    ..Default::default()
+                },
+            },
+            None,
+        );
+        assert_eq!(result.outcome, Outcome::Ready, "{result:?}");
+    }
+    for query in [
+        "eval index=hello | index=main",
+        "#repo=logs | extend sourcetype=host | sourcetype=main",
+    ] {
+        let result = check(query);
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("Splunk source selectors")),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}

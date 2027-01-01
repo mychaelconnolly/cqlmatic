@@ -181,12 +181,11 @@ fn case(arm: impl Strategy<Value = Filter>) -> impl Strategy<Value = Filter> {
 }
 
 /// A `match` on this tag, with a comparison of the tag for each arm. An arm takes every event that
-/// it matches, also if it drops them. No arm follows one that takes every event: a check stops such
-/// a query with `CQL_UNREACHABLE_BRANCH`, whatever its evidence is.
+/// it matches, also if it drops them. Arms after a catch-all are still written to test that they
+/// do not change which events can ground the query.
 fn matched(tag: usize, arm: impl Strategy<Value = Filter>) -> impl Strategy<Value = Filter> {
     arms(arm).prop_map(move |arms| {
-        let all = events(tag, |_| true);
-        let (mut text, mut lets, mut left) = (String::new(), 0, all);
+        let (mut text, mut lets, mut left) = (String::new(), 0, events(tag, |_| true));
         for ((filter, x, y), passes) in arms {
             let end = ["false", "kind := 1"][usize::from(passes)];
             text += &format!("{filter} => {end}; ");
@@ -194,9 +193,6 @@ fn matched(tag: usize, arm: impl Strategy<Value = Filter>) -> impl Strategy<Valu
                 lets |= left & x;
             }
             left &= y;
-            if x & all == all {
-                break;
-            }
         }
         let text = text.replace(&format!("{}=", TAGS[tag]), "");
         (format!("| {} match {{ {text}}} |", TAGS[tag]), lets, !lets)
@@ -764,6 +760,39 @@ fn a_strict_check_needs_evidence_from_events_the_query_lets_through() {
     strict([900, 30], Some(1..4), queries(before, filter, Just(None)));
 }
 
+#[test]
+fn a_strict_check_ignores_arms_after_a_dropping_match_wildcard() {
+    let query = "#event_simpleName match { ProcB => kind := 1; * => false; * => kind := 1; } | userName=alice";
+    let pack = pack(&vec![(
+        ["repo_a", ""],
+        "ProcA",
+        vec!["userName"],
+        "unlisted",
+    )]);
+    for (query, observed) in [
+        (query.replace("ProcB", "ProcA"), true),
+        (query.into(), false),
+    ] {
+        let result = check(&query, true, &pack, &[]);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_UNREACHABLE_BRANCH"),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        if observed {
+            assert_eq!(
+                result.grounding.basis["*:*:userName"], "observed in a bounded sample",
+                "{query}"
+            );
+        } else {
+            assert_eq!(result.grounding.missing, ["*:*:userName"], "{query}");
+        }
+    }
+}
+
 /// Where the map lists all events of a source, its fields support a strict check only if one of
 /// these events passes the filters. Then they do, unless the query names an event of its own.
 #[test]
@@ -1077,4 +1106,24 @@ fn an_unresolved_event_filter_accepts_only_its_own_saved_fields() {
         "{:?}",
         result.grounding
     );
+}
+
+#[test]
+fn only_reachable_match_arms_supply_a_correlation_key() {
+    let pack = pack(&vec![(
+        ["repo_a", ""],
+        "ProcA",
+        vec!["userName"],
+        "unlisted",
+    )]);
+    for (fallback, ready) in [("false", true), ("true", false)] {
+        let query = format!(
+            "correlate(A:{{key := 1}}, aggregation=[B:{{userName match {{ bob => key := 1; * => {fallback}; alice => true }} | count()}}], globalConstraints=[key])\n// cqlmatic accept CQL_UNREACHABLE_BRANCH: the final arm cannot run"
+        );
+        let result = check(&query, true, &pack, &[]);
+        assert_eq!(result.outcome == Outcome::Ready, ready, "{result:?}");
+        if !ready {
+            assert_eq!(result.grounding.missing, ["*:*:key"], "{result:?}");
+        }
+    }
 }

@@ -103,19 +103,6 @@ pub(super) fn assignment_form(target: &str, source: &str) -> Option<String> {
                 let pattern = conditions::quoted_value(pattern)?;
                 return extract_first(&target, &pattern, safe_field(input)?);
             }
-            "bin" => {
-                let [input, interval] = arguments.as_slice() else {
-                    return None;
-                };
-                let input = safe_field(input)?;
-                let interval: u64 = interval.parse().ok()?;
-                if interval == 0 {
-                    return None;
-                }
-                return Some(format!(
-                    "{target} := {input} / {interval} | {target} := math:floor({target}) * {interval}"
-                ));
-            }
             "strcat" => {
                 let values: Vec<_> = arguments
                     .iter()
@@ -143,6 +130,12 @@ pub(super) fn assignment_form(target: &str, source: &str) -> Option<String> {
         return concatenate(&target, values.iter());
     }
     let expression = value(source)?;
+    if let Value::Call(call) = &expression
+        && catalog::function(&call.name).is_none()
+        && let Some(form) = super::super::names::scalar_assignment(&target, source, call)
+    {
+        return Some(form);
+    }
     if let Value::Binary { op, .. } = &expression
         && op == "+"
     {

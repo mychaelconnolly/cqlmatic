@@ -133,6 +133,29 @@ test('both documents load theme before CSS and hide the control without JS', () 
   assert.match(css, /\.theme-toggle\s*\{[^}]*width:\s*44px;[^}]*height:\s*44px;/);
 });
 
+test('the version comparison follows the workflow and leaves the query benchmark first', () => {
+  const html = readFileSync(join(__dirname, 'public/index.html'), 'utf8');
+  const notes = readFileSync(join(__dirname, '../RELEASE-NOTES.md'), 'utf8');
+  const readme = readFileSync(join(__dirname, '../README.md'), 'utf8');
+  const benchmarks = readFileSync(join(__dirname, '../docs/BENCHMARKS.md'), 'utf8');
+  const workflow = html.indexOf('<section id="workflow"');
+  const section = html.indexOf('<section id="optimizations"');
+  const chart = html.indexOf('<figure class="performance"');
+  const requirements = html.indexOf('<section id="requirements"');
+  assert.ok(workflow > 0 && workflow < section && section < chart && chart < requirements);
+  const figure = html.slice(section, requirements);
+  assert.match(figure, /Optimizations in 0\.2\.1/);
+  assert.match(figure, /class="performance-key">v0\.2\.0 <span>v0\.2\.1<\/span>/);
+  assert.match(figure, /benchmarks\/#large-maps/);
+  assert.match(benchmarks, /## Query quality[\s\S]*## Large maps[\s\S]*v0\.2\.0 \| v0\.2\.1/);
+  assert.match(readme, /https:\/\/cqlmatic\.dev\/#optimizations/);
+  assert.doesNotMatch(readme, /cqlmatic-performance-/);
+  assert.match(notes, /## What’s new[\s\S]*## Optimizations in 0\.2\.1[\s\S]*<picture>/);
+  for (const theme of ['dark', 'light']) {
+    assert.ok(notes.includes(`/blob/v0.2.1/site/public/assets/cqlmatic-performance-${theme}.png?raw=1`));
+  }
+});
+
 test('opening award credit identifies the agent and keeps documentation discoverable', () => {
   const html = readFileSync(join(__dirname, 'public/index.html'), 'utf8');
   const readme = readFileSync(join(__dirname, '../README.md'), 'utf8');
@@ -143,7 +166,7 @@ test('opening award credit identifies the agent and keeps documentation discover
     assert.match(document, /November 2, 2026 hackathon winners announcement/);
     assert.doesNotMatch(document, /## Project background|cqlmatic-windows-x86_64\.exe/);
   }
-  assert.ok(html.indexOf('class="quick-start"') < html.indexOf('class="hero-benchmark"'));
+  assert.ok(html.indexOf('class="hero-benchmark"') < html.indexOf('class="quick-start"'));
   assert.ok(html.indexOf('class="hero-benchmark"') < html.indexOf('class="recognition"'));
   assert.ok(html.indexOf('class="recognition"') < html.indexOf('class="code-example"'));
   assert.match(html, /src="\/assets\/cqlmatic-benchmark-dark\.png" width="800" height="570"/);
@@ -151,13 +174,6 @@ test('opening award credit identifies the agent and keeps documentation discover
   assert.match(html, /href="https:\/\/docs\.cqlmatic\.dev\/benchmarks\/"/);
   assert.match(html, /href="https:\/\/docs\.cqlmatic\.dev\/"/);
   assert.match(readme, /^# CQLmatic\n/);
-  const titlePosition = readme.indexOf('# CQLmatic');
-  const chartPosition = readme.indexOf('src="site/public/assets/cqlmatic-benchmark-dark.png"');
-  const subtitlePosition = readme.indexOf('## Map your environment. Write CQL that fits your data.');
-  assert.ok(titlePosition >= 0 && titlePosition < chartPosition && chartPosition < subtitlePosition);
-  assert.match(readme, /srcset="site\/public\/assets\/cqlmatic-benchmark-dark\.png"/);
-  assert.match(readme, /srcset="site\/public\/assets\/cqlmatic-benchmark-light\.png"/);
-  assert.match(readme, /src="site\/public\/assets\/cqlmatic-benchmark-dark\.png" width="800" alt="/);
   assert.match(readme, /\[Benchmarks\]\(docs\/BENCHMARKS\.md\)/);
   const backgroundPosition = readme.indexOf("CQLmatic's query mechanics");
   const badgePosition = readme.indexOf('src="site/public/assets/agentworks-expert-builder-2026.png"');

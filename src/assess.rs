@@ -358,6 +358,10 @@ pub fn assess(request: AssessRequest, pack: Option<&Pack>) -> AssessResult {
                     "RESULT_INCOMPLETE",
                     "The MCP search tool reported incomplete results.",
                 ),
+                "MCP_SHAPE" if diagnostic.message == mcp::STRUCTURED_CONTENT_MISMATCH => (
+                    "RESULT_SHAPE",
+                    "The text content and structuredContent in the saved MCP result differ. Save the entire MCP tool result again exactly as received and retry.",
+                ),
                 _ => (
                     "RESULT_SHAPE",
                     "The saved MCP result has an unsupported shape or exceeds the size limit.",

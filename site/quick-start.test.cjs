@@ -44,7 +44,7 @@ test('landing quick start and workflow guide npx, Windows ZIP, skill reload, opt
   assert.match(html, /cqlmatic\.exe/);
   assert.match(html, /no global .*cqlmatic.* command|substitute/i);
 
-  const workflow = html.slice(html.indexOf('<section id="workflow"'), html.indexOf('<section id="requirements"'));
+  const workflow = html.slice(html.indexOf('<section id="workflow"'), html.indexOf('<section id="optimizations"'));
   assert.doesNotMatch(workflow, /<code class="command">cqlmatic\b/);
   assert.match(workflow, /<code class="command">npx cqlmatic@latest setup<\/code>/);
   assert.match(workflow, /<code class="command">npx cqlmatic@latest env inventory<\/code>/);
@@ -151,7 +151,7 @@ test('optional connections separate MCP searches from parser API access and show
   const readme = readFileSync(join(__dirname, '../README.md'), 'utf8');
   const html = readFileSync(join(__dirname, 'public/index.html'), 'utf8');
   const quickStart = readme.slice(readme.indexOf('**Quick start'), readme.indexOf('## Why CQLmatic'));
-  const hero = html.slice(html.indexOf('<section class="quick-start"'), html.indexOf('<figure class="hero-benchmark"'));
+  const hero = html.slice(html.indexOf('<section class="quick-start"'), html.indexOf('<div class="recognition"'));
   for (const [name, content] of [['README', quickStart], ['landing', hero]]) {
     assert.ok(content.includes("Connect to CrowdStrike's MCP server"), name);
     assert.ok(content.includes('Set up the CrowdStrike API'), name);
@@ -165,7 +165,7 @@ test('optional connections separate MCP searches from parser API access and show
   }
   assert.match(quickStart, /verified search tool[\s\S]*successful parser (?:API )?read/i);
   assert.match(hero, /<ul>[\s\S]*<li>[\s\S]*Connect to CrowdStrike's MCP server[\s\S]*<\/li>[\s\S]*<li>[\s\S]*Set up the CrowdStrike API[\s\S]*<\/li>/);
-  const workflow = html.slice(html.indexOf('<section id="workflow"'), html.indexOf('<section id="requirements"'));
+  const workflow = html.slice(html.indexOf('<section id="workflow"'), html.indexOf('<section id="optimizations"'));
   assert.match(workflow, /<h3>Connect to CrowdStrike's MCP server[\s\S]*<\/li>[\s\S]*<li>[\s\S]*<h3>Set up the CrowdStrike API/);
 });
 

@@ -84,6 +84,7 @@ type TimeSamples<'a> = Option<&'a dyn Fn(&str, bool) -> Option<TimeShape>>;
 /// What is known beyond the query itself: samples and fields of the map, and the search window.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Evidence<'a> {
+    pub(crate) borrowed: &'a [ReplacedStep],
     pub(crate) pattern_samples: PatternSamples<'a>,
     pub(crate) mapped_field: Option<&'a dyn Fn(&str) -> bool>,
     pub(crate) listed_reads: Option<&'a ListedReads>,
@@ -261,6 +262,57 @@ pub(super) fn ready_for_commands(
         }
 }
 
+/// Only the initial filters can be mistaken for another language's choice of data source.
+fn source_selection(
+    pipeline: &Pipeline,
+    query: &str,
+    mapped: Option<&dyn Fn(&str) -> bool>,
+    replacements: &[ReplacedStep],
+) -> Option<Diagnostic> {
+    for (index, (step, range)) in pipeline.steps.iter().zip(&pipeline.step_ranges).enumerate() {
+        let Step::Filter(filter) = step else { break };
+        if filter.has_call()
+            || filter_sets_fields(filter)
+            || replacements
+                .iter()
+                .any(|step| !step.keeps_filter && step.range == *range)
+        {
+            break;
+        }
+        let stage = query.get(range.clone())?;
+        let reason = if index == 0 && pipeline.steps.len() > 1
+            && matches!(filter, Filter::Text(Pattern::Text(word)) if word == stage)
+            && matches!(stage, "SecurityEvent" | "WindowsEvent" | "SigninLogs" | "AuditLogs" |
+                "DeviceProcessEvents" | "DeviceNetworkEvents" | "DeviceFileEvents" | "DeviceLogonEvents" | "CommonSecurityLog")
+        {
+            "CQL searches event text for this word. It does not select a KQL table."
+        } else if index == 0 && stage.split_once(char::is_whitespace).is_some_and(|(word, rest)| {
+            let pattern = rest.trim_start();
+            word.eq_ignore_ascii_case("from") && pattern.contains('*')
+                && pattern.chars().all(|c| c.is_ascii_alphanumeric() || ".*_-".contains(c))
+        }) {
+            "CQL searches event text for these words. FROM does not select an index."
+        } else if filter.any_comparison(&|name, op, value| {
+            matches!(name, "index" | "sourcetype") && op == "="
+                && matches!(value, Some(Pattern::Text(text)) if text.chars().any(char::is_alphabetic) && text.parse::<f64>().is_err())
+                && !mapped.is_some_and(|listed| listed(name))
+        }) {
+            "CQL treats index and sourcetype as event fields, not Splunk source selectors."
+        } else {
+            continue;
+        };
+        let mut warning = Diagnostic::warning(
+            "CQL_FOREIGN_STEP",
+            format!(
+                "{reason} Select the source using tags such as #Vendor or #event.module and values from your map."
+            ),
+        );
+        warning.span = Some(Box::new(span(query, range.start, range.end)));
+        return Some(warning);
+    }
+    None
+}
+
 fn check(
     pipeline: &Pipeline,
     query: &str,
@@ -269,6 +321,7 @@ fn check(
     command_probe: Option<CommandProbe<'_>>,
 ) -> Report {
     let Evidence {
+        borrowed,
         pattern_samples,
         mapped_field,
         listed_reads,
@@ -284,6 +337,7 @@ fn check(
         _ => window_ms,
     };
     let mut checker = Checker {
+        borrowed,
         projection_names: catalog::ProjectionNames::new(pipeline),
         query,
         diagnostics: Vec::new(),
@@ -359,6 +413,12 @@ fn check(
         &mut BTreeSet::new(),
         &mut state,
     );
+    if advises
+        && let Some(warning) =
+            source_selection(pipeline, query, mapped_field, &checker.replaced_steps)
+    {
+        checker.diagnostics.push(warning);
+    }
     if !checker.unused_tables.is_empty()
         && !checker.diagnostics.iter().any(|diagnostic| {
             matches!(
@@ -501,9 +561,40 @@ pub(crate) struct ReplacedStep {
     span: (usize, usize),
     /// The rest of the step stays a filter, so what the map says about its fields still holds.
     pub keeps_filter: bool,
+    replacement: Vec<Step>,
+    pub(crate) changed: BTreeSet<String>,
 }
 
 impl ReplacedStep {
+    pub(crate) fn at(steps: &[Self], start: usize) -> Option<&Self> {
+        steps
+            .binary_search_by_key(&start, Self::start)
+            .ok()
+            .map(|i| &steps[i])
+    }
+
+    pub(super) fn leaves_value(&self, field: &str) -> bool {
+        if self.replacement.is_empty() {
+            !self.changed.contains(field)
+        } else {
+            self.replacement
+                .iter()
+                .all(|step| leaves_value(step, field))
+        }
+    }
+
+    pub(crate) fn start(&self) -> usize {
+        self.range.start
+    }
+
+    pub(crate) fn is_primary(&self, diagnostic: &Diagnostic) -> bool {
+        self.code == diagnostic.code
+            && diagnostic
+                .span
+                .as_ref()
+                .is_some_and(|s| (s.start, s.end) == self.span)
+    }
+
     /// Whether `diagnostic` reads a word of this step as if the step were a filter.
     pub(crate) fn answers(&self, diagnostic: &Diagnostic) -> bool {
         diagnostic.severity != Severity::Error
@@ -902,6 +993,7 @@ struct LookupInput {
 }
 
 struct Checker<'a> {
+    borrowed: &'a [ReplacedStep],
     projection_names: catalog::ProjectionNames<'a>,
     query: &'a str,
     diagnostics: Vec<Diagnostic>,
@@ -1165,7 +1257,8 @@ impl Checker<'_> {
         let Some((start, end)) = self.stage_range else {
             return;
         };
-        let form = self.show_command_form(first_diagnostic, start, end);
+        let mut replacement = None;
+        let form = self.show_command_form(first_diagnostic, start, end, &mut replacement);
         let exact = form.is_some();
         let keeps_filter = advice::filter_command(&self.query[start..end]).is_some();
         // General advice about a filter step leaves the findings about its comparison.
@@ -1184,7 +1277,11 @@ impl Checker<'_> {
             && let Some(span) = &primary.span
             && span.start == start
         {
+            let (replacement, changed) =
+                advice::command_effect(&self.query[start..end], replacement.as_deref());
             self.replaced_steps.push(ReplacedStep {
+                replacement,
+                changed,
                 range: start..end,
                 code: primary.code.clone(),
                 span: (span.start, span.end),
@@ -1200,6 +1297,7 @@ impl Checker<'_> {
         first_diagnostic: usize,
         start: usize,
         end: usize,
+        replacement: &mut Option<String>,
     ) -> Option<String> {
         if let Some(diagnostic) = self.diagnostics[first_diagnostic..]
             .iter_mut()
@@ -1252,6 +1350,7 @@ impl Checker<'_> {
                 self.projected_input.as_ref(),
                 Some(&self.command_repairs),
                 self.after_aggregate,
+                replacement,
             )
         };
         if command.is_none()
@@ -1327,8 +1426,21 @@ impl Checker<'_> {
             let diagnostics = self.diagnostics.split_off(first_diagnostic);
             self.diagnostics
                 .extend(diagnostics.into_iter().filter(|diagnostic| {
-                    !(diagnostic.code == "CQL_FILTER_GLUED_TEXT"
-                        && diagnostic.message.starts_with(advice::FIXED_FILTER_VALUE))
+                    // A checked stats replacement already accounts for the borrowed dc() call.
+                    let covered_distinct_count = exact
+                        && diagnostic.code == "CQL_UNSUPPORTED_FUNCTION"
+                        && stage
+                            .split_whitespace()
+                            .next()
+                            .is_some_and(|word| word.eq_ignore_ascii_case("stats"))
+                        && diagnostic.span.as_ref().is_some_and(|span| {
+                            self.query[span.start..span.end]
+                                .split_once('(')
+                                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("dc"))
+                        });
+                    !(covered_distinct_count
+                        || diagnostic.code == "CQL_FILTER_GLUED_TEXT"
+                            && diagnostic.message.starts_with(advice::FIXED_FILTER_VALUE))
                 }));
         }
         let diagnostics = &mut self.diagnostics[first_diagnostic..];
@@ -1403,6 +1515,7 @@ impl Checker<'_> {
         preserve_bare_warning: bool,
         exact: bool,
     ) -> String {
+        let quote_command = !self.after_aggregate && message != advice::MISSING_TOP_PERCENT;
         let replacement_codes = [
             "CQL_FUNCTION_FILTER_COMPOSITION",
             "CQL_NUMERIC_FILTER",
@@ -1422,7 +1535,7 @@ impl Checker<'_> {
                 .position(|diagnostic| diagnostic.code == *code)
         });
         let Some(replace) = replace else {
-            if !self.after_aggregate {
+            if quote_command {
                 message.push_str(advice::QUOTE_COMMAND);
             }
             self.emit("CQL_FOREIGN_STEP", message, None, true);
@@ -1435,7 +1548,7 @@ impl Checker<'_> {
         } else if matches!(
             primary.code.as_str(),
             "CQL_BARE_COMMAND_WORD" | "CQL_OPERATOR_TEXT" | "CQL_NULL_TEXT"
-        ) && !self.after_aggregate
+        ) && quote_command
             && !message.starts_with("Leave out ")
         {
             message.push_str(advice::QUOTE_COMMAND);
@@ -2013,7 +2126,7 @@ impl Checker<'_> {
         // Inside the loop `fields` has those of one step, `earlier` has the others.
         let mut earlier = std::mem::take(&mut self.fields);
         let mut absent = BTreeSet::new();
-        let mut filter_facts = BTreeMap::new();
+        let mut filter_facts = BTreeMap::<&str, _>::new();
         let mut linked = false;
         // Order notes apply to a query's own stages, not to function arguments or branches.
         let own_stages = context == QueryContext::Plain
@@ -2247,6 +2360,12 @@ impl Checker<'_> {
                 }
             }
             match original_step {
+                _ if let Some(command) = self
+                    .stage_range
+                    .and_then(|(start, _)| ReplacedStep::at(self.borrowed, start)) =>
+                {
+                    filter_facts.retain(|field, _| command.leaves_value(field))
+                }
                 Step::Filter(f) if !f.has_call() && !filter_sets_fields(f) => {
                     if let Some(conflict) = check_conjunction(f, &mut filter_facts, None) {
                         self.emit(
@@ -3828,16 +3947,25 @@ impl Checker<'_> {
                 }
             }
             Filter::Or(terms) => {
-                if !same_disjunction
-                    && let Some((name, first, second)) =
-                        disjoint_inequalities(f, &mut BTreeMap::new())
-                {
-                    let name = field(name);
-                    let first = quote(first);
-                    let second = quote(second);
-                    self.emit("CQL_FILTER_NO_EFFECT", format!(
-                        "This OR always matches because {name} cannot equal both {first} and {second}. To exclude both values, write ({name}!={first} and {name}!={second})."
-                    ), None, true);
+                if !same_disjunction {
+                    let unconditional = disjoint_inequalities(f, &mut BTreeMap::new());
+                    if let Some((name, first, second)) =
+                        unconditional.or_else(|| guarded_inequalities(f, &mut BTreeMap::new()))
+                    {
+                        let name = field(name);
+                        let first = quote(first);
+                        let second = quote(second);
+                        let message = if unconditional.is_some() {
+                            format!(
+                                "This OR always matches because {name} cannot equal both {first} and {second}. To exclude both values, write ({name}!={first} and {name}!={second})."
+                            )
+                        } else {
+                            format!(
+                                "These alternatives always match events that pass their shared filters because {name} cannot equal both {first} and {second}. To exclude both values in these alternatives, keep the shared filters and use ({name}!={first} and {name}!={second})."
+                            )
+                        };
+                        self.emit("CQL_FILTER_NO_EFFECT", message, None, true);
+                    }
                 }
                 // The same disjunction already includes every descendant joined only by OR.
                 for term in terms {
@@ -15000,12 +15128,139 @@ fn disjoint_inequalities<'a>(
             .iter()
             .find_map(|term| disjoint_inequalities(term, excluded));
     }
-    let (name, text, equal) = scalar_comparison(filter)?;
-    if equal || !exact_filter_value(text) {
-        return None;
-    }
+    let (name, text) = exact_inequality(filter)?;
     let first = *excluded.entry(name).or_insert(text);
     different_exact_values(first, text).then_some((name, first, text))
+}
+
+fn exact_inequality(filter: &Filter) -> Option<(&str, &str)> {
+    let (name, text, equal) = scalar_comparison(filter)?;
+    (!equal && exact_filter_value(text)).then_some((name, text))
+}
+
+type GuardTerm<'a> = (String, Option<(&'a str, &'a str)>);
+type GuardedExclusions<'a> = BTreeMap<(&'a str, u64), Vec<GuardedExclusion<'a>>>;
+
+struct GuardedExclusion<'a> {
+    value: &'a str,
+    terms: Rc<[GuardTerm<'a>]>,
+    index: usize,
+}
+
+impl GuardedExclusion<'_> {
+    fn guards(&self) -> impl Iterator<Item = &str> {
+        let (before, after) = self.terms.split_at(self.index);
+        before.iter().chain(&after[1..]).map(|term| term.0.as_str())
+    }
+}
+
+fn guarded_inequalities<'a>(
+    filter: &'a Filter,
+    excluded: &mut GuardedExclusions<'a>,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    if let Filter::Or(terms) = filter {
+        return terms
+            .iter()
+            .find_map(|term| guarded_inequalities(term, excluded));
+    }
+    if !matches!(filter, Filter::And(_)) {
+        return None;
+    }
+    let mut terms = Vec::new();
+    collect_inequality_guards(filter, &mut terms)?;
+    if !terms.iter().any(|(_, exclusion)| exclusion.is_some()) {
+        return None;
+    }
+    terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    terms.dedup_by(|a, b| a.0 == b.0);
+    if terms.len() < 2 {
+        return None;
+    }
+    let terms: Rc<[_]> = terms.into();
+    let hashes: Vec<_> = terms
+        .iter()
+        .map(|(term, _)| {
+            let mut hasher = DefaultHasher::new();
+            term.hash(&mut hasher);
+            hasher.finish()
+        })
+        .collect();
+    let all = hashes.iter().fold(0, |all, hash| all ^ hash);
+    for (index, (_, exclusion)) in terms.iter().enumerate() {
+        let Some((name, value)) = *exclusion else {
+            continue;
+        };
+        // Index the remaining guards without copying a branch per exclusion. Verify bucket hits
+        // against the actual guards before reporting a match.
+        let alternatives = excluded.entry((name, all ^ hashes[index])).or_default();
+        let candidate = GuardedExclusion {
+            value,
+            terms: Rc::clone(&terms),
+            index,
+        };
+        if let Some(first) = alternatives
+            .iter()
+            .find(|earlier| earlier.guards().eq(candidate.guards()))
+        {
+            if different_exact_values(first.value, value) {
+                return Some((name, first.value, value));
+            }
+        } else {
+            alternatives.push(candidate);
+        }
+    }
+    None
+}
+
+fn collect_inequality_guards<'a>(filter: &'a Filter, terms: &mut Vec<GuardTerm<'a>>) -> Option<()> {
+    if let Filter::And(conjuncts) = filter {
+        return conjuncts
+            .iter()
+            .try_for_each(|term| collect_inequality_guards(term, terms));
+    }
+    let exclusion = exact_inequality(filter).or_else(|| {
+        // Typed exclusions that include missing fields lower to this form. The exact
+        // inequality already matches missing fields, so the absence arm adds nothing.
+        let Filter::Or(terms) = filter else {
+            return None;
+        };
+        let [absent, negative] = terms.as_slice() else {
+            return None;
+        };
+        let (field, "*", false) = scalar_comparison(absent)? else {
+            return None;
+        };
+        let (name, text) = exact_inequality(negative)?;
+        (field == name).then_some((name, text))
+    });
+    let rendered = if let Some((name, text)) = exclusion {
+        format!("{} != {}", field(name), quote(text))
+    } else {
+        pure_inequality_guard(filter).then_some(())?;
+        filter.render()
+    };
+    terms.push((rendered, exclusion));
+    Some(())
+}
+
+fn pure_inequality_guard(filter: &Filter) -> bool {
+    match filter {
+        Filter::Compare {
+            value,
+            parameterized: false,
+            ..
+        } => match value {
+            Pattern::Any | Pattern::Text(_) => true,
+            Pattern::Regex { pattern, .. } => !has_named_regex_capture(pattern),
+            _ => false,
+        },
+        Filter::And(terms) | Filter::Or(terms) => terms.iter().all(pure_inequality_guard),
+        Filter::Not(inner) => pure_inequality_guard(inner),
+        Filter::Bool(_) => true,
+        _ => false,
+    }
 }
 
 /// The fields that a filter wants to be missing, as `user!=*` does.
