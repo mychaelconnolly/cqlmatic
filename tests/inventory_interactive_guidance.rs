@@ -617,14 +617,40 @@ fn saved_scout_and_parser_inventory_are_reachable_without_network() {
 }
 
 #[test]
-fn below_minimum_budget_reprompts_then_prepares_and_reserves_probe() {
+fn full_discovery_sizes_budget_then_shows_it_before_reserving_a_probe() {
     let terminal = Terminal::new();
     terminal.confirm();
-    let (code, text) =
-        terminal.run("discover\n\n2026-01-01T00:00:00Z\n2026-01-01T01:00:00Z\n300\n\n\n\n1\n100\n");
+    let (code, text) = terminal.run(
+        "discover\n\n2026-01-01T00:00:00Z\n2026-01-01T01:00:00Z\n300\ndetail\n\nmeasurement\n",
+    );
     assert_eq!(code, 0, "{text}");
-    assert!(text.contains("Choose a limit from"), "{text}");
-    assert_eq!(terminal.state()["discovery_runs"][0]["max_queries"], 100);
+    assert!(!text.contains("Search limit ["), "{text}");
+    let state = terminal.state();
+    let run = &state["discovery_runs"][0];
+    let relay_path = std::path::Path::new(run["state_path"].as_str().unwrap());
+    let checkpoint = cqlmatic::mcp::inspect_state(relay_path).unwrap();
+    let searches = cqlmatic::discovery::expected_searches(&checkpoint.request).unwrap();
+    let limit = searches.high;
+    assert_eq!(run["max_queries"], limit);
+    assert_eq!(checkpoint.request.value_fields, ["detail"]);
+    assert_eq!(
+        checkpoint.request.population_fields[0].fields,
+        ["measurement"]
+    );
+    assert!(
+        text.contains(&format!("Estimated upper count: {limit} searches")),
+        "{text}"
+    );
+    assert!(text.contains("max_seconds allows 300"), "{text}");
+    assert!(text.contains("No search ran."), "{text}");
+    let (code, text) = terminal.run("probe\nreserve\n\nno\n");
+    assert_eq!(code, 2, "{text}");
+    assert!(
+        text.contains("Permission needed. No search reserved"),
+        "{text}"
+    );
+    let checkpoint = cqlmatic::mcp::inspect_state(relay_path).unwrap();
+    assert_eq!(cqlmatic::mcp::cost(&checkpoint, 0).searches.used, 0);
     let (code, text) = terminal.run("probe\nreserve\n\nyes\n");
     assert_eq!(code, 0, "{text}");
     let before = text
@@ -635,7 +661,7 @@ fn below_minimum_budget_reprompts_then_prepares_and_reserves_probe() {
         "Run 0   CID ",
         "View: search-all",
         "2026-01-01T00:00:00Z",
-        "100 searches and 300 seconds",
+        &format!("{limit} searches and 300 seconds"),
     ] {
         assert!(before.contains(required), "{text}");
     }
@@ -719,15 +745,27 @@ fn full_mode_selection_and_named_view_show_setup_and_require_wider_authorization
 }
 
 #[test]
-fn upper_query_limit_reprompts_and_back_preserves_state() {
-    let terminal = Terminal::new();
-    terminal.confirm();
-    let before = fs::read(terminal.0.join("state.json")).unwrap();
-    let (code, text) = terminal
-        .run("discover\n\n2026-01-01T00:00:00Z\n2026-01-01T01:00:00Z\n300\n\n\n\n1001\nback\n");
-    assert_eq!(code, 0, "{text}");
-    assert!(text.contains("to 1000, or b to cancel"), "{text}");
-    assert_eq!(before, fs::read(terminal.0.join("state.json")).unwrap());
+fn quick_discovery_sizes_budget_for_each_depth_without_a_count_prompt() {
+    let mut limits = Vec::new();
+    for depth in ["sources-only", "sources-and-fields"] {
+        let terminal = Terminal::new();
+        terminal.confirm();
+        terminal.action(json!({"kind":"set-discovery-mode","mode":"quick","quick_depth":depth}));
+        let (code, text) =
+            terminal.run("discover\n2026-01-01T00:00:00Z\n2026-01-01T01:00:00Z\n\n120\n");
+        assert_eq!(code, 0, "{text}");
+        assert!(!text.contains("Search limit ["), "{text}");
+        let state = terminal.state();
+        let run = &state["discovery_runs"][0];
+        let limit = run["max_queries"].as_u64().unwrap();
+        assert!(
+            text.contains(&format!("This run allows up to {limit}.")),
+            "{text}"
+        );
+        limits.push(limit);
+    }
+    assert_eq!(limits[0], 1);
+    assert!(limits[1] > limits[0]);
 }
 
 #[test]
@@ -755,15 +793,18 @@ fn unachievable_query_minimum_returns_to_selection_without_preparing() {
         .collect();
     terminal.action(json!({"kind":"confirm-target","environment":{"cloud":"us1","tenant":"0".repeat(32),"view":"search-all"},"scope":"selected-sources","context":"Synthetic bounded selection","expected_sources":expected}));
     let before = fs::read(terminal.0.join("state.json")).unwrap();
-    let values = (0..20)
+    let values = (0..100)
         .map(|index| format!("value{index}"))
         .collect::<Vec<_>>()
         .join(",");
     let (code, text) = terminal.run(&format!(
         "discover\n\n2026-01-01T00:00:00Z\n2026-01-01T01:00:00Z\n300\n{values}\n\n\n"
     ));
-    assert_eq!(code, 0, "{text}");
-    assert!(text.contains("limit is 1000 searches"), "{text}");
+    assert_eq!(code, 2, "{text}");
+    assert!(
+        text.contains("exceed the 10000-query ceiling. Select fewer sources or population fields."),
+        "{text}"
+    );
     assert_eq!(before, fs::read(terminal.0.join("state.json")).unwrap());
 }
 

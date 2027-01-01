@@ -23,12 +23,12 @@ function fixture(t, body = 'process.exit(0);') {
   const packagePath = path.join(root, 'package.json');
   const executable = `#!${process.execPath}\n${body}\n`;
   const manifest = {
-    version: '0.2.0',
+    version: '0.2.1',
     binaries: { [tuple]: { sha256: createHash('sha256').update(executable).digest('hex') } },
   };
   fs.writeFileSync(launcher, launcherSource);
   fs.writeFileSync(binary, executable, { mode: 0o755 });
-  fs.writeFileSync(packagePath, JSON.stringify({ version: '0.2.0' }));
+  fs.writeFileSync(packagePath, JSON.stringify({ version: '0.2.1' }));
   fs.writeFileSync(manifestPath, JSON.stringify(manifest));
   return { root, launcher, binary, manifestPath, packagePath, manifest };
 }
@@ -214,12 +214,12 @@ setInterval(() => {}, 1000);
   }
 });
 
-test('checked-in package and native manifest align on 0.2.0 and fail closed without bundled binaries', () => {
+test('checked-in package and native manifest align on 0.2.1 and fail closed without bundled binaries', () => {
   const repoRoot = path.resolve(__dirname, '..');
   const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'native-manifest.json'), 'utf8'));
-  assert.equal(pkg.version, '0.2.0');
-  assert.equal(manifest.version, '0.2.0');
+  assert.equal(pkg.version, '0.2.1');
+  assert.equal(manifest.version, '0.2.1');
   assert.deepEqual(Object.keys(manifest.binaries || {}).sort(), ['darwin-arm64', 'linux-x64']);
   const result = spawnSync(process.execPath, [path.join(__dirname, 'cqlmatic.cjs'), '--version'], {
     encoding: 'utf8', timeout: 5000,

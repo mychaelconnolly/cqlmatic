@@ -5,7 +5,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub const MAX_PACK_BYTES: u64 = 268_435_456;
 /// The sources, fields, values, proofs and annotations of one map, counted together.
@@ -151,24 +151,33 @@ impl Pack {
             reviewed_selectors: BTreeSet::new(),
             data,
         };
+        // A newly constructed pack has no external digest to verify.
         p.content_digest = p.digest()?;
-        p.validate()?;
+        p.validate_header()?;
+        p.data.validate()?;
         Ok(p)
     }
 }
+
+/// The pack as its digest covers it: with an empty `content_digest`.
+#[derive(Serialize)]
+struct DigestView<'a, F> {
+    format_version: u32,
+    environment: &'a EnvironmentId,
+    producer_version: &'a str,
+    profile_id: &'a str,
+    knowledge_revision: &'a str,
+    created_at: &'a str,
+    content_digest: &'static str,
+    data: &'a PackData<F>,
+}
+
 impl<F: Serialize> Pack<F> {
     pub fn digest(&self) -> Result<String, Diagnostic> {
-        #[derive(Serialize)]
-        struct DigestView<'a, F> {
-            format_version: u32,
-            environment: &'a EnvironmentId,
-            producer_version: &'a str,
-            profile_id: &'a str,
-            knowledge_revision: &'a str,
-            created_at: &'a str,
-            content_digest: &'static str,
-            data: &'a PackData<F>,
-        }
+        json_sha256(&self.digest_view())
+            .map_err(|_| Diagnostic::error("PACK_SERIALIZATION", "Cannot serialize pack."))
+    }
+    fn digest_view(&self) -> DigestView<'_, F> {
         let Self {
             format_version,
             environment,
@@ -180,7 +189,7 @@ impl<F: Serialize> Pack<F> {
             reviewed_selectors: _,
             data,
         } = self;
-        let view = DigestView {
+        DigestView {
             format_version: *format_version,
             environment,
             producer_version,
@@ -189,9 +198,7 @@ impl<F: Serialize> Pack<F> {
             created_at,
             content_digest: "",
             data,
-        };
-        json_sha256(&view)
-            .map_err(|_| Diagnostic::error("PACK_SERIALIZATION", "Cannot serialize pack."))
+        }
     }
     fn validate_header(&self) -> Result<(), Diagnostic> {
         validate_pack_header(
@@ -201,33 +208,6 @@ impl<F: Serialize> Pack<F> {
             &self.knowledge_revision,
             &self.created_at,
         )
-    }
-
-    fn with_fields<T>(self, fields: Vec<T>) -> Pack<T> {
-        let PackData {
-            sources,
-            fields: _,
-            values,
-            provenance,
-            annotations,
-        } = self.data;
-        Pack {
-            format_version: self.format_version,
-            environment: self.environment,
-            producer_version: self.producer_version,
-            profile_id: self.profile_id,
-            knowledge_revision: self.knowledge_revision,
-            created_at: self.created_at,
-            content_digest: self.content_digest,
-            reviewed_selectors: self.reviewed_selectors,
-            data: PackData {
-                sources,
-                fields,
-                values,
-                provenance,
-                annotations,
-            },
-        }
     }
 }
 
@@ -299,7 +279,8 @@ impl GuardPack {
 
     pub fn decode(bytes: &[u8]) -> Result<Self, Diagnostic> {
         if bytes.len() >= 3_000_000
-            && let Some(guard) = Self::decode_large(bytes)
+            && let Some(guard) = Self::decode_split(bytes, 256 * 1024)
+            && guard.fields.iter().map(Vec::len).sum::<usize>() >= 8000
         {
             return Ok(guard);
         }
@@ -309,74 +290,247 @@ impl GuardPack {
         })
     }
 
-    // Bound the work to this read. Workers release each JSON tree as soon as its
-    // typed field and canonical bytes are ready, in original field order.
-    fn decode_large(input: &[u8]) -> Option<Self> {
-        use serde_json::value::RawValue;
-        use std::borrow::Cow;
+    /// Decodes a map one field at a time in parallel runs of about `run_bytes`.
+    ///
+    /// `None` leaves the input to [`crate::storage::decode_pack`], which reads every map and names
+    /// what is wrong with a bad one.
+    fn decode_split(input: &[u8], run_bytes: usize) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+        use std::hash::BuildHasher;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let n = std::thread::available_parallelism().ok()?.get().min(8);
-        if n < 2 {
+        let text = std::str::from_utf8(input).ok()?;
+        let array = field_array(text)?;
+        // The map without its fields. Parsing it also checks the JSON on both sides of the cut.
+        let rest = [&text[..array.start], &text[array.end..]].concat();
+        let pack: Pack = serde_json::from_str(&rest).ok()?;
+        drop(rest);
+        if !pack.data.fields.is_empty() {
             return None;
         }
-        let raw: Pack<&RawValue> = serde_json::from_slice(input).ok()?;
-        if !(8000..=200_000).contains(&raw.data.fields.len()) {
-            return None;
-        }
-        raw.validate_header().ok()?;
-        let mut typed = Vec::with_capacity(n);
-        let mut canonical = Vec::with_capacity(raw.data.fields.len());
-        std::thread::scope(|s| {
-            let mut workers = Vec::new();
-            for chunk in raw.data.fields.chunks(raw.data.fields.len().div_ceil(n)) {
-                workers.push(
-                    std::thread::Builder::new()
-                        .spawn_scoped(s, move || {
-                            let mut fields = Vec::with_capacity(chunk.len());
-                            let mut values = Vec::with_capacity(chunk.len());
-                            let mut buf = Vec::new();
-                            for r in chunk {
-                                let val: Value = serde_json::from_str(r.get()).ok()?;
-                                fields.push(field(&val).ok()?);
-                                // Hash exactly the same representation as Pack::digest, including
-                                // absent keys, normalized numbers, and sorted object members.
-                                buf.clear();
-                                serde_json::to_writer(&mut buf, &val).ok()?;
-                                values.push(if buf == r.get().as_bytes() {
-                                    Cow::Borrowed(*r)
-                                } else {
-                                    Cow::Owned(
-                                        RawValue::from_string(
-                                            String::from_utf8(std::mem::take(&mut buf)).ok()?,
-                                        )
-                                        .ok()?,
-                                    )
-                                });
-                            }
-                            Some((fields, values))
-                        })
-                        .ok()?,
-                );
+        pack.validate_header().ok()?;
+        let references = pack.data.check_references().ok()?;
+        let valued: HashSet<&str> = (pack.data.values.iter())
+            .filter_map(|value| value["field_id"].as_str())
+            .collect();
+        // The runs count their fields that have values, so a missing field shows in the sum.
+        pack.data.check_values(&references, |_| true).ok()?;
+        let hashes = std::hash::RandomState::new();
+        let mut identities = Vec::new();
+        for records in [&pack.data.sources, &pack.data.values, &pack.data.provenance] {
+            for record in records {
+                let id = id(record);
+                if !required_text(id) {
+                    return None;
+                }
+                identities.push(hashes.hash_one(id));
             }
-            for worker in workers {
-                let (fields, values) = worker.join().ok()??;
-                typed.push(fields);
-                canonical.extend(values);
+        }
+
+        let canonical = serde_json::to_string(&pack.digest_view()).ok()?;
+        // Source metadata may contain other arrays called "fields".
+        let slot = field_array(&canonical)?;
+        if !slot.is_empty() {
+            return None;
+        }
+        let cut = slot.start;
+        let mut digest = Sha256::new();
+        digest.update(&canonical[..cut]);
+
+        let runs = record_runs(&text[array], run_bytes);
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8)
+            .min(runs.len());
+        let next = AtomicUsize::new(0);
+        let mut fields = Vec::with_capacity(runs.len());
+        let mut valued_found = 0;
+        std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            for _ in 0..workers {
+                let send = send.clone();
+                let (runs, next, references, valued, hashes) =
+                    (&runs, &next, &references, &valued, &hashes);
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        while let index = next.fetch_add(1, Ordering::Relaxed)
+                            && let Some(run) = runs.get(index)
+                        {
+                            let run = FieldRun::decode(run, references, valued, hashes);
+                            let failed = run.is_none();
+                            if send.send((index, run)).is_err() || failed {
+                                break;
+                            }
+                        }
+                    })
+                    .ok()?;
+            }
+            drop(send);
+            // The digest covers the runs in their order in the map.
+            let mut waiting = BTreeMap::new();
+            for (index, run) in receive {
+                waiting.insert(index, run?);
+                while let Some(run) = waiting.remove(&fields.len()) {
+                    if !fields.is_empty() {
+                        digest.update(b",");
+                    }
+                    digest.update(&run.canonical);
+                    identities.extend(run.identities);
+                    valued_found += run.valued;
+                    fields.push(run.fields);
+                }
             }
             Some(())
         })?;
-        let wire = raw.with_fields(canonical);
-        std::thread::scope(|scope| {
-            let worker = std::thread::Builder::new()
-                .spawn_scoped(scope, || wire.digest())
-                .ok()?;
-            wire.data.validate_records(&[], &typed).ok()?;
-            (worker.join().ok()?.ok()? == wire.content_digest).then_some(())
-        })?;
-        Some(Self {
-            pack: wire.with_fields(Vec::new()),
-            fields: typed,
-        })
+        digest.update(&canonical[cut..]);
+
+        pack.data
+            .check_size(fields.iter().map(Vec::len).sum())
+            .ok()?;
+        // Different hashes prove different identities. Equal ones are left to the ordinary decoder.
+        identities.sort_unstable();
+        let valid = valued_found == valued.len()
+            && identities.windows(2).all(|pair| pair[0] != pair[1])
+            && finish_sha256(digest) == pack.content_digest;
+        valid.then_some(Self { pack, fields })
+    }
+}
+
+/// Where the records of `data.fields` are in the JSON text of a map.
+fn field_array(text: &str) -> Option<std::ops::Range<usize>> {
+    #[derive(Deserialize)]
+    struct Map<'a> {
+        #[serde(borrow)]
+        data: Data<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Data<'a> {
+        #[serde(borrow)]
+        fields: &'a serde_json::value::RawValue,
+    }
+    // Borrow exactly the array in the input, in any key order, without building a JSON tree.
+    let map: Map<'_> = serde_json::from_str(text).ok()?;
+    let records = map.data.fields.get().strip_prefix('[')?.strip_suffix(']')?;
+    let records = records.trim_matches(JSON_SPACE);
+    let start = records.as_ptr() as usize - text.as_ptr() as usize;
+    Some(start..start + records.len())
+}
+
+/// Cuts an array of objects into runs of about `run_bytes`, each of whole records.
+///
+/// A cut may fall inside a string that holds `},{`. The run before it then ends inside that string
+/// and does not decode. So if every run decodes, every cut is between two records.
+fn record_runs(text: &str, run_bytes: usize) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let skip_space = |mut at: usize| {
+        while bytes
+            .get(at)
+            .is_some_and(|b| JSON_SPACE.contains(&(*b as char)))
+        {
+            at += 1;
+        }
+        at
+    };
+    let mut runs = Vec::with_capacity(text.len() / run_bytes + 1);
+    let mut start = 0;
+    while start < text.len() {
+        let (end, next) = (start + run_bytes..text.len())
+            .filter(|&at| bytes[at] == b'}')
+            .find_map(|at| {
+                let comma = skip_space(at + 1);
+                let next = skip_space(comma + 1);
+                (bytes.get(comma) == Some(&b',') && bytes.get(next) == Some(&b'{'))
+                    .then_some((at + 1, next))
+            })
+            .unwrap_or((text.len(), text.len()));
+        runs.push(&text[start..end]);
+        start = next;
+    }
+    runs
+}
+
+/// Consecutive field records of a map, checked except for what concerns other runs.
+struct FieldRun {
+    fields: Vec<LegacyField>,
+    /// The records as [`Pack::digest`] covers them, separated by commas.
+    canonical: Vec<u8>,
+    /// Hashes of the record IDs and of the paths within their sources.
+    identities: Vec<u64>,
+    /// How many of the fields have values in the map.
+    valued: usize,
+}
+
+impl FieldRun {
+    fn decode(
+        text: &str,
+        references: &References,
+        valued: &HashSet<&str>,
+        hashes: &std::hash::RandomState,
+    ) -> Option<Self> {
+        use std::hash::BuildHasher;
+
+        let mut json = JsonText { text, at: 0 };
+        let mut run = Self {
+            fields: Vec::new(),
+            canonical: Vec::with_capacity(text.len()),
+            identities: Vec::new(),
+            valued: 0,
+        };
+        loop {
+            // Use the same JSON tree and field decoder as the ordinary reader,
+            // keeping only this record alive while emitting its canonical bytes.
+            let mut values =
+                serde_json::Deserializer::from_str(&text[json.at..]).into_iter::<Value>();
+            let value = values.next()?.ok()?;
+            value.as_object()?;
+            json.at += values.byte_offset();
+            let field = field(&value).ok()?;
+            serde_json::to_writer(&mut run.canonical, &value).ok()?;
+            references.check_field(&field).ok()?;
+            let path = (&field.source_id, &field.path, field.is_tag.unwrap_or(false));
+            run.identities.push(hashes.hash_one(&field.id));
+            run.identities.push(hashes.hash_one(path));
+            run.valued += usize::from(valued.contains(field.id.as_str()));
+            if run.fields.is_empty() {
+                let expected = text.len() / json.at + 1;
+                run.fields.reserve(expected);
+                run.identities.reserve(2 * expected);
+            }
+            run.fields.push(field);
+            json.skip_space();
+            if json.at == text.len() {
+                return Some(run);
+            }
+            json.take(b',')?;
+            run.canonical.push(b',');
+            json.skip_space();
+        }
+    }
+}
+
+const JSON_SPACE: [char; 4] = [' ', '\n', '\t', '\r'];
+
+/// A position in JSON text that is read from front to back.
+#[derive(Clone, Copy)]
+struct JsonText<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl<'a> JsonText<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.at).copied()
+    }
+
+    fn skip_space(&mut self) {
+        while let Some(b' ' | b'\n' | b'\t' | b'\r') = self.peek() {
+            self.at += 1;
+        }
+    }
+
+    /// Passes over one expected byte. Does not move without it.
+    fn take(&mut self, expected: u8) -> Option<()> {
+        (self.peek()? == expected).then(|| self.at += 1)
     }
 }
 
@@ -399,18 +553,18 @@ impl std::io::Write for Sha256Writer {
 #[doc(hidden)]
 pub fn json_sha256<T: Serialize + ?Sized>(value: &T) -> Result<String, serde_json::Error> {
     use sha2::{Digest, Sha256};
-    use std::fmt::Write as _;
 
     let mut writer = std::io::BufWriter::with_capacity(16 * 1024, Sha256Writer(Sha256::new()));
     serde_json::to_writer(&mut writer, value)?;
     let Sha256Writer(hasher) = writer
         .into_inner()
         .expect("in-memory SHA-256 writer cannot fail to flush");
-    let mut hex = String::with_capacity(64);
-    for byte in hasher.finalize() {
-        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    Ok(hex)
+    Ok(finish_sha256(hasher))
+}
+
+fn finish_sha256(hasher: sha2::Sha256) -> String {
+    use sha2::Digest;
+    crate::encode_hex(&hasher.finalize())
 }
 
 pub fn parse_time(s: &str) -> Result<time::OffsetDateTime, Diagnostic> {
@@ -1606,7 +1760,7 @@ pub(crate) fn field_name_problem(name: &str) -> Option<&'static str> {
 fn required_text(s: &str) -> bool {
     !s.trim().is_empty() && !s.contains('\0')
 }
-fn provenance_ids(ids: &[String], all: &BTreeSet<String>) -> Result<(), Diagnostic> {
+fn provenance_ids(ids: &[String], all: &HashSet<String>) -> Result<(), Diagnostic> {
     if ids.is_empty() || ids.iter().any(|i| !all.contains(i)) {
         Err(invalid("Missing or dangling provenance reference."))
     } else {
@@ -1619,21 +1773,42 @@ fn date_prefix(s: &str) -> bool {
     })
 }
 
-impl PackData {
-    pub fn validate(&self) -> Result<(), Diagnostic> {
-        self.validate_records(&self.fields, &[])
-    }
+/// The records of a map that its fields, values and annotations refer to.
+struct References {
+    provenance: HashSet<String>,
+    sources: HashSet<String>,
 }
 
-impl<F> PackData<F> {
-    fn validate_records(
-        &self,
-        raw: &[Value],
-        decoded: &[Vec<LegacyField>],
-    ) -> Result<(), Diagnostic> {
-        let count = raw.len() + decoded.iter().map(Vec::len).sum::<usize>();
+impl PackData {
+    pub fn validate(&self) -> Result<(), Diagnostic> {
+        self.check_size(self.fields.len())?;
+        let mut all = HashSet::with_capacity(self.fields.len());
+        for records in [&self.sources, &self.fields, &self.values, &self.provenance] {
+            for v in records {
+                if !required_text(id(v)) || !all.insert(id(v)) {
+                    return Err(invalid("Empty or duplicate record ID."));
+                }
+            }
+        }
+        let references = self.check_references()?;
+        let mut fids = HashSet::new();
+        let mut paths = HashSet::with_capacity(self.fields.len());
+        for v in &self.fields {
+            let f = field(v)?;
+            references.check_field(&f)?;
+            if !paths.insert((f.source_id, f.path, f.is_tag.unwrap_or(false))) {
+                return Err(invalid("Duplicate field path/namespace within a source."));
+            }
+            if !self.values.is_empty() {
+                fids.insert(f.id);
+            }
+        }
+        self.check_values(&references, |id| fids.contains(id))
+    }
+
+    fn check_size(&self, fields: usize) -> Result<(), Diagnostic> {
         if self.sources.len()
-            + count
+            + fields
             + self.values.len()
             + self.provenance.len()
             + self.annotations.len()
@@ -1644,15 +1819,11 @@ impl<F> PackData<F> {
                 "A map holds at most 200,000 records.",
             ));
         }
-        let mut all = std::collections::HashSet::with_capacity(count);
-        for records in [self.sources.as_slice(), raw, &self.values, &self.provenance] {
-            for v in records {
-                if !required_text(id(v)) || !all.insert(id(v)) {
-                    return Err(invalid("Empty or duplicate record ID."));
-                }
-            }
-        }
-        let mut pids = BTreeSet::new();
+        Ok(())
+    }
+
+    fn check_references(&self) -> Result<References, Diagnostic> {
+        let mut pids = HashSet::new();
         for v in &self.provenance {
             let p: LegacyProvenance = typed(v, "provenance")?;
             if !valid_entity_id(&p.id, "prov:")
@@ -1693,7 +1864,7 @@ impl<F> PackData<F> {
             }
             pids.insert(p.id);
         }
-        let mut sids = std::collections::HashSet::new();
+        let mut sids = HashSet::new();
         let mut selectors = BTreeSet::new();
         for v in &self.sources {
             let s = source(v)?;
@@ -1806,93 +1977,21 @@ impl<F> PackData<F> {
                 return Err(invalid("Dangling source parent."));
             }
         }
-        let mut fids = std::collections::HashSet::new();
-        let mut paths = std::collections::HashSet::with_capacity(count);
-        let fields = raw
-            .iter()
-            .map(|v| field(v).map(std::borrow::Cow::Owned))
-            .chain(
-                decoded
-                    .iter()
-                    .flatten()
-                    .map(|f| Ok(std::borrow::Cow::Borrowed(f))),
-            );
-        for entry in fields {
-            let f = entry?;
-            if !valid_entity_id(&f.id, "env:field:")
-                || !sids.contains(&f.source_id)
-                || !required_text(&f.path)
-                || !matches!(
-                    f.data_type.as_str(),
-                    "string"
-                        | "int"
-                        | "long"
-                        | "float"
-                        | "boolean"
-                        | "timestamp"
-                        | "array"
-                        | "object"
-                        | "unknown"
-                )
-                || !matches!(
-                    f.evidence_kind.as_str(),
-                    "declared" | "observed" | "documented"
-                )
-            {
-                return Err(invalid(
-                    "Invalid field identity, source, path, type or evidence.",
-                ));
-            }
-            if f.refresh_status
-                .as_ref()
-                .is_some_and(|s| s != "not-reobserved")
-            {
-                return Err(invalid("Invalid historical-field marker."));
-            }
-            if !crate::value_shapes::valid(&f.value_shapes) {
-                return Err(invalid(
-                    "Field value shapes must be distinct known tags in sorted order, at most eight.",
-                ));
-            }
-            if let Some(c) = &f.coverage
-                && c.rate
-                    .is_some_and(|n| !n.is_finite() || !(0.0..=1.0).contains(&n))
-            {
-                return Err(invalid(
-                    "Field population rate must lie between zero and one.",
-                ));
-            }
-            provenance_ids(&f.provenance_ids, &pids)?;
-            use std::borrow::Cow;
-            let tag = f.is_tag.unwrap_or(false);
-            let (source, path, field_id) = match f {
-                Cow::Owned(f) => (
-                    Cow::Owned(f.source_id),
-                    Cow::Owned(f.path),
-                    Cow::Owned(f.id),
-                ),
-                Cow::Borrowed(f) => {
-                    if !all.insert(&f.id) {
-                        return Err(invalid("Empty or duplicate record ID."));
-                    }
-                    (
-                        Cow::Borrowed(f.source_id.as_str()),
-                        Cow::Borrowed(f.path.as_str()),
-                        Cow::Borrowed(f.id.as_str()),
-                    )
-                }
-            };
-            if !paths.insert((source, path, tag)) {
-                return Err(invalid("Duplicate field path/namespace within a source."));
-            }
-            if !self.values.is_empty() {
-                fids.insert(field_id);
-            }
-        }
+        Ok(References {
+            provenance: pids,
+            sources: sids,
+        })
+    }
+
+    fn check_values(
+        &self,
+        references: &References,
+        is_field: impl Fn(&str) -> bool,
+    ) -> Result<(), Diagnostic> {
         for v in &self.values {
             let x: LegacyValue = typed(v, "value")?;
             if !valid_entity_id(&x.id, "env:value:")
-                || !fids.contains(x.field_id.as_str())
+                || !is_field(&x.field_id)
                 || x.value.is_array()
                 || x.value.is_object()
                 || !matches!(
@@ -1914,12 +2013,12 @@ impl<F> PackData<F> {
             {
                 return Err(invalid("Invalid typed value sample or field reference."));
             }
-            provenance_ids(&x.provenance_ids, &pids)?;
+            provenance_ids(&x.provenance_ids, &references.provenance)?;
         }
         let mut annotated = BTreeSet::new();
         for v in &self.annotations {
             let a: LegacyAnnotation = typed(v, "annotation")?;
-            if !sids.contains(&a.source_id)
+            if !references.sources.contains(&a.source_id)
                 || !annotated.insert(a.source_id)
                 || !date_prefix(&a.reviewed_at)
                 || !required_text(&a.notes)
@@ -1928,6 +2027,55 @@ impl<F> PackData<F> {
             }
         }
         Ok(())
+    }
+}
+
+impl References {
+    fn check_field(&self, f: &LegacyField) -> Result<(), Diagnostic> {
+        if !valid_entity_id(&f.id, "env:field:")
+            || !self.sources.contains(&f.source_id)
+            || !required_text(&f.path)
+            || !matches!(
+                f.data_type.as_str(),
+                "string"
+                    | "int"
+                    | "long"
+                    | "float"
+                    | "boolean"
+                    | "timestamp"
+                    | "array"
+                    | "object"
+                    | "unknown"
+            )
+            || !matches!(
+                f.evidence_kind.as_str(),
+                "declared" | "observed" | "documented"
+            )
+        {
+            return Err(invalid(
+                "Invalid field identity, source, path, type or evidence.",
+            ));
+        }
+        if f.refresh_status
+            .as_ref()
+            .is_some_and(|s| s != "not-reobserved")
+        {
+            return Err(invalid("Invalid historical-field marker."));
+        }
+        if !crate::value_shapes::valid(&f.value_shapes) {
+            return Err(invalid(
+                "Field value shapes must be distinct known tags in sorted order, at most eight.",
+            ));
+        }
+        if let Some(c) = &f.coverage
+            && c.rate
+                .is_some_and(|n| !n.is_finite() || !(0.0..=1.0).contains(&n))
+        {
+            return Err(invalid(
+                "Field population rate must lie between zero and one.",
+            ));
+        }
+        provenance_ids(&f.provenance_ids, &self.provenance)
     }
 }
 
@@ -5275,4 +5423,433 @@ fn merge_fields(
         revision,
     )?;
     Ok((pack, notices))
+}
+
+/// The guard reads a large map in parts. It accepts a map exactly when the ordinary reader accepts
+/// it, and then both see the same map.
+#[cfg(test)]
+mod split_decoder {
+    use super::*;
+    use crate::storage::decode_pack;
+    use proptest::{prelude::*, test_runner::*};
+    use serde_json::json;
+    use std::{cell::Cell, fmt::Write as _};
+
+    /// Tries `rule` on many seeds. At least one in `every` has to exercise it.
+    fn holds(cases: u32, every: u32, rule: impl Fn(&mut Choices) -> bool) {
+        let config = contextualize_config(Config {
+            cases,
+            rng_seed: RngSeed::Fixed(6),
+            failure_persistence: None,
+            max_shrink_iters: 0,
+            ..Config::default()
+        });
+        let floor = config.cases / every;
+        let exercised = Cell::new(0);
+        TestRunner::new(config)
+            .run(&any::<u64>(), |seed| {
+                exercised.set(exercised.get() + u32::from(rule(&mut Choices(seed | 1))));
+                Ok(())
+            })
+            .unwrap();
+        assert!(exercised.get() >= floor, "only {} cases", exercised.get());
+    }
+
+    struct Choices(u64);
+
+    impl Choices {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % limit
+        }
+
+        fn one_in(&mut self, n: usize) -> bool {
+            self.below(n) == 0
+        }
+
+        fn of<T: Copy>(&mut self, all: &[T]) -> T {
+            all[self.below(all.len())]
+        }
+    }
+
+    /// The first three hold what separates two records, where a cut can fall.
+    const TEXTS: [&str; 12] = [
+        "ends},{\"id\":\"x\"}],",
+        "},{",
+        "\"fields\":[{\"id\":1},{\"id\":2}],\"values\":[",
+        "plain",
+        "",
+        "a \"quoted\" word",
+        "C:\\Windows\\",
+        "line\nbreak\ttab",
+        "\u{1}\u{1b}\u{7f}",
+        "Grüße 🦀 名前",
+        "a/b",
+        "null",
+    ];
+
+    /// A valid map. Its texts and nested members look like the places where the reader cuts.
+    fn map(choose: &mut Choices) -> Pack {
+        let window = "2026-01-01T00:00:00Z/2026-01-02T00:00:00Z";
+        let sources = 1 + choose.below(3);
+        let texts = if choose.one_in(4) {
+            &TEXTS
+        } else {
+            &TEXTS[3..]
+        };
+        let mut data = PackData::default();
+        for s in 0..sources {
+            data.provenance.push(json!({
+                "id": format!("prov:{s}"), "source_type": "ngsiem-api",
+                "canonical_source": "synthetic", "retrieved_at": "2026-01-02T01:00:00Z",
+                "redaction_status": "none", "coverage_status": "complete",
+                "observation_window": window, "notes": choose.of(texts)}));
+            data.sources.push(json!({
+                "id": format!("env:repo:{s}"), "kind": "repo", "name": "fields",
+                "inventory_status": "observed-only", "selectors": {"repo": format!("repo{s}")},
+                "provenance_ids": [format!("prov:{s}")],
+                "parser_contract": {"source": "data", "parser": "p", "retrieved_at": "2026-01-02",
+                    "declared_fields": ["values"], "fields_to_tag": [],
+                    "details": {"data": {"fields": [], "values": []},
+                        "more": {"fields": [{"id": 1}, {"id": 2}], "values": [{}]}}}}));
+            if choose.one_in(2) {
+                data.annotations
+                    .push(json!({"source_id": format!("env:repo:{s}"),
+                    "reviewed_at": "2026-01-02", "notes": "\"fields\":[],\"values\":["}));
+            }
+        }
+        for f in 0..2 + choose.below(12) {
+            let source = choose.below(sources);
+            let id = format!("env:field:{f}:{}", choose.of(&["a", "ü", "\"", "\\"]));
+            let mut field = json!({
+                "id": id, "source_id": format!("env:repo:{source}"),
+                "path": format!("vendor.name{f}{}", choose.of(&["", "ß", "\"", "\\"])),
+                "data_type": "string", "evidence_kind": "observed",
+                "provenance_ids": [format!("prov:{}", choose.below(sources))]});
+            if choose.one_in(2) {
+                field["coverage"] = json!({"observed": true, "declared": null,
+                    "rate": choose.of(&[0.0, 1.0, 0.1, 1.0 / 3.0, 1e-7, 5e-324])});
+            }
+            if choose.one_in(3) {
+                field["coverage"] = json!({"rate": choose.below(2)});
+            }
+            if choose.one_in(2) {
+                field["description"] = json!(choose.of(texts));
+                field["is_tag"] = json!(choose.one_in(2));
+            }
+            if choose.one_in(3) {
+                field["retained_context"] = json!({"text": choose.of(texts),
+                    "evidence_retrieved_at": [choose.of(texts), "2026"]});
+                field["value_shapes"] = json!([]);
+            }
+            if choose.one_in(3) {
+                data.values
+                    .push(json!({"id": format!("env:value:{f}"), "field_id": id,
+                    "value": choose.of(&["values", "x"]), "value_kind": "sample",
+                    "vocabulary": "sampled", "evidence_kind": "observed",
+                    "provenance_ids": ["prov:0"]}));
+            }
+            data.fields.push(field);
+        }
+        let environment = json!({"cloud": "us1", "tenant": "0".repeat(32), "view": "all"});
+        let environment = serde_json::from_value(environment).unwrap();
+        Pack::new(environment, "2026-01-03T00:00:00Z".into(), data).unwrap()
+    }
+
+    /// Changes one record so that most of the results are no valid map. The digest still fits.
+    fn alter(choose: &mut Choices, pack: &mut Pack) {
+        let count = pack.data.fields.len();
+        let (one, other) = (choose.below(count), choose.below(count));
+        let copy = pack.data.fields[other].clone();
+        let value = pack.data.values.first().cloned();
+        let field = &mut pack.data.fields[one];
+        match choose.below(30) {
+            0 => field["id"] = copy["id"].clone(),
+            1 => {
+                for key in ["source_id", "path", "is_tag"] {
+                    field[key] = copy[key].clone();
+                }
+            }
+            2 => field["id"] = json!("prov:0"),
+            3 => field["id"] = json!("env:field:"),
+            4 => field["source_id"] = json!("env:repo:9"),
+            5 => field["provenance_ids"] = json!(["prov:0", "prov:9"]),
+            6 => field["provenance_ids"] = json!([]),
+            7 => field["unknown"] = json!(1),
+            8 => field["data_type"] = json!("text"),
+            9 => field["path"] = json!(" "),
+            10 => field["coverage"] = json!({"rate": 1.5}),
+            11 => field["coverage"] = json!([true, false, null, 0.5]),
+            12 => field["is_array"] = json!("true"),
+            13 => field["value_shapes"] = json!(["integer", "integer"]),
+            14 => field["refresh_status"] = json!("not-reobserved"),
+            15 => field["refresh_status"] = json!("other"),
+            16 => drop(field.as_object_mut().unwrap().remove("path")),
+            17 => *field = json!(null),
+            // The same members in their declared order, which a typed read alone would take.
+            18 => {
+                *field = json!([
+                    field["id"],
+                    field["source_id"],
+                    field["path"],
+                    "string",
+                    "observed",
+                    field["provenance_ids"],
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    []
+                ]);
+            }
+            19 => drop(pack.data.fields.remove(one)),
+            20 => pack.data.sources[0]["id"] = copy["id"].clone(),
+            21 => pack.data.provenance[0]["id"] = json!(""),
+            22 => {
+                let tag = !copy["is_tag"].as_bool().unwrap_or(false);
+                (field["source_id"], field["path"]) =
+                    (copy["source_id"].clone(), copy["path"].clone());
+                field["is_tag"] = json!(tag);
+            }
+            23 => {
+                pack.data.annotations = vec![json!({"source_id": "env:repo:9",
+                "reviewed_at": "2026-01-02", "notes": "n"})]
+            }
+            24 => pack.created_at = "yesterday".into(),
+            25 => pack.knowledge_revision = "other".into(),
+            26 => pack.data.provenance.push(pack.data.provenance[0].clone()),
+            27.. => {
+                if let Some(mut value) = value {
+                    match choose.below(3) {
+                        0 => value["id"] = json!("env:value:new"),
+                        1 => value["field_id"] = json!("env:field:absent"),
+                        _ => {}
+                    }
+                    pack.data.values.push(value);
+                }
+            }
+        }
+        pack.content_digest = pack.digest().unwrap();
+    }
+
+    /// Writes the same value in another way: `odd` also reorders keys, repeats them and respells
+    /// texts and numbers.
+    fn write(choose: &mut Choices, out: &mut String, value: &Value, odd: bool) {
+        let space = |choose: &mut Choices, out: &mut String| {
+            out.push_str(choose.of(&["", "", " ", "\n  ", "\r\n\t"]));
+        };
+        match value {
+            Value::Object(members) => {
+                let mut members: Vec<_> = members.iter().collect();
+                if odd && members.len() > 1 {
+                    let (a, b) = (choose.below(members.len()), choose.below(members.len()));
+                    members.swap(a, b);
+                    if choose.one_in(3) {
+                        members.push(members[a]);
+                    }
+                }
+                out.push('{');
+                for (i, (key, member)) in members.into_iter().enumerate() {
+                    out.push_str(if i == 0 { "" } else { "," });
+                    space(choose, out);
+                    let odd_key = odd && choose.one_in(4);
+                    write(choose, out, &json!(key), odd_key);
+                    space(choose, out);
+                    out.push(':');
+                    space(choose, out);
+                    write(choose, out, member, odd);
+                    space(choose, out);
+                }
+                out.push('}');
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    out.push_str(if i == 0 { "" } else { "," });
+                    space(choose, out);
+                    write(choose, out, item, odd);
+                    space(choose, out);
+                }
+                out.push(']');
+            }
+            Value::String(text) if odd => {
+                out.push('"');
+                for unit in text.encode_utf16() {
+                    match char::from_u32(unit.into()) {
+                        Some('/') => out.push_str("\\/"),
+                        Some(c) if c.is_ascii_alphanumeric() && !choose.one_in(6) => out.push(c),
+                        _ => write!(out, "\\u{unit:04X}").unwrap(),
+                    }
+                }
+                out.push('"');
+            }
+            Value::Number(number) if odd && number.is_f64() => {
+                write!(out, "{:e}", number.as_f64().unwrap()).unwrap();
+            }
+            _ => out.push_str(&value.to_string()),
+        }
+    }
+
+    /// The map as JSON, with only the field records written oddly.
+    fn text(choose: &mut Choices, pack: &Pack) -> String {
+        match choose.below(4) {
+            0 => serde_json::to_string(pack).unwrap(),
+            1 => serde_json::to_string_pretty(pack).unwrap() + "\n",
+            style => {
+                let mut fields = String::new();
+                for (i, field) in pack.data.fields.iter().enumerate() {
+                    fields.push_str(if i == 0 { "" } else { " ,\n" });
+                    let odd = style == 3 && choose.one_in(3);
+                    write(choose, &mut fields, field, odd);
+                }
+                let mut rest = pack.clone();
+                rest.data.fields.clear();
+                let rest = serde_json::to_string_pretty(&rest).unwrap();
+                let (head, tail) = rest.rsplit_once("\n    \"fields\": []").unwrap();
+                format!("{head}\"fields\" : [ {fields}\n]{tail}")
+            }
+        }
+    }
+
+    /// Deletes, repeats or replaces a few characters, or cuts off the end.
+    fn damage(choose: &mut Choices, text: &mut String) {
+        let mut at = [0; 2].map(|_| choose.below(text.len()));
+        at.sort_unstable();
+        let [start, end] = at.map(|at| text.floor_char_boundary(at));
+        let near = text.floor_char_boundary((start + 1 + choose.below(3)).min(text.len()));
+        match choose.below(8) {
+            0 => text.truncate(start),
+            1 => drop(text.drain(start..near)),
+            2 => {
+                let again = text[start..near].to_owned();
+                text.insert_str(end, &again);
+            }
+            3 => text.insert_str(
+                start,
+                choose.of(&[",", "}", "]", "\"", " ", "\\", "0", "\u{1}"]),
+            ),
+            4 => text.push_str(choose.of(&["{}", " \n", ",", "x"])),
+            5 | 6 if text.contains(',') => {
+                let commas: Vec<_> = text.match_indices(',').map(|(at, _)| at).collect();
+                text.remove(choose.of(&commas));
+            }
+            _ => text.insert_str(0, choose.of(&["\u{feff}", " ", "["])),
+        }
+    }
+
+    fn typed_fields<'a>(fields: impl Iterator<Item = &'a LegacyField>) -> Vec<Value> {
+        fields.map(|field| json!(field)).collect()
+    }
+
+    #[derive(PartialEq)]
+    enum Answer {
+        Refused,
+        Accepted,
+        AcceptedInParts,
+    }
+
+    /// Panics when the two readers differ.
+    fn same_answer(text: &str, run_bytes: usize) -> Answer {
+        let split = GuardPack::decode_split(text.as_bytes(), run_bytes);
+        let ordinary = decode_pack(text.as_bytes());
+        let Ok(mut ordinary) = ordinary else {
+            assert!(
+                split.is_none(),
+                "{ordinary:?}, but accepted in parts:\n{text}"
+            );
+            return Answer::Refused;
+        };
+        let Some(split) = split else {
+            // A run that is cut inside a text is left to the ordinary reader.
+            let mut fields = ordinary.data.fields.iter();
+            let cut_in_text =
+                run_bytes < text.len() && fields.any(|field| field.to_string().contains("},{"));
+            assert!(cut_in_text, "refused in parts of {run_bytes}:\n{text}");
+            return Answer::Accepted;
+        };
+        let expected: Vec<_> = (ordinary.data.fields.drain(..))
+            .map(|value| field(&value).unwrap())
+            .collect();
+        assert_eq!(
+            typed_fields(split.fields.iter().flatten()),
+            typed_fields(expected.iter()),
+            "{text}"
+        );
+        assert_eq!(json!(split.pack), json!(ordinary), "{text}");
+        Answer::AcceptedInParts
+    }
+
+    #[test]
+    fn accepts_the_maps_that_the_ordinary_reader_accepts() {
+        holds(400, 9, |choose| {
+            let pack = map(choose);
+            let text = text(choose, &pack);
+            let run_bytes = choose.of(&[1, 300, 2_000, 1 << 20]);
+            let answer = same_answer(&text, run_bytes);
+            assert!(answer != Answer::Refused, "{text}");
+            answer == Answer::AcceptedInParts && pack.data.fields.len() > 4 && run_bytes < 2_000
+        });
+    }
+
+    #[test]
+    fn refuses_the_maps_that_the_ordinary_reader_refuses() {
+        holds(900, 3, |choose| {
+            let mut pack = map(choose);
+            alter(choose, &mut pack);
+            let text = text(choose, &pack);
+            same_answer(&text, choose.of(&[1, 300, 1 << 20])) == Answer::Refused
+        });
+        holds(500, 3, |choose| {
+            let pack = map(choose);
+            let mut text = text(choose, &pack);
+            damage(choose, &mut text);
+            same_answer(&text, choose.of(&[1, 300, 1 << 20])) == Answer::Refused
+        });
+    }
+
+    #[test]
+    fn refuses_deep_nesting_before_the_stack_ends() {
+        let pack = map(&mut Choices(1));
+        let text = serde_json::to_string(&pack).unwrap();
+        let deep = format!("\"path\":{}", "[".repeat(1 << 20));
+        assert!(same_answer(&text.replacen("\"path\":", &deep, 1), 1 << 21) == Answer::Refused);
+    }
+
+    #[test]
+    fn reads_a_map_with_sorted_keys_in_parts() {
+        let map = serde_json::to_value(map(&mut Choices(1))).unwrap();
+        let text = serde_json::to_string_pretty(&map).unwrap();
+        assert!(same_answer(&text, 1 << 20) == Answer::AcceptedInParts);
+    }
+
+    #[test]
+    fn counts_every_record_towards_the_limit() {
+        let pack = map(&mut Choices(1));
+        let text = serde_json::to_string(&pack).unwrap();
+        let PackData {
+            sources,
+            fields,
+            values,
+            provenance,
+            annotations,
+        } = &pack.data;
+        let count = [sources, fields, values, provenance, annotations]
+            .map(Vec::len)
+            .iter()
+            .sum();
+        for (limit, accepted) in [(count, true), (count - 1, false)] {
+            RECORD_LIMIT.with(|current| current.set(limit));
+            assert_eq!(
+                same_answer(&text, 1 << 20) == Answer::AcceptedInParts,
+                accepted
+            );
+        }
+        RECORD_LIMIT.with(|current| current.set(MAX_PACK_RECORDS));
+    }
 }

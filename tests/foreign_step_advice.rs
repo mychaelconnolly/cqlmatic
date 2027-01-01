@@ -17,6 +17,190 @@ fn check(query: &str) -> Analysis {
 }
 
 #[test]
+fn borrowed_assignments_reuse_checked_function_forms() {
+    for (command, replacement) in [
+        ("extend key = tolower(label)", "key := lower(label)"),
+        ("eval key=toupper(label)", "key := upper(label)"),
+        ("eval key=floor(depth)", "key := math:floor(depth)"),
+        ("eval key=trim(label)", "key := text:trim(label)"),
+        (
+            r#"eval key=trim(format("%s \\right\"end", field=label))"#,
+            r#"key := text:trim(format("%s \\right\"end", field=label))"#,
+        ),
+        (
+            "extend key=bin(depth, 0.5)",
+            "key := depth / 0.5 | key := math:floor(key) * 0.5",
+        ),
+        (
+            "extend low=tolower(label), high=toupper(label)",
+            "low := lower(label) | high := upper(label)",
+        ),
+    ] {
+        let query = format!("#type=sample | {command}");
+        let result = check(&query);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains(&format!("Write {replacement}."))),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert_eq!(
+            check(&format!("#type=sample | {replacement}")).outcome,
+            Outcome::Ready,
+            "{replacement}"
+        );
+    }
+
+    for command in [
+        "extend key=tolower(_time)",
+        "extend key=bin(TimeGenerated, 1d)",
+        "extend key=bin(depth, 0)",
+        "eval key=trim(label, marks)",
+        r#"eval key=tolower("literal text")"#,
+        "eval key=unknown(label)",
+    ] {
+        let query = format!("#type=sample | {command}");
+        let result = check(&query);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .all(|d| !d.message.contains("Write key :=")),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn borrowed_count_advice_describes_the_repair_once() {
+    let result = check("#type=sample | stats count");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("Write count().")),
+        "{:?}",
+        result.diagnostics
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| !d.message.contains("groupBy()"))
+    );
+
+    let result = check("#type=sample | stats dc(actor) as actors by machine");
+    assert!(
+        result.diagnostics.iter().any(|d| d.message.contains(
+            "Write groupBy([machine], function=count(actor, distinct=true, as=actors), limit=max)."
+        )),
+        "{:?}",
+        result.diagnostics
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.code != "CQL_UNSUPPORTED_FUNCTION"),
+        "{:?}",
+        result.diagnostics
+    );
+
+    let result = check("#type=sample | stats dc(actor) as machine by machine");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CQL_UNSUPPORTED_FUNCTION"),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn eql_sequence_advice_names_ordered_correlation() {
+    let result = check(
+        r#"sequence by appliance [process where action == "open"] [file where action == "save"]"#,
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("correlate()")
+                && d.message.contains("sequence=true")
+                && d.message.contains("matching keys")),
+        "{:?}",
+        result.diagnostics
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| !d.message.contains("For a list")),
+        "{:?}",
+        result.diagnostics
+    );
+    let result = check("sequence by appliance [1, 2]");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| !d.message.contains("EQL"))
+    );
+}
+
+#[test]
+fn borrowed_top_explains_its_missing_percent_output() {
+    let result = check("#type=sample | top 12 region | where percent > 7");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("By default, the suggested top()")
+                && d.message.contains("has no percent output")
+                && d.message.contains("percent=true")),
+        "{:?}",
+        result.diagnostics
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| !d.message.contains("`test(a > 5)`")
+                && !d.message.contains("Write percent")
+                && !d.message.contains("Write _count >")
+                && !d.message.contains("To search for the words")
+                && !d.message.contains("Try a form such as")),
+        "{:?}",
+        result.diagnostics
+    );
+
+    assert_eq!(
+        check("#type=sample | top(region, limit=12, percent=true) | percent > 7").outcome,
+        Outcome::Ready
+    );
+
+    let result = check("#type=sample | top 12 percent | where percent > 7");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("Write percent > 7.")),
+        "{:?}",
+        result.diagnostics
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| !d.message.contains("has no percent output"))
+    );
+}
+
+#[test]
 fn stage_repairs_treat_comments_as_spacing() {
     for (prefix, stage, form) in [
         (
@@ -1973,4 +2157,42 @@ fn borrowed_bucket_and_distinct_count_share_time_keys() {
             .any(|d| d.message.contains("Leave out stats dc(bearing) by _time")),
         "{result:?}"
     );
+}
+
+#[test]
+fn assignments_at_the_start_also_need_cql_syntax() {
+    for (query, form) in [
+        (r#"eval x=lower(user) | x="a""#, "x := lower(user)"),
+        (r#"eval x=5 | (x="a" or x="b")"#, "x := 5"),
+        (r#"extend x=tolower(user) | x="a""#, "x := lower(user)"),
+    ] {
+        let result = check(query);
+        assert!(
+            result.diagnostics.iter().any(|d| d.message.contains(form)),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            !result.diagnostics.iter().any(|d| matches!(
+                d.code.as_str(),
+                "CQL_FILTER_CONTRADICTION" | "CQL_OR_NO_EFFECT"
+            )),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
+    for query in [
+        "eval x=5 | x=6\n// cqlmatic accept CQL_BARE_FUNCTION_NAME: these words are intentional",
+        "eval x=5 | x=6 | x=7",
+    ] {
+        let result = check(query);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_FILTER_CONTRADICTION"),
+            "{query}: {:?}",
+            result.diagnostics
+        );
+    }
 }

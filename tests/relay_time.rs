@@ -358,7 +358,7 @@ fn a_search_that_failed_after_the_time_limit_pauses_the_run() {
     assert_time_limit(&ended, "1 answer is saved.");
     assert_eq!(
         ended["next_action"],
-        "The last search of run_index=0 timed out. Submit prepare-discovery with a shorter window: start, end, max_queries and max_seconds, plus the source_ids and field options of this run. To try the same search once more first, submit resume-discovery with run_index=0 and max_seconds, 1 to 3600."
+        "The last search of run_index=0 timed out. Submit prepare-discovery with a shorter window: start, end and max_seconds, plus the source_ids and field options of this run. Keep the user's max_queries if they set one. Otherwise omit it to size the new run automatically. To try the same search once more first, submit resume-discovery with run_index=0 and max_seconds, 1 to 3600."
     );
     let codes: Vec<_> = ended["relay"]["diagnostics"]
         .as_array()
@@ -575,7 +575,7 @@ fn preparing_a_run_says_when_it_may_need_more_searches_than_its_limit() {
         };
         if limit < 48 {
             let message = format!(
-                "This run may need up to 48 searches, and max_queries allows {limit}. If it needs more, it fails and its answers are lost. It sends only the searches that it needs. Unless the user set this limit, pause the run before its first search and prepare it again with max_queries 48."
+                "This run may need up to 48 searches, and max_queries allows {limit}. If it needs more, the run fails and cannot resume. It sends only the searches that it needs. To narrow the selection, pause the run before its first search and prepare it again with fewer sources. Keep any limit the user set."
             );
             assert_eq!(
                 notices,
@@ -591,7 +591,7 @@ fn preparing_a_run_says_when_it_may_need_more_searches_than_its_limit() {
         // The next run needs this one to be paused, as the message says.
         relay.call(json!({"kind":"pause-discovery"}));
     }
-    // No limit is high enough for these.
+    // Estimates can exceed the former ceiling or even the current one.
     let mut request = prepare(3600);
     request["max_queries"] = json!(1000);
     let relay = Relay::with(42, request.clone());
@@ -605,7 +605,21 @@ fn preparing_a_run_says_when_it_may_need_more_searches_than_its_limit() {
     let message = notice["message"].as_str().unwrap();
     assert!(message.contains("up to 1008 searches"), "{message}");
     assert!(
-        message.ends_with("prepare it again with fewer sources."),
+        message.contains("pause the run before its first search")
+            && message.ends_with("Keep any limit the user set."),
+        "{message}"
+    );
+    relay.call(json!({"kind":"pause-discovery"}));
+    relay.call(json!({"kind":"set-discovery-mode","mode":"full"}));
+    let mut large = prepare(3600);
+    large["max_queries"] = json!(10000);
+    large["value_fields"] = json!((0..30).map(|i| format!("v{i}")).collect::<Vec<_>>());
+    let reply = relay.call(large);
+    let message = reply["action"]["relay"]["diagnostics"][0]["message"]
+        .as_str()
+        .unwrap();
+    assert!(
+        message.ends_with("prepare it again with fewer sources. Keep any limit the user set."),
         "{message}"
     );
 }

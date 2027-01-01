@@ -940,7 +940,7 @@ fn request(start: i64, end: i64, more: Value) -> DiscoverRequest {
     // Left out: "exhausted budgets fail closed". The budget is the most searches that the program
     // says the run can take.
     if let Some(expected) = discovery::expected_searches(&request) {
-        request.max_queries = expected.high.min(1000);
+        request.max_queries = expected.high.min(discovery::MAX_QUERIES);
     }
     request
 }

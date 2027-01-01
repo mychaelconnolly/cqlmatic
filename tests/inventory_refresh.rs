@@ -2096,6 +2096,46 @@ fn run_evidence(run: &str, captures: Vec<cqlmatic::discovery::Capture>) -> Inven
 }
 
 #[test]
+fn inventory_accepts_evidence_through_the_last_allowed_search() {
+    let mut state = self::state();
+    let mut run = work_run("active-run", "needs-probes", QuickDepth::SourcesAndFields);
+    run.max_queries = 10_000;
+    state.discovery_runs.push(run);
+    let mut captures: Vec<_> = (0..9_999)
+        .map(|i| population_capture(&source(), &[(&format!("field{i}"), 1)], NOW))
+        .collect();
+    let view = environment().view;
+    let accepted_probe_ids = captures
+        .iter()
+        .map(|capture| cqlmatic::discovery::probe_id(&view, &capture.probe))
+        .collect();
+    state
+        .record_inventory_hints_with_boundary(
+            &environment(),
+            vec![InventoryHint {
+                source: source(),
+                fields: vec!["later".into()],
+            }],
+            Some(InventoryCaptureBoundary {
+                run: "active-run".into(),
+                request_sha256: "a".repeat(64),
+                accepted_probe_ids,
+            }),
+        )
+        .unwrap();
+    let mut state: InventoryState =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    state.validate().unwrap();
+    state.discovery_runs[0].status = "complete".into();
+    let status = work_status(&state, &[("later", true)]);
+    captures.push(population_capture(&source(), &[("later", 1)], LATER));
+    state
+        .resolve_inventoried_work_with_evidence(&status, &[run_evidence("active-run", captures)])
+        .unwrap();
+    assert!(state.pending_inventory[0].resolution.is_some());
+}
+
+#[test]
 fn active_run_resolves_only_measurements_accepted_after_the_hint_revision() {
     let mut state = self::state();
     state.discovery_runs.push(work_run(
@@ -2341,13 +2381,18 @@ fn capture_boundaries_preserve_duplicate_revisions_and_validate_legacy_resolutio
     );
     assert_eq!(serde_json::to_value(&state).unwrap(), before);
     let mut invalid = boundary;
-    invalid.accepted_probe_ids = (0..1001).map(|index| format!("p-{index:016x}")).collect();
     let before = serde_json::to_value(&state).unwrap();
-    assert!(
-        state
-            .record_inventory_hints_with_boundary(&environment(), vec![], Some(invalid))
-            .is_err()
-    );
+    for ids in [
+        (0..41).map(|index| format!("p-{index:016x}")).collect(),
+        vec!["p-0000000000000000".into(); 2],
+    ] {
+        invalid.accepted_probe_ids = ids;
+        assert!(
+            state
+                .record_inventory_hints_with_boundary(&environment(), vec![], Some(invalid.clone()))
+                .is_err()
+        );
+    }
     assert_eq!(serde_json::to_value(&state).unwrap(), before);
     state
         .record_inventory_hints(

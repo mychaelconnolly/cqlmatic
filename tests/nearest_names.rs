@@ -188,3 +188,29 @@ fn text_and_brief_checks_show_when_the_map_has_no_sampled_values() {
         json!(["UserName"])
     );
 }
+
+#[test]
+fn measured_index_and_sourcetype_are_ordinary_event_fields() {
+    let query = format!("{SOURCE} index=harbor sourcetype=ShipLog | count()");
+    for fields in [&["index", "sourcetype"][..], &["#index", "#sourcetype"][..]] {
+        let result = app::check(
+            CheckRequest {
+                parameters: Default::default(),
+                schema_version: 1,
+                id: None,
+                query: query.clone(),
+                context: Context::default(),
+            },
+            Some(&pack(fields, &[])),
+        );
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CQL_FOREIGN_STEP"),
+            fields[0].starts_with('#'),
+            "{:?}",
+            result.diagnostics
+        );
+    }
+}

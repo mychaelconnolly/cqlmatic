@@ -8,8 +8,8 @@ If the user shares the GitHub, website or npm link and says “install this,” 
 2. On macOS Apple silicon or Linux x86_64, check [Node and Linux requirements](../README.md#try-cqlmatic). Run these commands **outside the source checkout**. Replace `CLIENT` with `codex`, `claude-code`, `vs-code`, `copilot-cli`, `copilot-app` or `copilot-vscode`. For another client, [use its skill directory](#install-the-agent-skill).
 
    ```sh
-   npx cqlmatic@0.2.0 --version
-   npx cqlmatic@0.2.0 skill install --client CLIENT
+   npx cqlmatic@0.2.1 --version
+   npx cqlmatic@0.2.1 skill install --client CLIENT
    ```
 
    If npm cannot find this version, [install from GitHub](#install-from-github) and use the local command for the rest of setup.
@@ -35,7 +35,7 @@ The MCP server handles searches. Connecting runs no search. It needs no parser A
 
 CQLmatic can discover through the native Falcon API in US-1, US-2, US-3, EU-1, SA-1, US-GOV-1, and US-GOV-2. CrowdStrike's hosted MCP server is available in US-1, US-2, and EU-1. In the other clouds, use the [native API](ENVIRONMENT.md#plan-then-execute-explicitly) or [relay discovery through an MCP server you run](ENVIRONMENT.md#mcp-discovery). You can write and check queries without a map in any cloud. Support for US-3, SA-1, US-GOV-1, and US-GOV-2 is new, so please report anything that fails there.
 
-With a [supported, patched Node.js release](../README.md#try-cqlmatic) on macOS Apple silicon or Linux x86_64, use `npx cqlmatic@0.2.0 setup` from outside a CQLmatic source checkout. Use your source-built executable inside that checkout: npm can select the local package, which has no bundled executable. The npm package runs the native executable on demand without installing a global command. The guides use `cqlmatic` as shorthand for that pinned command or your standalone executable. Linux requires glibc 2.34 or newer and `libgcc_s.so.1`. Windows x64 uses the [release ZIP](#install-on-windows); other architectures use a [source build](DEVELOPMENT.md).
+With a [supported, patched Node.js release](../README.md#try-cqlmatic) on macOS Apple silicon or Linux x86_64, use `npx cqlmatic@0.2.1 setup` from outside a CQLmatic source checkout. Use your source-built executable inside that checkout: npm can select the local package, which has no bundled executable. The npm package runs the native executable on demand without installing a global command. The guides use `cqlmatic` as shorthand for that pinned command or your standalone executable. Linux requires glibc 2.34 or newer and `libgcc_s.so.1`. Windows x64 uses the [release ZIP](#install-on-windows); other architectures use a [source build](DEVELOPMENT.md).
 
 Run `npx` in a foreground terminal. For unattended process supervision, use the native executable directly: npm can add stderr notices, and cancellation directed only at its parent PID may not reach the command. See [input and output rules](../USAGE.md#input-and-output-rules).
 
@@ -51,28 +51,28 @@ Native setup covers **Codex CLI**, **VS Code Local**, **Claude Code**, **GitHub 
 
 On macOS Apple silicon or Linux x86_64, you can install the same package before it reaches npm. Use a supported [Node.js version](../README.md#try-cqlmatic).
 
-1. Download `cqlmatic-0.2.0.tgz` and `SHA256SUMS` from [GitHub Releases](https://github.com/mychaelconnolly/cqlmatic/releases/tag/v0.2.0) into a new folder you plan to keep.
-2. In that folder, run `shasum -a 256 cqlmatic-0.2.0.tgz` on macOS or `sha256sum cqlmatic-0.2.0.tgz` on Linux. Stop unless the hash matches the package entry in `SHA256SUMS`.
+1. Download `cqlmatic-0.2.1.tgz` and `SHA256SUMS` from [GitHub Releases](https://github.com/mychaelconnolly/cqlmatic/releases/tag/v0.2.1) into a new folder you plan to keep.
+2. In that folder, run `shasum -a 256 cqlmatic-0.2.1.tgz` on macOS or `sha256sum cqlmatic-0.2.1.tgz` on Linux. Stop unless the hash matches the package entry in `SHA256SUMS`.
 3. Replace `CLIENT` with [your client name](#install-the-agent-skill) and run the following commands.
 
    ```sh
-   npm install --offline --ignore-scripts --no-audit --no-fund --prefix ./cli ./cqlmatic-0.2.0.tgz
+   npm install --offline --ignore-scripts --no-audit --no-fund --prefix ./cli ./cqlmatic-0.2.1.tgz
    ./cli/node_modules/.bin/cqlmatic --version
    ./cli/node_modules/.bin/cqlmatic skill install --client CLIENT
    ```
 
-Use the full path to `cli/node_modules/.bin/cqlmatic` in place of `npx cqlmatic@0.2.0` or `npx cqlmatic@latest` in other commands.
+Use the full path to `cli/node_modules/.bin/cqlmatic` in place of `npx cqlmatic@0.2.1` or `npx cqlmatic@latest` in other commands.
 
 ## Install on Windows
 
-Download `cqlmatic-v0.2.0-windows-x86_64.zip` and `SHA256SUMS` from the official [v0.2.0 release](https://github.com/mychaelconnolly/cqlmatic/releases/tag/v0.2.0). Use the x64 ZIP only on an x64 Windows system. The prebuilt executable needs neither Rust nor C++ build tools. Source builds require the toolchain described in [development](DEVELOPMENT.md#native-windows).
+Download `cqlmatic-v0.2.1-windows-x86_64.zip` and `SHA256SUMS` from the official [v0.2.1 release](https://github.com/mychaelconnolly/cqlmatic/releases/tag/v0.2.1). Use the x64 ZIP only on an x64 Windows system. The prebuilt executable needs neither Rust nor C++ build tools. Source builds require the toolchain described in [development](DEVELOPMENT.md#native-windows).
 
-Before extraction, compare `Get-FileHash -Algorithm SHA256` for the ZIP with the exact filename's entry in `SHA256SUMS`. Stop if the entry is missing, duplicated or different. Extract into a new version-specific directory under your user profile, such as `%LOCALAPPDATA%\Programs\CQLmatic\v0.2.0`; do not overwrite an existing installation. The archive's `cqlmatic-v0.2.0` directory contains `cqlmatic.exe`, guides, examples and licenses.
+Before extraction, compare `Get-FileHash -Algorithm SHA256` for the ZIP with the exact filename's entry in `SHA256SUMS`. Stop if the entry is missing, duplicated or different. Extract into a new version-specific directory under your user profile, such as `%LOCALAPPDATA%\Programs\CQLmatic\v0.2.1`; do not overwrite an existing installation. The archive's `cqlmatic-v0.2.1` directory contains `cqlmatic.exe`, guides, examples and licenses.
 
 Replace `CLIENT` with the [client name](#install-the-agent-skill). Run the extracted executable directly. To connect to CrowdStrike's MCP server later, run `& $Cqlmatic setup`.
 
 ```powershell
-$Cqlmatic = Join-Path $env:LOCALAPPDATA 'Programs/CQLmatic/v0.2.0/cqlmatic-v0.2.0/cqlmatic.exe'
+$Cqlmatic = Join-Path $env:LOCALAPPDATA 'Programs/CQLmatic/v0.2.1/cqlmatic-v0.2.1/cqlmatic.exe'
 & $Cqlmatic --version
 & $Cqlmatic --help
 & $Cqlmatic skill install --client CLIENT
@@ -304,7 +304,7 @@ In Claude Code and Codex, CQLmatic can check every NG-SIEM search the agent make
 **Using npx?** For persistent hooks, run the install command from a stable installation, such as an extracted native release. For a user-local npm install on a supported platform, use the following from outside the source checkout. Keep this directory in place. The on-demand npx cache can disappear, so the installer refuses to register its executable unless you supply a trusted stable `--program` command instead.
 
 ```sh
-npm install --prefix "$HOME/.local/share/cqlmatic-tools" cqlmatic@0.2.0
+npm install --prefix "$HOME/.local/share/cqlmatic-tools" cqlmatic@0.2.1
 "$HOME/.local/share/cqlmatic-tools/node_modules/.bin/cqlmatic" --version
 ```
 

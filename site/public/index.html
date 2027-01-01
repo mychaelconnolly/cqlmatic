@@ -50,6 +50,11 @@
           <a class="button" href="https://github.com/mychaelconnolly/cqlmatic/releases/latest">Latest release</a>
           <a class="text-action" href="#workflow">See the workflow</a>
         </div>
+        <figure class="hero-benchmark">
+          <img class="benchmark-dark" src="/assets/cqlmatic-benchmark-dark.png" width="800" height="570" decoding="async" alt="CQLmatic v0.1.16 benchmark: 88% fewer rejected searches, 41% fewer wrong queries, and 49% fewer live searches per task across 576 runs on 48 synthetic SIEM tasks at medium effort. Clean pass and total correct queries improve from 63% to 98% (96% to 100% total) on Opus 5.5, 60% to 73% (88% to 94% total) on Sonnet 5.5, 56% to 79% (73% to 83% total) on Haiku 5.5, 54% to 92% (58% to 96% total) on GPT-6.2 Sol, 71% to 75% (73% to 77% total) on GPT-6.1 Terra, and 33% to 38% (35% to 46% total) on GPT-6 Luna.">
+          <img class="benchmark-light" src="/assets/cqlmatic-benchmark-light.png" width="800" height="570" decoding="async" alt="CQLmatic v0.1.16 benchmark: 88% fewer rejected searches, 41% fewer wrong queries, and 49% fewer live searches per task across 576 runs on 48 synthetic SIEM tasks at medium effort. Clean pass and total correct queries improve from 63% to 98% (96% to 100% total) on Opus 5.5, 60% to 73% (88% to 94% total) on Sonnet 5.5, 56% to 79% (73% to 83% total) on Haiku 5.5, 54% to 92% (58% to 96% total) on GPT-6.2 Sol, 71% to 75% (73% to 77% total) on GPT-6.1 Terra, and 33% to 38% (35% to 46% total) on GPT-6 Luna.">
+          <figcaption><a href="https://docs.cqlmatic.dev/benchmarks/">Benchmark overview</a></figcaption>
+        </figure>
         <section class="quick-start" aria-labelledby="quick-start-title">
           <h2 id="quick-start-title">Optional connections</h2>
           <ul>
@@ -72,11 +77,6 @@
           <p>See saved checks with <code>npx cqlmatic@latest status --connections</code>.</p>
           <p class="code-label">Use <code>npx</code> outside a CQLmatic checkout on macOS Apple silicon or Linux x86_64. It installs no global <code>cqlmatic</code> command. On Windows x86_64, <a href="https://docs.cqlmatic.dev/setup/#install-on-windows">verify the ZIP and run <code>cqlmatic.exe</code></a>.</p>
         </section>
-        <figure class="hero-benchmark">
-          <img class="benchmark-dark" src="/assets/cqlmatic-benchmark-dark.png" width="800" height="570" decoding="async" alt="CQLmatic v0.1.16 benchmark: 88% fewer rejected searches, 41% fewer wrong queries, and 49% fewer live searches per task across 576 runs on 48 synthetic SIEM tasks at medium effort. Clean pass and total correct queries improve from 63% to 98% (96% to 100% total) on Opus 5.5, 60% to 73% (88% to 94% total) on Sonnet 5.5, 56% to 79% (73% to 83% total) on Haiku 5.5, 54% to 92% (58% to 96% total) on GPT-6.2 Sol, 71% to 75% (73% to 77% total) on GPT-6.1 Terra, and 33% to 38% (35% to 46% total) on GPT-6 Luna.">
-          <img class="benchmark-light" src="/assets/cqlmatic-benchmark-light.png" width="800" height="570" decoding="async" alt="CQLmatic v0.1.16 benchmark: 88% fewer rejected searches, 41% fewer wrong queries, and 49% fewer live searches per task across 576 runs on 48 synthetic SIEM tasks at medium effort. Clean pass and total correct queries improve from 63% to 98% (96% to 100% total) on Opus 5.5, 60% to 73% (88% to 94% total) on Sonnet 5.5, 56% to 79% (73% to 83% total) on Haiku 5.5, 54% to 92% (58% to 96% total) on GPT-6.2 Sol, 71% to 75% (73% to 77% total) on GPT-6.1 Terra, and 33% to 38% (35% to 46% total) on GPT-6 Luna.">
-          <figcaption><a href="https://docs.cqlmatic.dev/benchmarks/">Benchmark overview</a></figcaption>
-        </figure>
         <div class="recognition">
           <img src="/assets/agentworks-expert-builder-2026.png" width="200" height="200" decoding="async" alt="2026 AgentWorks Hackathon Expert Builder badge awarded to the &quot;THIS IS CQL&quot; agent">
           <div>
@@ -102,7 +102,7 @@
             </div>
             <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
-              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.2.0/examples/php2shell-correlate.plan.json">View agent input</a></p>
+              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.2.1/examples/php2shell-correlate.plan.json">View agent input</a></p>
               <pre tabindex="0" aria-label="Example terminal command"><code><span class="prompt">$</span> cqlmatic generate \
   --plan examples/php2shell-correlate.plan.json</code></pre>
             </div>
@@ -151,7 +151,7 @@
             </div>
             <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
-              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.2.0/examples/node2shell-brotli.plan.json">View agent input</a></p>
+              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.2.1/examples/node2shell-brotli.plan.json">View agent input</a></p>
               <pre tabindex="0" aria-label="Example terminal command"><code><span class="prompt">$</span> cqlmatic generate \
   --plan examples/node2shell-brotli.plan.json</code></pre>
             </div>
@@ -199,7 +199,7 @@
             </div>
             <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
-              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.2.0/examples/runtime-shell-c2.plan.json">View agent input</a></p>
+              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.2.1/examples/runtime-shell-c2.plan.json">View agent input</a></p>
               <pre tabindex="0" aria-label="Example terminal command"><code><span class="prompt">$</span> cqlmatic generate \
   --plan examples/runtime-shell-c2.plan.json</code></pre>
             </div>
@@ -251,7 +251,7 @@
             </div>
             <svg class="flow-arrow example-arrow" width="20" height="22" viewBox="0 0 20 22" aria-hidden="true" focusable="false"><path d="M3 1.5l7 5 7-5"/><path d="M3 8l7 5 7-5"/><path d="M3 14.5l7 5 7-5"/></svg>
             <div class="example-step">
-              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.2.0/examples/node2shell-outbound.plan.json">View agent input</a></p>
+              <p class="code-label">Agent → CQLmatic · <a href="https://github.com/mychaelconnolly/cqlmatic/blob/v0.2.1/examples/node2shell-outbound.plan.json">View agent input</a></p>
               <pre tabindex="0" aria-label="Example terminal command"><code><span class="prompt">$</span> cqlmatic generate \
   --plan examples/node2shell-outbound.plan.json</code></pre>
             </div>
@@ -360,6 +360,36 @@
         </ol>
       </div>
       <p class="workflow-note"><a href="https://docs.cqlmatic.dev/setup/#check-each-search-before-it-runs">Optional hooks for Claude Code and Codex</a> need a permanent install. They capture results and include a guard that can block searches by default. Use <code>--hooks capture</code> for capture alone.</p>
+    </section>
+
+    <section id="optimizations" class="optimizations section-grid" aria-labelledby="optimizations-title">
+      <div>
+        <h2 id="optimizations-title">Optimizations in 0.2.1</h2>
+        <p>When you check a batch of queries, CQLmatic loads the map once and reuses its field index. On a map with 120,000 synthetic field names, 48 checks in one batch took 181&nbsp;ms, down from 4.02&nbsp;s.</p>
+        <p>Peak memory during the final save fell from 1.65&nbsp;GiB to 0.88&nbsp;GiB.</p>
+      </div>
+      <figure class="performance" aria-labelledby="performance-title">
+        <div class="performance-head">
+          <h3 id="performance-title">Local processing time</h3>
+          <span class="performance-key">v0.2.0 <span>v0.2.1</span></span>
+        </div>
+        <ul>
+          <li>48 standard checks <b>22.2×</b> <svg aria-hidden="true" width="100%" height="15"><rect width="100.00%" height="6" rx="2"/><rect y="9" width="4.50%" height="6" rx="2"/></svg> <span>4.02&nbsp;s → 181&nbsp;ms</span></li>
+          <li>48 strict checks <b>21.8×</b> <svg aria-hidden="true" width="100%" height="15"><rect width="100.00%" height="6" rx="2"/><rect y="9" width="4.59%" height="6" rx="2"/></svg> <span>3.97&nbsp;s → 182&nbsp;ms</span></li>
+          <li>8 checks with typos <b>4.0×</b> <svg aria-hidden="true" width="100%" height="15"><rect width="100.00%" height="6" rx="2"/><rect y="9" width="25.25%" height="6" rx="2"/></svg> <span>1.01&nbsp;s → 255&nbsp;ms</span></li>
+          <li>Pre-search guard <b>1.4×</b> <svg aria-hidden="true" width="100%" height="15"><rect width="100.00%" height="6" rx="2"/><rect y="9" width="70.29%" height="6" rx="2"/></svg> <span>138&nbsp;ms → 97&nbsp;ms</span></li>
+          <li>One strict check <b>1.4×</b> <svg aria-hidden="true" width="100%" height="15"><rect width="100.00%" height="6" rx="2"/><rect y="9" width="71.20%" height="6" rx="2"/></svg> <span>250&nbsp;ms → 178&nbsp;ms</span></li>
+          <li>Read 20,000 names <b>1.9×</b> <svg aria-hidden="true" width="100%" height="15"><rect width="100.00%" height="6" rx="2"/><rect y="9" width="52.13%" height="6" rx="2"/></svg> <span>1.55&nbsp;s → 806&nbsp;ms</span></li>
+          <li>Save answer 53 of 54 <b>2.5×</b> <svg aria-hidden="true" width="100%" height="15"><rect width="100.00%" height="6" rx="2"/><rect y="9" width="39.96%" height="6" rx="2"/></svg> <span>981&nbsp;ms → 392&nbsp;ms</span></li>
+          <li>Save final map <b>1.5×</b> <svg aria-hidden="true" width="100%" height="15"><rect width="100.00%" height="6" rx="2"/><rect y="9" width="64.80%" height="6" rx="2"/></svg> <span>1.97&nbsp;s → 1.28&nbsp;s</span></li>
+          <li>Discovery run <b>2.3×</b> <svg aria-hidden="true" width="100%" height="15"><rect width="100.00%" height="6" rx="2"/><rect y="9" width="43.06%" height="6" rx="2"/></svg> <span>62.4&nbsp;s → 26.9&nbsp;s</span></li>
+        </ul>
+        <h3>Peak memory during the final save</h3>
+        <ul>
+          <li>120,000 names <b>−46%</b> <svg aria-hidden="true" width="100%" height="15"><rect width="100.00%" height="6" rx="2"/><rect y="9" width="53.56%" height="6" rx="2"/></svg> <span>1.65&nbsp;GiB → 0.88&nbsp;GiB</span></li>
+        </ul>
+        <figcaption>Median of five paired runs on one Apple M5 Mac with 120,000 synthetic field names. Each row has its own scale. Each batch used one process. Discovery used 111 local commands with simulated answers and no network wait. <a href="https://docs.cqlmatic.dev/benchmarks/#large-maps">How we measured</a></figcaption>
+      </figure>
     </section>
 
     <section id="requirements" class="requirements section-grid" aria-labelledby="requirements-title">

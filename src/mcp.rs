@@ -1,6 +1,6 @@
 //! Pure normalization of saved Falcon MCP search results.
 
-use std::{collections::HashSet, fmt};
+use std::{borrow::Cow, collections::HashSet, fmt};
 
 use serde::de::{DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, value::RawValue};
@@ -12,6 +12,8 @@ use crate::{
 };
 
 pub const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const STRUCTURED_CONTENT_MISMATCH: &str =
+    "MCP structuredContent does not match the text content";
 // Retain the oversized sentinel byte so rejected captures can be replayed unchanged.
 const MAX_CAPTURE_BYTES: usize = MAX_RESULT_BYTES + 1;
 
@@ -125,9 +127,7 @@ fn parse_envelope(
             if hosted && inner.get("result").is_some_and(Value::is_object) {
                 let body = Value::Object(inner);
                 if !matching_structured_content(object, &body, text, envelope) {
-                    return Err(shape(
-                        "MCP structuredContent does not match the text content",
-                    ));
+                    return Err(shape(STRUCTURED_CONTENT_MISMATCH));
                 }
                 return Err(
                     hosted_result_error(body.as_object().expect("inner is an object"))
@@ -161,9 +161,7 @@ fn parse_envelope(
         return Err(shape("Nested MCP text envelopes are not supported"));
     }
     if !matching_structured_content(object, &body, text, envelope) {
-        return Err(shape(
-            "MCP structuredContent does not match the text content",
-        ));
+        return Err(shape(STRUCTURED_CONTENT_MISMATCH));
     }
     Ok(body)
 }
@@ -906,6 +904,7 @@ use crate::{
 
 const STATE_SCHEMA_VERSION: u32 = 2;
 const DISCOVERY_ALGORITHM: &str = "bounded-discovery-v8";
+const FIRST_V8_PRODUCER: &str = "0.2.0";
 /// The plan before it, in no release: every source was listed over the last 15 minutes first, and
 /// a run without a field limit listed no rare kinds. Its checkpoints stay readable.
 const WIDE_LISTING_DISCOVERY_ALGORITHM: &str = "bounded-discovery-v7";
@@ -961,8 +960,9 @@ pub use session::{
     last_ended_search, native_checkpoint_error, native_resume_sign_in_error, needs_more_time,
     out_of_time, outstanding_probe, outstanding_probe_id, outstanding_refusal, pause,
     recover_native_cleanup, resumable_info, resumable_request, resume, resume_inventory,
-    resume_with, run_native, settle_cancelled, step_resumable, time_limit_passed,
+    resume_with, run_native, settle_cancelled, time_limit_passed,
 };
+pub use step as step_resumable;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1344,15 +1344,10 @@ impl SearchBackend for ReplayBackend<'_> {
     }
     fn poll(&mut self, _: &str, job: &str, _: Instant) -> Result<Value, Diagnostic> {
         let answer = self.answers.get(job).ok_or_else(tampered)?;
-        let rows = normalized_answer(answer)?
-            .map_err(|_| tampered())?
-            .rows
-            .into_iter()
-            .map(Value::Object)
-            .collect::<Vec<_>>();
-        Ok(
-            json!({"done":true,"cancelled":false,"metaData":{"mcp":{"trace_id":answer.trace_id,"raw_sha256":answer.raw_sha256}},"events":rows}),
-        )
+        let rows = answer_rows(answer)?;
+        let mut snapshot = json!({"done":true,"cancelled":false,"metaData":{"mcp":{"trace_id":answer.trace_id,"raw_sha256":answer.raw_sha256}}});
+        snapshot["events"] = Value::Array(rows);
+        Ok(snapshot)
     }
     fn stop(&mut self, _: &str, _: &str, _: Instant) -> Result<(), Diagnostic> {
         Err(Diagnostic::error(
@@ -1389,14 +1384,8 @@ fn lost_run_file(problem: &str, path: &Path) -> Diagnostic {
     )
 }
 
-fn raw_hex(raw: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut encoded = String::with_capacity(raw.len() * 2);
-    for byte in raw {
-        write!(&mut encoded, "{byte:02x}").expect("writing to a string cannot fail");
-    }
-    encoded
-}
+use crate::encode_hex as raw_hex;
+
 fn normalized_answer(answer: &Answer) -> Result<Result<Normalized, Diagnostic>, Diagnostic> {
     Ok(normalize_classified(
         &answer_bytes(answer)?,
@@ -1430,18 +1419,21 @@ fn capture_bytes(raw_hex: &str, raw_sha256: &str) -> Result<Vec<u8>, Diagnostic>
     if raw_hex.len() > MAX_CAPTURE_BYTES * 2 || !raw_hex.len().is_multiple_of(2) {
         return Err(tampered());
     }
-    let raw = raw_hex
-        .as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| {
-            std::str::from_utf8(pair)
-                .ok()
-                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-                .ok_or_else(tampered)
+    let raw = crate::decode_hex(raw_hex)
+        .or_else(|| {
+            // Earlier checkpoint readers also accepted a leading plus in a two-byte pair.
+            if !raw_hex.contains('+') {
+                return None;
+            }
+            raw_hex
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+                .collect()
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .ok_or_else(tampered)?;
     if sha256_hex(&raw) != raw_sha256 {
         return Err(tampered());
     }
@@ -1544,7 +1536,12 @@ fn digest(request: &DiscoverRequest) -> String {
     sha256_hex(&serde_json::to_vec(request).expect("discovery request serializes"))
 }
 fn state_bytes(state: &State) -> Result<Vec<u8>, Diagnostic> {
-    let bytes = serde_json::to_vec_pretty(state)
+    encode_into(state, Vec::new())
+}
+
+fn encode_into(state: &State, mut bytes: Vec<u8>) -> Result<Vec<u8>, Diagnostic> {
+    bytes.clear();
+    serde_json::to_writer_pretty(&mut bytes, state)
         .map_err(|_| Diagnostic::error("LOCAL_SERIALIZATION", "Cannot serialize MCP state."))?;
     if bytes.len() as u64 + 1 > state_byte_limit() {
         return Err(too_large(None));
@@ -1689,6 +1686,18 @@ fn receipt_mode(state: &State) -> &'static str {
     }
 }
 
+fn verified_report(state: &State, bytes: &str, run_id: &str) -> Result<DiscoverReport, Diagnostic> {
+    let receipt =
+        parse_unique_json(bytes.as_bytes(), "Invalid frozen receipt.").map_err(|_| tampered())?;
+    if receipt["mode"] != receipt_mode(state)
+        || receipt["request_sha256"] != state.request_sha256
+        || receipt["run_id"] != run_id
+    {
+        return Err(tampered());
+    }
+    serde_json::from_value(receipt).map_err(|_| tampered())
+}
+
 fn validate_intent(state: &State, intent: &ActivationIntent) -> Result<(), Diagnostic> {
     if intent.request_sha256 != state.request_sha256
         || intent.run_id != run_id(state)
@@ -1704,18 +1713,16 @@ fn validate_intent(state: &State, intent: &ActivationIntent) -> Result<(), Diagn
     {
         return Err(tampered());
     }
-    let pack: Pack = serde_json::from_str(&intent.pack_bytes).map_err(|_| tampered())?;
-    pack.validate().map_err(|_| tampered())?;
-    let receipt = parse_unique_json(intent.receipt_bytes.as_bytes(), "Invalid frozen receipt.")
-        .map_err(|_| tampered())?;
-    let report: DiscoverReport = serde_json::from_value(receipt.clone()).map_err(|_| tampered())?;
+    // The receipt check only needs the sources after the map has passed full validation.
+    let pack = environment::GuardPack::decode(intent.pack_bytes.as_bytes())
+        .map_err(|_| tampered())?
+        .pack;
+    drop(pack.data.fields);
+    let report = verified_report(state, &intent.receipt_bytes, &intent.run_id)?;
     if pack.environment != state.request.environment
         || report.environment != state.request.environment
         || report.status != "complete"
         || !report.active_pack_updated
-        || receipt["mode"] != receipt_mode(state)
-        || receipt["request_sha256"] != state.request_sha256
-        || receipt["run_id"] != intent.run_id
     {
         return Err(tampered());
     }
@@ -1766,15 +1773,8 @@ fn validate_no_change_intent(state: &State, intent: &NoChangeIntent) -> Result<(
     {
         return Err(tampered());
     }
-    let receipt = parse_unique_json(intent.receipt_bytes.as_bytes(), "Invalid frozen receipt.")
-        .map_err(|_| tampered())?;
-    let report: DiscoverReport = serde_json::from_value(receipt.clone()).map_err(|_| tampered())?;
-    if report.environment != state.request.environment
-        || report.active_pack_updated
-        || receipt["mode"] != receipt_mode(state)
-        || receipt["request_sha256"] != state.request_sha256
-        || receipt["run_id"] != intent.run_id
-    {
+    let report = verified_report(state, &intent.receipt_bytes, &intent.run_id)?;
+    if report.environment != state.request.environment || report.active_pack_updated {
         return Err(tampered());
     }
     if state.request.scout_only {
@@ -1924,6 +1924,7 @@ pub(crate) fn known_historical_producer(producer: &str) -> bool {
             | "0.1.18"
             | "0.1.19"
             | "0.1.20"
+            | FIRST_V8_PRODUCER
     )
 }
 
@@ -1937,21 +1938,26 @@ fn compatible_resumable_producer(producer: &str) -> bool {
 
 /// Each plan has its producers: earlier releases wrote the earlier plan, 0.1.14 the sampleless
 /// one, 0.1.15 the separate-volume one, 0.1.16 the previous one, 0.1.17 through 0.1.20 the
-/// short-listing one, and this version the wide-listing one and the current one.
+/// short-listing one, and 0.2.0 the current one. The unreleased v7 plan stays version-bound.
 fn checkpoint_plan_accepts_producer(algorithm: &str, writer: &str, reader: &str) -> bool {
     match algorithm {
-        DISCOVERY_ALGORITHM | WIDE_LISTING_DISCOVERY_ALGORITHM => writer == reader,
+        DISCOVERY_ALGORITHM => {
+            writer == reader || (writer == FIRST_V8_PRODUCER && reader == env!("CARGO_PKG_VERSION"))
+        }
+        WIDE_LISTING_DISCOVERY_ALGORITHM => writer == reader,
         SHORT_LISTING_DISCOVERY_ALGORITHM => SHORT_LISTING_PRODUCERS.contains(&writer),
         PREVIOUS_DISCOVERY_ALGORITHM => writer == PREVIOUS_PRODUCER,
         SEPARATE_VOLUME_DISCOVERY_ALGORITHM => writer == SEPARATE_VOLUME_PRODUCER,
         SAMPLELESS_DISCOVERY_ALGORITHM => writer == SAMPLELESS_PRODUCER,
-        // 0.1.14 through 0.1.20 never wrote the earlier plan; this build's own history may
-        // carry it.
+        // Only releases before 0.1.14 and the reading build's own history can carry this plan.
         _ => {
             writer == reader
                 || !matches!(
                     writer,
-                    SAMPLELESS_PRODUCER | SEPARATE_VOLUME_PRODUCER | PREVIOUS_PRODUCER
+                    SAMPLELESS_PRODUCER
+                        | SEPARATE_VOLUME_PRODUCER
+                        | PREVIOUS_PRODUCER
+                        | FIRST_V8_PRODUCER
                 ) && !SHORT_LISTING_PRODUCERS.contains(&writer)
         }
     }
@@ -2141,20 +2147,21 @@ pub fn inspect_completed_report(path: &Path) -> Result<(State, DiscoverReport), 
     Ok((state, report))
 }
 
+fn answer_rows(answer: &Answer) -> Result<Vec<Value>, Diagnostic> {
+    Ok(normalized_answer(answer)?
+        .map_err(|_| tampered())?
+        .rows
+        .into_iter()
+        .map(Value::Object)
+        .collect())
+}
+
 fn successes(state: &State) -> Result<BTreeMap<String, Vec<Value>>, Diagnostic> {
     state
         .answers
         .iter()
         .filter(|(_, answer)| answer.outcome == "complete")
-        .map(|(id, answer)| {
-            let rows = normalized_answer(answer)?
-                .map_err(|_| tampered())?
-                .rows
-                .into_iter()
-                .map(Value::Object)
-                .collect();
-            Ok((id.clone(), rows))
-        })
+        .map(|(id, answer)| Ok((id.clone(), answer_rows(answer)?)))
         .collect()
 }
 fn pending(state: &State) -> Result<Vec<Probe>, Diagnostic> {
@@ -2271,6 +2278,8 @@ fn progress(
                 RelayOwner::Inventory(inventory, state.pack.clone())
             }),
     };
+    let quiet_source_ids = quiet_source_ids(state).ok().flatten();
+    let events_source_ids = events_excluding_quiet(state, quiet_source_ids.as_deref());
     StepOutput {
         mode: if state
             .session
@@ -2315,8 +2324,8 @@ fn progress(
             }
         }),
         terminal_failure: status == "failed" && state.status == "failed",
-        quiet_source_ids: quiet_source_ids(state).ok().flatten(),
-        events_source_ids: events_source_ids(state).unwrap_or_default(),
+        quiet_source_ids,
+        events_source_ids,
         needs_more_time: session::needs_more_time(state),
     }
 }
@@ -2325,35 +2334,52 @@ fn progress(
 /// verified answers. Only plans that measure every volume first record them, each by the volume
 /// search of its own plan.
 pub fn quiet_source_ids(state: &State) -> Result<Option<Vec<String>>, Diagnostic> {
-    let quiet_sources = match state.discovery_algorithm.as_str() {
+    use discovery::Graph;
+    let graph = match state.discovery_algorithm.as_str() {
         EARLIER_DISCOVERY_ALGORITHM => return Ok(None),
-        DISCOVERY_ALGORITHM => discovery::quiet_sources,
+        DISCOVERY_ALGORITHM => Graph::Current,
         WIDE_LISTING_DISCOVERY_ALGORITHM
         | SHORT_LISTING_DISCOVERY_ALGORITHM
-        | PREVIOUS_DISCOVERY_ALGORITHM => discovery::earlier_quiet_sources,
-        _ => discovery::counted_quiet_sources,
+        | PREVIOUS_DISCOVERY_ALGORITHM => Graph::WideListing,
+        _ => Graph::SeparateVolume,
     };
-    Ok(Some(
-        quiet_sources(&state.request, &session::accepted_rows(state)?)?
-            .iter()
-            .map(discovery::source_id)
-            .collect(),
-    ))
+    // Only the census and volume searches can change this summary.
+    let quiet = discovery::quiet_sources_by(&state.request, graph, |id| {
+        if let Some(capture) = state.session.as_ref().and_then(|s| s.captures.get(id)) {
+            return Ok(Some(Cow::Borrowed(&capture.receipt.events)));
+        }
+        state
+            .answers
+            .get(id)
+            .filter(|a| a.outcome == "complete")
+            .map(|answer| answer_rows(answer).map(Cow::Owned))
+            .transpose()
+    })?;
+    Ok(Some(quiet.iter().map(discovery::source_id).collect()))
 }
 /// Source IDs whose accepted volume answer shows events, under the same plans.
 pub fn events_source_ids(state: &State) -> Result<Vec<String>, Diagnostic> {
-    let Some(quiet) = quiet_source_ids(state)? else {
-        return Ok(vec![]);
+    Ok(events_excluding_quiet(
+        state,
+        quiet_source_ids(state)?.as_deref(),
+    ))
+}
+
+fn events_excluding_quiet(state: &State, quiet: Option<&[String]>) -> Vec<String> {
+    let Some(quiet) = quiet else {
+        return vec![];
     };
-    let attempts = state.session.iter().flat_map(|session| &session.attempts);
-    Ok(attempts
+    state
+        .session
+        .iter()
+        .flat_map(|session| &session.attempts)
         .filter(|attempt| {
             attempt.outcome == "complete"
                 && matches!(attempt.probe.kind.as_str(), "volume" | "volume-dataset")
         })
         .map(|attempt| discovery::source_id(&attempt.probe.source))
         .filter(|id| !quiet.contains(id))
-        .collect())
+        .collect()
 }
 /// Whether this answer came within the time that its run allows for answers. A resumable run limits
 /// the start of a search, which its attempts show.
@@ -2500,7 +2526,7 @@ fn fail_activation_read(
 
 fn merge_discovery(
     old: Option<&Pack>,
-    candidate: &Pack,
+    mut candidate: Cow<'_, Pack>,
     skip_conflicts: bool,
     report: &mut DiscoverReport,
 ) -> Result<census_conflicts::MergePlan, Diagnostic> {
@@ -2509,15 +2535,11 @@ fn merge_discovery(
     report
         .diagnostics
         .retain(|d| d.code != discovery::ACCOUNT_NOTICE);
-    let mut annotated;
-    let candidate = if let Some(notice) = &warning {
-        annotated = candidate.clone();
+    if let Some(notice) = &warning {
+        let annotated = candidate.to_mut();
         owners.record(&mut annotated.data, Some(notice));
         annotated.content_digest = annotated.digest()?;
-        &annotated
-    } else {
-        candidate
-    };
+    }
     let plan =
         census_conflicts::plan_merge_with_owner_evidence(old, candidate, skip_conflicts, |data| {
             owners.record(data, warning.as_ref())
@@ -2574,18 +2596,20 @@ fn activate(
             ),
         );
     }
+    let source_count = candidate.data.sources.len();
     let plan = match merge_discovery(
         old.as_ref(),
-        &candidate,
+        Cow::Owned(candidate),
         state.request.skip_conflicts,
         &mut report,
     ) {
         Ok(plan) => plan,
         Err(d) if d.code == PACK_SIZE => {
-            return fail_state(writer, state, too_large(Some(candidate.data.sources.len())));
+            return fail_state(writer, state, too_large(Some(source_count)));
         }
         Err(d) => return fail_state(writer, state, d),
     };
+    drop(old);
     let receipt_writer = match storage::Writer::acquire(&state.receipt) {
         Ok(writer) => writer,
         Err(d) if d.code == "PACK_BUSY" => {
@@ -2609,7 +2633,7 @@ fn activate(
     let intent_bytes = match freeze(state, plan, report, predecessor) {
         Err(d) if d.code == RUN_SIZE => {
             (state.activation, state.no_change) = (None, None);
-            return fail_state(writer, state, too_large(Some(candidate.data.sources.len())));
+            return fail_state(writer, state, too_large(Some(source_count)));
         }
         frozen => frozen?,
     };
@@ -2619,7 +2643,7 @@ fn activate(
         return Ok(activation_blocked(state, d));
     }
     activation_checkpoint("after-intent")?;
-    finish_activation(writer, &pack_writer, &receipt_writer, state)
+    finish_activation(writer, &pack_writer, &receipt_writer, state, intent_bytes)
 }
 
 /// Put the finished map and receipt into the state, and return its bytes. Nothing is saved yet.
@@ -2638,8 +2662,11 @@ fn freeze(
             report.active_pack_updated = true;
             report.diagnostics.extend(notices.iter().cloned());
             let receipt = bind_receipt(state, &report)?;
+            drop(report);
             let pack_bytes = frozen_json(&merged)?;
+            drop(merged);
             let receipt_bytes = frozen_json(&receipt)?;
+            drop(receipt);
             let intent = ActivationIntent {
                 request_sha256: state.request_sha256.clone(),
                 run_id: run_id(state),
@@ -2673,9 +2700,8 @@ fn freeze(
     }
     state.status = "activating".into();
     // Preflight both serialized states before the first activation side effect.
-    let intent_bytes = state_bytes(state)?;
-    completed_state_bytes(state)?;
-    Ok(intent_bytes)
+    let scratch = completed_state_bytes(state, Vec::new())?;
+    encode_into(state, scratch)
 }
 
 /// Refuse a run that would be too large to save as soon as a field listing shows it, not after its
@@ -2691,23 +2717,30 @@ fn check_finished_size(state: &State) -> Result<(), Diagnostic> {
         Err(d) if d.code == PACK_SIZE => return Err(too_large(None)),
         Err(_) => return Ok(()),
     };
-    match finished_size(state, &candidate, &report) {
+    let source_count = candidate.data.sources.len();
+    match finished_size(state, candidate, &report) {
         Ok(size) if size as u64 > state_byte_limit() => {}
         Err(d) if d.code == RUN_SIZE || d.code == PACK_SIZE => {}
         _ => return Ok(()),
     }
-    Err(too_large(Some(candidate.data.sources.len())))
+    Err(too_large(Some(source_count)))
 }
 
 /// The size of the checkpoint once it holds the rehearsed answers, map and receipt.
 fn finished_size(
     state: &State,
-    candidate: &Pack,
+    candidate: Pack,
     report: &DiscoverReport,
 ) -> Result<usize, Diagnostic> {
     let old = optional_bytes(&state.pack)?;
     let old = old.map(|bytes| storage::decode_pack(&bytes)).transpose()?;
-    let plan = census_conflicts::plan_merge(old.as_ref(), candidate, state.request.skip_conflicts)?;
+    let plan = census_conflicts::plan_merge_with_owner_evidence(
+        old.as_ref(),
+        Cow::Owned(candidate),
+        state.request.skip_conflicts,
+        |_| {},
+    )?;
+    drop(old);
     let pack = match plan {
         census_conflicts::MergePlan::Updated { pack, .. } => frozen_json(&pack)?,
         census_conflicts::MergePlan::NoChange { .. } => String::new(),
@@ -2821,15 +2854,15 @@ pub(crate) fn activate_no_change(
     state.no_change = Some(intent);
     state.status = "activating".into();
     // Preflight both serialized states before the first activation side effect.
-    let intent_bytes = state_bytes(state)?;
-    completed_state_bytes(state)?;
+    let scratch = completed_state_bytes(state, Vec::new())?;
+    let intent_bytes = encode_into(state, scratch)?;
     activation_checkpoint("before-intent")?;
     if let Err(d) = writer.commit_bytes(&intent_bytes, MAX_PACK_BYTES) {
         // A visible intent with unconfirmed directory durability must never authorize a receipt write.
         return Ok(activation_blocked(state, d));
     }
     activation_checkpoint("after-intent")?;
-    finish_activation(writer, &pack_writer, &receipt_writer, state)
+    finish_activation(writer, &pack_writer, &receipt_writer, state, intent_bytes)
 }
 
 fn bind_receipt(state: &State, report: &DiscoverReport) -> Result<Value, Diagnostic> {
@@ -2870,7 +2903,7 @@ pub fn apply_one_shot_merge(
         ));
         return None;
     }
-    match merge_discovery(old, candidate, skip_conflicts, report) {
+    match merge_discovery(old, Cow::Borrowed(candidate), skip_conflicts, report) {
         Ok(census_conflicts::MergePlan::Updated { pack, notices, .. }) => {
             let pack = *pack;
             report.diagnostics.extend(notices);
@@ -2925,7 +2958,7 @@ fn frozen_json(value: &impl Serialize) -> Result<String, Diagnostic> {
     }
     Ok(bytes)
 }
-fn completed_state_bytes(state: &mut State) -> Result<Vec<u8>, Diagnostic> {
+fn completed_state_bytes(state: &mut State, scratch: Vec<u8>) -> Result<Vec<u8>, Diagnostic> {
     let target = match (&state.activation, &state.no_change) {
         (Some(intent), None) => Some(intent.pack_sha256.clone()),
         (None, Some(_)) => None,
@@ -2933,7 +2966,7 @@ fn completed_state_bytes(state: &mut State) -> Result<Vec<u8>, Diagnostic> {
     };
     let prior_status = std::mem::replace(&mut state.status, "activated".into());
     let prior_hash = std::mem::replace(&mut state.pack_sha256, target);
-    let bytes = state_bytes(state);
+    let bytes = encode_into(state, scratch);
     state.status = prior_status;
     state.pack_sha256 = prior_hash;
     bytes
@@ -2987,7 +3020,7 @@ fn recover_activation(
     if let Err(d) = writer.confirm_durable() {
         return Ok(activation_blocked(state, d));
     }
-    finish_activation(writer, &pack_writer, &receipt_writer, state)
+    finish_activation(writer, &pack_writer, &receipt_writer, state, Vec::new())
 }
 pub const ACTIVATION_PACK_CONFLICT: &str = "Active pack differs from both the frozen predecessor and activation target. No files were replaced on this attempt; prior activation outcome is unknown.";
 pub const ACTIVATION_RECEIPT_CONFLICT: &str =
@@ -3110,15 +3143,17 @@ fn receipt_notices(state: &State) -> Vec<Diagnostic> {
     let Some(receipt_bytes) = state.completed_receipt_bytes() else {
         return Vec::new();
     };
-    let Ok(receipt) = serde_json::from_str::<Value>(receipt_bytes) else {
+    #[derive(Deserialize)]
+    struct Notices {
+        diagnostics: Vec<Value>,
+    }
+    let Ok(receipt) = serde_json::from_str::<Notices>(receipt_bytes) else {
         return Vec::new();
     };
     receipt
-        .get("diagnostics")
-        .and_then(Value::as_array)
+        .diagnostics
         .into_iter()
-        .flatten()
-        .filter_map(|item| serde_json::from_value::<Diagnostic>(item.clone()).ok())
+        .filter_map(|item| serde_json::from_value::<Diagnostic>(item).ok())
         .filter(|diagnostic| {
             matches!(
                 diagnostic.code.as_str(),
@@ -3143,8 +3178,9 @@ fn finish_activation(
     pack_writer: &storage::Writer,
     receipt_writer: &storage::Writer,
     state: &mut State,
+    scratch: Vec<u8>,
 ) -> Result<StepOutput, Diagnostic> {
-    let completed_bytes = completed_state_bytes(state)?;
+    let completed_bytes = completed_state_bytes(state, scratch)?;
     if let Some(intent) = state.no_change.as_ref() {
         let receipt_exists = match no_change_artifacts(state, intent) {
             Ok(exists) => exists,
@@ -3364,8 +3400,7 @@ pub fn step(state_path: &Path, answers: &[(String, PathBuf)]) -> Result<StepOutp
     let writer = storage::Writer::acquire(state_path)?;
     let mut state = read_state(state_path)?;
     if state.session.is_some() {
-        drop(writer);
-        return step_resumable(state_path, answers);
+        return session::step_resumable_locked(&writer, &mut state, answers, false);
     }
     if state.status == "failed" {
         return advance(&writer, &mut state);
@@ -3385,7 +3420,8 @@ pub fn step(state_path: &Path, answers: &[(String, PathBuf)]) -> Result<StepOutp
     if answers.is_empty() && matches!(state.status.as_str(), "activated" | "activating") {
         return advance(&writer, &mut state);
     }
-    let allowed = pending(&state)?
+    let probes = pending(&state)?;
+    let allowed = probes
         .iter()
         .map(|p| discovery::probe_id(state.request.repository(), p))
         .collect::<BTreeSet<_>>();
@@ -3404,7 +3440,6 @@ pub fn step(state_path: &Path, answers: &[(String, PathBuf)]) -> Result<StepOutp
             ));
         }
     }
-    let probes = discovery::frontier_with_policy(&state.request, &successes(&state)?, false)?;
     for (id, path) in answers {
         let probe = probes
             .iter()
@@ -3466,6 +3501,23 @@ pub fn step(state_path: &Path, answers: &[(String, PathBuf)]) -> Result<StepOutp
 mod recovery_tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn capture_pairs_still_require_exact_bytes_and_digest() {
+        let raw: Vec<_> = (0..=255).collect();
+        let digest = sha256_hex(&raw);
+        let encoded = crate::encode_hex(&raw);
+        assert_eq!(capture_bytes(&encoded, &digest).unwrap(), raw);
+        assert_eq!(
+            capture_bytes(&encoded.to_uppercase(), &digest).unwrap(),
+            raw
+        );
+        let small = [10, 255];
+        assert_eq!(capture_bytes("+AfF", &sha256_hex(&small)).unwrap(), small);
+        for invalid in ["+aff0", "+gff", "0a-f", "0aé", "0aff"] {
+            assert!(capture_bytes(invalid, &digest).is_err());
+        }
+    }
 
     struct Run {
         directory: PathBuf,
@@ -4426,11 +4478,10 @@ mod recovery_tests {
         drop(held);
         run
     }
-    /// The plan a release wrote: the short-listing plan for 0.1.17 through 0.1.20, the previous
-    /// plan for 0.1.16, the separate-volume plan for 0.1.15, the sampleless plan for 0.1.14, the
-    /// earlier plan before it.
+    /// The discovery plan written by each released producer.
     fn released_plan(producer: &str) -> &'static str {
         match producer {
+            FIRST_V8_PRODUCER => DISCOVERY_ALGORITHM,
             _ if SHORT_LISTING_PRODUCERS.contains(&producer) => SHORT_LISTING_DISCOVERY_ALGORITHM,
             PREVIOUS_PRODUCER => PREVIOUS_DISCOVERY_ALGORITHM,
             SEPARATE_VOLUME_PRODUCER => SEPARATE_VOLUME_DISCOVERY_ALGORITHM,
@@ -4697,6 +4748,7 @@ mod recovery_tests {
             ("0.1.18", "0.1.19"),
             ("0.1.19", "0.1.20"),
             ("0.1.20", "0.2.0"),
+            ("0.2.0", "0.2.1"),
         ] {
             for resumable in [false, true] {
                 let run = ready_kind(false, resumable);
@@ -4876,6 +4928,7 @@ mod recovery_tests {
             ("0.1.18", "0.1.19"),
             ("0.1.19", "0.1.20"),
             ("0.1.20", "0.2.0"),
+            ("0.2.0", "0.2.1"),
         ] {
             let run = ready_kind(false, true);
             let mut saved = serde_json::to_value(read_state(&run.state).unwrap()).unwrap();
@@ -4994,10 +5047,11 @@ mod recovery_tests {
                 json!(session::binding(&state, state.session.as_ref().unwrap()).unwrap());
             fs::write(&run.state, serde_json::to_vec(&value).unwrap()).unwrap();
         };
-        // Only the reading build writes the current plan. Earlier releases retain their own plan
-        // bindings.
         for (producer, plan, reader, admitted) in [
             ("0.2.0", DISCOVERY_ALGORITHM, "0.2.0", true),
+            ("0.2.0", DISCOVERY_ALGORITHM, "0.2.1", true),
+            ("0.2.0", EARLIER_DISCOVERY_ALGORITHM, "0.2.1", false),
+            ("0.2.0", SHORT_LISTING_DISCOVERY_ALGORITHM, "0.2.1", false),
             ("0.1.20", DISCOVERY_ALGORITHM, "0.2.0", false),
             ("0.1.17", DISCOVERY_ALGORITHM, "0.2.0", false),
             ("0.2.0", DISCOVERY_ALGORITHM, "0.1.20", false),
@@ -5096,6 +5150,12 @@ mod recovery_tests {
                 (result, _) => panic!("{producer} {plan} {reader}: {:?}", result.err()),
             }
         }
+    }
+
+    #[test]
+    #[ignore = "Set CQLMATIC_V020_BINARY to the unmodified release executable"]
+    fn genuine_version_020_ended_attempts_are_readable_by_a_later_producer() {
+        assert_genuine_ended_attempt_history("CQLMATIC_V020_BINARY", "0.2.0", "0.2.1");
     }
 
     #[test]

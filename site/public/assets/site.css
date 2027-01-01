@@ -163,6 +163,7 @@ pre code { font-size: inherit; }
 .code-string { color: var(--code-string); }
 .code-function { color: var(--code-function); }
 .section-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5rem; padding-block: 52px; border-block-start: 1px solid var(--line); }
+.optimizations { grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); }
 .section-grid h2 + p { margin-block-start: 1.1rem; }
 .section-grid p { font-size: 0.94rem; color: var(--muted); }
 .evidence-list { margin: 0; }
@@ -184,6 +185,33 @@ dd { margin: 0; color: var(--muted); font-size: 0.88rem; }
 .command { display: block; margin-block: 0.9rem; font-size: 0.875rem; overflow-wrap: anywhere; }
 .steps p { color: var(--muted); font-size: 0.875rem; }
 .workflow-note { color: var(--muted); font-size: 0.875rem; margin-block-start: 1.9rem; }
+.performance {
+  --earlier: #747984;
+  --current: #2dd4bf;
+  container-type: inline-size;
+  min-width: 0;
+  font-size: 0.875rem;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+}
+[data-theme="light"] .performance { --earlier: #9096a0; --current: #007d70; }
+.performance-head { display: flex; justify-content: space-between; flex-wrap: wrap; align-items: baseline; gap: 0.35rem; margin-block-end: 0.65rem; }
+.performance-head h3 { font-size: 1.05rem; letter-spacing: normal; }
+.performance > h3 { font-size: inherit; margin-block: 1rem 0.55rem; }
+.performance-key, .performance figcaption { color: var(--muted); font-size: 0.8rem; }
+.performance-key::before, .performance-key span::before { content: ""; display: inline-block; width: 0.6rem; height: 0.6rem; margin-inline-end: 0.25rem; border-radius: 2px; background: var(--earlier); }
+.performance-key span::before { background: var(--current); margin-inline-start: 0.5rem; }
+.performance ul { margin: 0; padding: 0; list-style: none; }
+.performance li { display: grid; grid-template-columns: 9.5rem 3.25rem 1fr 9rem; align-items: center; gap: 0.65rem; padding-block: 0.5rem; border-block-start: 1px solid var(--line); }
+.performance li span, .performance b { text-align: right; }
+.performance li span { font-size: 0.8rem; }
+.performance svg { min-width: 0; fill: var(--earlier); }
+.performance rect + rect { fill: var(--current); }
+.performance figcaption { margin-block-start: 0.65rem; }
+@container (max-width: 34rem) {
+  .performance li { grid-template-columns: 1fr auto; gap: 0.25rem 0.75rem; }
+  .performance li span { font-size: 0.75rem; }
+}
 .requirements-list { padding: 0; margin: 0; list-style: none; display: grid; gap: 1.15rem; }
 .requirements-list li { font-size: 0.875rem; color: var(--muted); }
 .requirements-list strong { color: var(--ink); font-weight: 650; }
@@ -209,6 +237,7 @@ dd { margin: 0; color: var(--muted); font-size: 0.88rem; }
   .wrap { width: calc(100% - 64px); }
   .hero { gap: 2rem; }
   .section-grid { gap: 3rem; }
+  .optimizations { grid-template-columns: 1fr; gap: 1.6rem; }
   .recognition { grid-template-columns: 160px 1fr; gap: 1rem; }
   .steps { gap: 1.8rem; }
 }

@@ -14,6 +14,7 @@ const FIXTURE_ENV: &str = "CQLMATIC_NATIVE_HISTORY_DIR";
 const PREVIOUS_PRODUCER: &str = "0.1.16";
 const PREVIOUS_ALGORITHM: &str = "bounded-discovery-v5";
 const RELEASE_0117_FIXTURE_ENV: &str = "CQLMATIC_V0117_NATIVE_HISTORY_DIR";
+const RELEASE_020_FIXTURE_ENV: &str = "CQLMATIC_V020_NATIVE_HISTORY_DIR";
 const RELEASE_0120_FIXTURE_ENV: &str = "CQLMATIC_V0120_NATIVE_HISTORY_DIR";
 const RELEASE_0119_FIXTURE_ENV: &str = "CQLMATIC_V0119_NATIVE_HISTORY_DIR";
 const RELEASE_0118_FIXTURE_ENV: &str = "CQLMATIC_V0118_NATIVE_HISTORY_DIR";
@@ -644,6 +645,24 @@ fn retained_one_shot_inventory(fixture_env: &str, binary_env: &str, version: &st
         assert_eq!(temp.status().status.code(), Some(2));
         assert_eq!(fs::read(temp.state()).unwrap(), reconciled);
     }
+}
+
+#[test]
+#[ignore = "Set CQLMATIC_V020_NATIVE_HISTORY_DIR to genuine 0.2.0 activated native outputs"]
+fn genuine_version_020_native_full_checkpoint_adoption() {
+    checkpoint_adoption(RELEASE_020_FIXTURE_ENV, "0.2.0", "bounded-discovery-v8");
+}
+
+#[test]
+#[ignore = "Set CQLMATIC_V020_NATIVE_HISTORY_DIR to genuine 0.2.0 activated native outputs"]
+fn genuine_version_020_native_proof_negative_controls() {
+    negative_controls(RELEASE_020_FIXTURE_ENV, "0.2.0", "bounded-discovery-v8");
+}
+
+#[test]
+#[ignore = "Set CQLMATIC_V020_NATIVE_HISTORY_DIR and CQLMATIC_V020_BINARY to genuine 0.2.0 fixtures and executable"]
+fn genuine_version_020_retained_one_shot_inventory_survives_upgrade() {
+    retained_one_shot_inventory(RELEASE_020_FIXTURE_ENV, "CQLMATIC_V020_BINARY", "0.2.0");
 }
 
 #[test]

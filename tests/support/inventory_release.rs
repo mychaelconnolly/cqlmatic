@@ -1,6 +1,9 @@
 use super::*;
 
+const RELEASED_WRITER_ALGORITHM: &str = "bounded-discovery-v8";
 const RELEASED_WRITER_KNOWLEDGE_REVISION: &str =
+    "68934852af025c8a762ff3787a8316d4e7b7045a63a2d4dc1d8a7613afa68d59";
+const RELEASE_0120_KNOWLEDGE_REVISION: &str =
     "7b539e4d1a9e535c1dfa4cd1a6d9996696761647a97607f978d0011c1586ee14";
 
 const RELEASE_PHASES: [&str; 5] = [
@@ -26,7 +29,7 @@ fn genuine_version_0120_activated_map_survives_a_knowledge_upgrade() {
     let inventory = read(&state(path));
     let active_path = Path::new(inventory["active_pack"]["path"].as_str().unwrap());
     let pack = cqlmatic::storage::read_pack(active_path).unwrap();
-    assert_eq!(pack.knowledge_revision, RELEASED_WRITER_KNOWLEDGE_REVISION);
+    assert_eq!(pack.knowledge_revision, RELEASE_0120_KNOWLEDGE_REVISION);
     assert_eq!(
         pack.content_digest,
         inventory["active_pack"]["content_digest"]
@@ -109,7 +112,7 @@ fn same_plan_resumes_across_knowledge_revisions() {
                 let path = PathBuf::from(entry["path"].as_str().unwrap());
                 let bytes = fs::read(&path).unwrap();
                 let pack: cqlmatic::environment::Pack = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(pack.knowledge_revision, RELEASED_WRITER_KNOWLEDGE_REVISION);
+                assert_eq!(pack.knowledge_revision, RELEASE_0120_KNOWLEDGE_REVISION);
                 assert_eq!(
                     pack.content_digest,
                     entry["content_digest"].as_str().unwrap()
@@ -302,7 +305,7 @@ fn release_fixture(writer: &Path, dir: &Path, phase: &str) -> usize {
     for run in 0..=index {
         let raw = read(&checkpoint(dir, run));
         assert_eq!(raw["producer_version"], PREVIOUS_PRODUCER);
-        assert_eq!(raw["discovery_algorithm"], "bounded-discovery-v6");
+        assert_eq!(raw["discovery_algorithm"], RELEASED_WRITER_ALGORITHM);
         assert_eq!(raw["schema_version"], 3);
         assert!(raw["session"]["inventory_owner"].is_string());
     }
@@ -393,7 +396,7 @@ fn release_migrated(dir: &Path, retained: &[(PathBuf, Vec<u8>)]) {
     for (path, _) in &retained[1..] {
         let raw = read(path);
         assert_eq!(raw["producer_version"], PREVIOUS_PRODUCER);
-        assert_eq!(raw["discovery_algorithm"], "bounded-discovery-v6");
+        assert_eq!(raw["discovery_algorithm"], RELEASED_WRITER_ALGORITHM);
         assert_eq!(raw["schema_version"], 3);
         assert!(raw["session"]["inventory_owner"].is_string());
     }
@@ -603,7 +606,7 @@ fn genuine_previous_release_rejects_duplicate_completed_retry() {
     let retained = snapshot(&dir.0);
     let original = read(&path);
     assert_eq!(original["producer_version"], PREVIOUS_PRODUCER);
-    assert_eq!(original["discovery_algorithm"], "bounded-discovery-v6");
+    assert_eq!(original["discovery_algorithm"], RELEASED_WRITER_ALGORITHM);
     assert_eq!(original["schema_version"], 3);
     assert_eq!(original["status"], "activated");
     assert_eq!(original["request"]["max_queries"], 4);

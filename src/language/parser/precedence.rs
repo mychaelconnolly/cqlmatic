@@ -354,6 +354,7 @@ pub(super) fn advise(
     steps: &[Step],
     ranges: &[Range<usize>],
     parameters: &[usize],
+    borrowed: &[validate::ReplacedStep],
     groups: MixedGroups,
     advisories: &mut Vec<(usize, Advisory)>,
 ) {
@@ -369,6 +370,10 @@ pub(super) fn advise(
         advisories: Vec::new(),
     };
     for (index, (step, range)) in steps.iter().zip(ranges).enumerate() {
+        if let Some(command) = validate::ReplacedStep::at(borrowed, range.start) {
+            check.facts.retain(|field, _| command.leaves_value(field));
+            continue;
+        }
         match step {
             Step::Filter(filter) if !filter.has_call() && !validate::filter_sets_fields(filter) => {
                 check.filter(filter, true);

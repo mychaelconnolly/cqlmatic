@@ -4345,18 +4345,25 @@ fn hosted_result_unrecognized_error_uses_generic_message() {
 
 #[test]
 fn hosted_result_mismatched_structured_content_is_a_shape_error() {
-    let raw = include_str!("fixtures/mcp/hosted-rejected.json");
+    let body = json!({"result":{"error":"synthetic error marker"}});
     let result = assess(
         "count()",
         json!({
-            "content": [{"type": "text", "text": raw}],
+            "content": [{"type": "text", "text": body.to_string()}],
             "isError": true,
             "structuredContent": {"result": []}
         }),
     );
     assert_eq!(result.outcome, AssessOutcome::Inconclusive);
     assert_eq!(result.rows, 0);
-    finding(&result, "RESULT_SHAPE", Severity::Warning);
+    assert_eq!(
+        serde_json::to_value(&result.findings[1]).unwrap(),
+        json!({
+            "code": "RESULT_SHAPE",
+            "severity": "warning",
+            "message": "The text content and structuredContent in the saved MCP result differ. Save the entire MCP tool result again exactly as received and retry."
+        })
+    );
 }
 
 #[test]
@@ -5417,4 +5424,47 @@ fn select_assessment_allows_implicit_time_without_requiring_it() {
             );
         }
     }
+}
+
+#[test]
+fn a_populated_source_field_can_be_blank_on_the_selected_event_kind() {
+    let query = "#repo=shipping event.code=arrival | table([event.code, departureDock], limit=20)";
+    let result = assess_accepted(query, json!({"result":[{"event.code":"arrival"}]}));
+    finding(&result, "RESULT_NULL_FIELDS", Severity::Warning);
+    assert_eq!(result.rows, 1);
+    assert_eq!(result.columns["departureDock"].present, 0);
+    let query = "#repo=shipping event.code=arrival | table([event.code, arrivalDock], limit=20)";
+    let empty = assess_accepted(
+        query,
+        json!({"result":[{"event.code":"arrival","arrivalDock":""}]}),
+    );
+    finding(&empty, "RESULT_NULL_FIELDS", Severity::Warning);
+    let result = assess_accepted(
+        query,
+        json!({"result":[{"event.code":"arrival","arrivalDock":"pier"}]}),
+    );
+    assert!(
+        result
+            .findings
+            .iter()
+            .all(|d| d.code != "RESULT_NULL_FIELDS")
+    );
+    let query = include_str!("../docs/QUERY-REFERENCE.md")
+        .split("```cql\n")
+        .find(|block| block.starts_with("#repo=shipping "))
+        .unwrap()
+        .split_once("\n```")
+        .unwrap()
+        .0;
+    let checked = app::check(
+        CheckRequest {
+            schema_version: 1,
+            id: None,
+            query: query.into(),
+            parameters: Default::default(),
+            context: Context::default(),
+        },
+        None,
+    );
+    assert_eq!(checked.outcome, Outcome::Ready, "{:?}", checked.diagnostics);
 }

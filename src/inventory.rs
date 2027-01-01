@@ -99,6 +99,12 @@ fn deserialize_keep_last<'de, D: serde::Deserializer<'de>>(
     Ok(value)
 }
 
+fn deserialize_query_limit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error> {
+    u32::deserialize(deserializer).map(Some)
+}
+
 /// Some tools write SHA-256 digests in capital letters.
 fn deserialize_digest<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -235,7 +241,7 @@ pub enum InventoryAction {
         end: String,
         #[cfg_attr(test, schemars(range(min = 1, max = 4000)))]
         max_fields: usize,
-        #[cfg_attr(test, schemars(range(min = 1, max = 1000)))]
+        #[cfg_attr(test, schemars(range(min = 1, max = discovery::MAX_QUERIES)))]
         max_queries: u32,
         #[cfg_attr(test, schemars(range(min = 1, max = 3600)))]
         max_seconds: u64,
@@ -364,7 +370,14 @@ pub enum InventoryAction {
         kind_fields: Vec<String>,
         #[serde(default)]
         population_fields: Vec<discovery::FieldSelection>,
-        max_queries: u32,
+        /// Omit to size the limit from the selected discovery work.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_query_limit"
+        )]
+        #[cfg_attr(test, schemars(with = "u32", range(min = 1, max = discovery::MAX_QUERIES)))]
+        max_queries: Option<u32>,
         max_seconds: u64,
     },
     DiscoveryStep {
@@ -955,13 +968,17 @@ impl InventoryCaptureBoundary {
 
     fn validate(&self, max_queries: u32) -> Result<(), Diagnostic> {
         text(&self.run)?;
+        let mut seen = BTreeSet::new();
         if !sha256_valid(&self.request_sha256)
-            || self.accepted_probe_ids.len() > max_queries.min(1000) as usize
-            || self.accepted_probe_ids.iter().any(|id| !probe_id_valid(id))
+            || self.accepted_probe_ids.len() > max_queries.min(discovery::MAX_QUERIES) as usize
+            || self
+                .accepted_probe_ids
+                .iter()
+                .any(|id| !probe_id_valid(id) || !seen.insert(id))
         {
             return Err(fail("Invalid discovery capture boundary."));
         }
-        distinct_text(&self.accepted_probe_ids)
+        Ok(())
     }
 }
 
@@ -4869,7 +4886,7 @@ impl InventoryState {
                 })?;
             if !sha256_valid(&report.request_sha256)
                 || reports.insert(report.run.as_str(), report).is_some()
-                || report.captures.len() > run.max_queries.min(1000) as usize
+                || report.captures.len() > run.max_queries.min(discovery::MAX_QUERIES) as usize
             {
                 return Err(fail("Invalid or duplicate inventory run evidence."));
             }

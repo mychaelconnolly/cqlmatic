@@ -15,38 +15,13 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 };
 
-const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-
-pub(super) fn encode_hex(raw: &[u8]) -> String {
-    let mut out = String::with_capacity(raw.len() * 2);
-    for &byte in raw {
-        out.push(HEX_DIGITS[(byte >> 4) as usize] as char);
-        out.push(HEX_DIGITS[(byte & 0x0f) as usize] as char);
-    }
-    out
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
+pub(super) use crate::encode_hex;
 
 pub(super) fn decode_hex(raw_hex: &str) -> Result<Vec<u8>, Diagnostic> {
     if raw_hex.len() > mcp::MAX_RESULT_BYTES * 2 || !raw_hex.len().is_multiple_of(2) {
         return Err(fail("Invalid snapshot bytes."));
     }
-    let mut bytes = Vec::with_capacity(raw_hex.len() / 2);
-    for &[hi, lo] in raw_hex.as_bytes().as_chunks::<2>().0 {
-        let (Some(hi), Some(lo)) = (hex_nibble(hi), hex_nibble(lo)) else {
-            return Err(fail("Invalid snapshot encoding."));
-        };
-        bytes.push((hi << 4) | lo);
-    }
-    Ok(bytes)
+    crate::decode_hex(raw_hex).ok_or_else(|| fail("Invalid snapshot encoding."))
 }
 
 /// Validates a single source review with the same checks and order as `InventoryState::validate`.

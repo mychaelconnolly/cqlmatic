@@ -2065,12 +2065,21 @@ fn or_with_bare_text_warns_before_aggregate() {
         );
     }
     // A bare null beside a comparison most likely stands for a field that is absent.
-    for query in ["user=root or null", "x=1 | user is NULL or user=root"] {
+    for (query, code, hint) in [
+        ("user=root or null", "CQL_OR_FREE_TEXT", "write user!=*."),
+        (
+            "x=1 | user is NULL or user=root",
+            "CQL_NULL_TEXT",
+            "Write user!=*.",
+        ),
+    ] {
         let result = check(query);
-        let mut messages = result.diagnostics.iter().map(|d| &d.message);
         assert!(
-            messages.any(|text| text.contains("write user!=*.")),
-            "{query}"
+            result.diagnostics.iter().any(|d| d.code == code
+                && d.severity == Severity::Warning
+                && d.message.contains(hint)),
+            "{query}: {:?}",
+            result.diagnostics
         );
     }
     let post = check("count() | a = \"1\" or \"2\"");
